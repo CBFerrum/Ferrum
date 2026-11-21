@@ -1316,17 +1316,38 @@ pub(crate) fn reach_hosts(desc: &Description) -> Vec<String> {
     hosts
 }
 
-/// Whether secrets kept under `rule` may go where `desc` reaches: the hosts they were given for, exactly. Changing them
-/// asks for the secrets again.
+/// What a connection's secrets are kept for: the hosts it reaches and, for one an app owns (`exclusive`), that owning:
+/// a marker per app and one for `exclusive`, names under `.invalid` that no request can ever reach (conn-owned).
+pub(crate) fn kept_for(desc: &Description) -> Vec<String> {
+    let mut hosts = reach_hosts(desc);
+    if desc.exclusive {
+        hosts.push("exclusive.invalid".into());
+        hosts.extend(desc.apps.iter().map(|a| format!("{a}.app.invalid")));
+    }
+    hosts
+}
+
+/// Whether secrets kept under `rule` may go where `desc` reaches, as whose: what they were given for ([`kept_for`]),
+/// exactly. Changing the hosts, `exclusive` or an owned connection's `apps` asks for the secrets again.
 pub(crate) fn given_for(rule: &crate::vault::Rule, desc: &Description) -> bool {
     let set = |hosts: &[String]| hosts.iter().map(|h| h.to_ascii_lowercase()).collect::<std::collections::BTreeSet<_>>();
-    set(&rule.hosts) == set(&reach_hosts(desc))
+    set(&rule.hosts) == set(&kept_for(desc))
+}
+
+/// The one check every write and every use of an owned connection goes through (conn-owned): a connection an app owns
+/// (`exclusive`) is saved, deleted, turned on or off, given secrets, signed in, refreshed, watched and called only by a
+/// context made for that app's own operation (`Ctx.app`), never by an administrator, a key, an agent, a pack or a job.
+pub(crate) fn as_owner(ctx: &Ctx, desc: &Description, name: &str) -> Result<()> {
+    if !desc.exclusive || ctx.app.as_deref().is_some_and(|a| desc.apps.iter().any(|x| x == a)) {
+        return Ok(());
+    }
+    Err(Error::Forbidden(format!("{name} is managed by {}: it is changed and used only through that app", desc.apps.join(", "))))
 }
 
 /// Keeps `secrets` as the connection's in `tx`, bound to the hosts its stored description reaches.
 async fn keep_secrets(tx: &mut Tx, k: &Kernel, tenant: Uuid, id: Uuid, desc: &Description, secrets: &BTreeMap<String, String>) -> Result<()> {
     k.vault_open("a connection's secrets")?;
-    let hosts = reach_hosts(desc).into_iter().map(|h| h.to_ascii_lowercase()).collect();
+    let hosts = kept_for(desc).into_iter().map(|h| h.to_ascii_lowercase()).collect();
     k.keep(tx, &place(tenant, id).sent_to(hosts), &serde_json::to_string(secrets).map_err(Error::internal)?).await
 }
 
@@ -1565,6 +1586,13 @@ pub async fn release(tx: &mut Tx, tenant: Uuid, connection_id: Uuid, app: &str, 
 
 /// Whether `ctx` (as `app`, when one calls) may use the connection.
 pub(crate) fn may_use(ctx: &Ctx, app: Option<&str>, desc: &Description) -> Result<()> {
+    if desc.exclusive {
+        as_owner(ctx, desc, "this connection")?;
+        // The app named is the one the context was made for.
+        if app != ctx.app.as_deref() {
+            return Err(Error::Forbidden(format!("{} may not use this connection", app.unwrap_or("you"))));
+        }
+    }
     let ok = match app {
         Some(app) => desc.apps.iter().any(|a| a == app),
         None => !desc.exclusive && (ctx.is_system || ctx.is_admin || desc.roles.iter().any(|r| ctx.has_role(r))),
@@ -2482,6 +2510,11 @@ impl Kernel {
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
+        // An owned connection, as it is and as it would be, is its app's to save (conn-owned).
+        if let Some((_, d)) = &before {
+            as_owner(ctx, &serde_json::from_value(d.clone()).map_err(Error::internal)?, &input.name)?;
+        }
+        as_owner(ctx, &input.description, &input.name)?;
         if let Some(s) = &input.secrets {
             // What the platform keeps among them (a registered client, a DPoP key) stays, while the hosts it was kept
             // for are the ones the description reaches.
@@ -2566,6 +2599,9 @@ impl Kernel {
             return Err(Error::field("secrets", "any_host: a description that reads any host has no secrets"));
         }
         let held = lock_secrets(&mut tx, self, ctx.tenant, id).await?;
+        let stored: Value =
+            sqlx::query_scalar("select description from conn where tenant_id = $1 and id = $2").bind(ctx.tenant).bind(id).fetch_one(&mut *tx).await?;
+        as_owner(ctx, &serde_json::from_value(stored).map_err(Error::internal)?, "this connection")?;
         let now = store_secrets(&mut tx, self, ctx.tenant, id, held, set.clone(), remove).await?;
         let names: Vec<String> = now.into_keys().filter(|n| !kept_by_platform(n)).collect();
         if names.len() > 20 {
@@ -2643,6 +2679,14 @@ impl Kernel {
         if let Some((app, reason)) = held {
             return Err(Error::Conflict(format!("{app} holds this connection ({reason}): turn it off instead, or remove what {app} uses it for")));
         }
+        let stored: Option<Value> = sqlx::query_scalar("select description from conn where tenant_id = $1 and id = $2 for update")
+            .bind(ctx.tenant)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if let Some(d) = stored {
+            as_owner(ctx, &serde_json::from_value(d).map_err(Error::internal)?, "this connection")?;
+        }
         let n = sqlx::query("delete from conn where tenant_id = $1 and id = $2").bind(ctx.tenant).bind(id).execute(&mut *tx).await?;
         crate::vault::kept::forget(&mut tx, &place(ctx.tenant, id)).await?;
         if n.rows_affected() == 0 {
@@ -2697,6 +2741,8 @@ impl Kernel {
         if !(0..=DEBUG_MAX_MINUTES).contains(&minutes) {
             return Err(Error::field("minutes", format!("0 to {DEBUG_MAX_MINUTES}")));
         }
+        let conn = self.load_connection(ctx.tenant, &id.to_string()).await?;
+        as_owner(ctx, &conn.desc, &conn.name)?;
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         let n = sqlx::query(
             "update conn set debug_until = case when $3 = 0 then null else now() + make_interval(mins => $3::int) end where tenant_id = $1 and id = $2",
@@ -2798,6 +2844,8 @@ pub(crate) async fn install(k: &Kernel, tx: &mut Tx, ctx: &Ctx, c: &PackConnecti
     if let Some(p) = k.description_problem(&ctx.schema, &c.description) {
         return Err(Error::field("description", p));
     }
+    // A pack never brings a connection an app owns: its app makes it (conn-owned).
+    as_owner(ctx, &c.description, &c.name)?;
     let id = Uuid::now_v7();
     sqlx::query("insert into conn (tenant_id, id, name, label, description, enabled, source) values ($1, $2, $3, $4, $5, false, $6)")
         .bind(ctx.tenant)

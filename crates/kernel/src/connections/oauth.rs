@@ -339,6 +339,7 @@ impl Kernel {
     /// [`Kernel::connect_finish`] are.
     pub async fn connect_start_on(&self, ctx: &Ctx, id: Uuid, session: Uuid, host: Option<&str>) -> Result<String> {
         let conn = self.load_connection(ctx.tenant, &id.to_string()).await?;
+        super::as_owner(ctx, &conn.desc, &conn.name)?;
         let (provider, owner) = oauth(&conn)?;
         let owner_id = match owner {
             Owner::Workspace if ctx.is_admin => Uuid::nil(),
@@ -703,6 +704,8 @@ impl Kernel {
 
     /// Whose tokens a call by `ctx` uses: the workspace's, or the caller's own.
     pub(crate) fn token_owner(conn: &Loaded, ctx: &Ctx) -> Result<Uuid> {
+        // Every sign-in and token of an owned connection is its app's alone (conn-owned).
+        super::as_owner(ctx, &conn.desc, &conn.name)?;
         if matches!(conn.desc.auth, Auth::Session { .. } | Auth::Jwt { .. }) {
             return Ok(Uuid::nil());
         }
@@ -854,6 +857,7 @@ impl Kernel {
     /// offers that; the tokens are gone here whatever it says. Whether the provider confirmed.
     pub async fn connect_remove(&self, ctx: &Ctx, id: Uuid) -> Result<bool> {
         let conn = self.load_connection(ctx.tenant, &id.to_string()).await?;
+        super::as_owner(ctx, &conn.desc, &conn.name)?;
         if matches!(conn.desc.auth, Auth::Session { .. } | Auth::Jwt { .. }) {
             if !ctx.is_admin {
                 return Err(Error::Forbidden("the workspace's account is disconnected by an administrator".into()));
@@ -1070,6 +1074,7 @@ impl Kernel {
             return Err(Error::Forbidden("connections are configured by administrators".into()));
         }
         let conn = self.load_connection(ctx.tenant, &id.to_string()).await?;
+        super::as_owner(ctx, &conn.desc, &conn.name)?;
         if !matches!(conn.desc.auth, Auth::Session { .. }) {
             return Err(Error::invalid(format!("{} does not sign in with a session", conn.name)));
         }
@@ -1123,7 +1128,8 @@ impl Kernel {
         let due: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
             "select t.tenant_id, t.conn_id, t.user_id from conn_token t join conn c on c.tenant_id = t.tenant_id and c.id = t.conn_id \
              where t.status = 'connected' and t.expires_at is not null and t.expires_at < $1 + make_interval(mins => $2::int) \
-               and not ferrum_workspace_held(t.tenant_id) limit 200",
+               and not ferrum_workspace_held(t.tenant_id) \
+               and not coalesce((c.description->>'exclusive')::boolean, false) limit 200",
         )
         .bind(now)
         .bind(REFRESH_AHEAD_MINUTES)
@@ -1156,6 +1162,10 @@ impl JobHandler for Refresh {
         let conn_id = job.payload["connection"].as_str().unwrap_or_default();
         let owner: Uuid = job.payload["user"].as_str().and_then(|s| s.parse().ok()).unwrap_or_default();
         let conn = k.load_connection(job.tenant_id, conn_id).await?;
+        // An owned connection is refreshed by its app's own calls, never by a job nobody started (conn-owned).
+        if conn.desc.exclusive {
+            return Ok(json!({"refreshed": false, "why": format!("{} is managed by {}", conn.name, conn.desc.apps.join(", "))}));
+        }
         // Within the window the sweep queued it for: refreshed now, ahead of its calls.
         let mut tx = k.db.system_tenant_tx(job.tenant_id).await?;
         sqlx::query(
