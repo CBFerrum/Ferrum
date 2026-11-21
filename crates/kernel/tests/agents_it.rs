@@ -3,6 +3,7 @@
 //! switch, a pause and a revocation refusing the next request on any replica; its rates; its keys; its owner's erasure;
 //! a sandbox's copy; and the build switch's decision.
 
+use ferrum_kernel::agent::{Choice, Offer, Reach};
 use ferrum_kernel::ctx::{Access, Action, action_scope, transition_gate};
 use ferrum_kernel::zones::{Credential, Entry, Placed, Zones};
 use ferrum_kernel::{Ctx, Kernel, KernelSettings, Made, Result, agent};
@@ -962,5 +963,167 @@ fn an_owner_who_loses_a_role_narrows_its_agents_next_request() {
         assert_eq!(as_agent(k, &asha, id).await.unwrap().perms.access("Quote", Action::Read), Access::Own);
         k.set_user_roles(&ws.admin, asha.user, &[]).await.unwrap();
         assert_eq!(as_agent(k, &asha, id).await.unwrap().perms.access("Quote", Action::Read), Access::None, "its owner's rights as they are now");
+    });
+}
+
+// ── AG-3: signing in ──
+
+const REDIRECT: &str = "https://claude.example/api/mcp/auth_callback";
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+/// A one-time code for `client` that `ctx` gave at their screen, connecting as `choice`.
+async fn consent(k: &Kernel, ctx: &Ctx, client: &str, choice: Choice) -> Result<String> {
+    k.oauth_issue_code_for(ctx, client, REDIRECT, CHALLENGE, "S256", &choice).await
+}
+
+fn new(name: &str, reach: Reach) -> Choice {
+    Choice::New { name: name.into(), reach }
+}
+
+#[test]
+fn consent_makes_an_agent_and_its_code_names_it() {
+    run(async {
+        let (kit, ws, _admin) = workspace("consent").await;
+        let k = &kit.k;
+        let client = k.oauth_register(Some("Claude".into()), vec![REDIRECT.into()]).await.unwrap();
+        let asha = ws.user("asha@consent.test", &["Clerk"]).await;
+        let screen = at_screen(k, &asha).await;
+        // Only by the person at their screen, and never as the person's own grant.
+        refused(consent(k, &asha, &client.id, new("Claude", Reach::Read)).await, "at screen", "connecting an AI assistant");
+        refused(k.oauth_issue_code(&screen, &client.id, REDIRECT, CHALLENGE, "S256").await, "invalid", "as an agent");
+        let code = consent(k, &screen, &client.id, new("Claude", Reach::Read)).await.unwrap();
+        let grant = k.oauth_redeem_code(&client.id, &code, REDIRECT, VERIFIER).await.unwrap();
+        let agent = grant.agent.expect("the grant names its agent");
+        let a = k.agent(&screen, agent).await.unwrap();
+        assert_eq!(a["grants"]["entities"], json!({"*": ["read"]}));
+        assert_eq!((a["connected"]["oauth_client"].clone(), a["connected"]["redirect"].clone()), (json!(client.id), json!(REDIRECT)));
+        assert_eq!(k.oauth_refresh(&client.id, &grant.refresh_token).await.unwrap().agent, Some(agent), "a refresh names it still");
+        // Agents off: no code.
+        settings(k, &at_screen(k, &ws.admin).await, json!({"enabled": false})).await;
+        refused(consent(k, &screen, &client.id, new("Again", Reach::Read)).await, "agents off", "turned off");
+    });
+}
+
+#[test]
+fn connect_again_keeps_or_replaces_the_reach_of_ones_own_agent_only() {
+    run(async {
+        let (kit, ws, _admin) = workspace("again").await;
+        let k = &kit.k;
+        let client = k.oauth_register(Some("Claude".into()), vec![REDIRECT.into()]).await.unwrap();
+        let other = k.oauth_register(Some("Other".into()), vec![REDIRECT.into()]).await.unwrap();
+        let asha = at_screen(k, &ws.user("asha@again.test", &["Clerk"]).await).await;
+        let bo = at_screen(k, &ws.user("bo@again.test", &["Clerk"]).await).await;
+        let code = consent(k, &asha, &client.id, new("Claude", Reach::Read)).await.unwrap();
+        let agent = k.oauth_redeem_code(&client.id, &code, REDIRECT, VERIFIER).await.unwrap().agent.unwrap();
+        // The page offers it again, with where it returned.
+        let Offer::Open { agents, may_make } = k.consent_offer(&asha, &client.id).await.unwrap() else { panic!("agents are open") };
+        assert!(may_make && agents.len() == 1 && agents[0].0 == agent && agents[0].3.as_deref() == Some(REDIRECT), "{agents:?}");
+        // As it is: nothing changes; a reach chosen: its grants replaced, its revision moved on.
+        consent(k, &asha, &client.id, Choice::Existing { id: agent, reach: None }).await.unwrap();
+        assert_eq!(k.agent(&asha, agent).await.unwrap()["revision"], 1);
+        consent(k, &asha, &client.id, Choice::Existing { id: agent, reach: Some(Reach::All) }).await.unwrap();
+        let a = k.agent(&asha, agent).await.unwrap();
+        assert_eq!((a["revision"].clone(), a["grants"]["entities"]["*"].clone()), (json!(2), json!(["cancel", "create", "delete", "read", "submit", "write"])));
+        // Never another's, another client's, or a revoked one.
+        refused(consent(k, &bo, &client.id, Choice::Existing { id: agent, reach: None }).await, "not found", "agent");
+        refused(consent(k, &asha, &other.id, Choice::Existing { id: agent, reach: None }).await, "forbidden", "choose again");
+        k.set_agent_state(&asha, agent, "revoke").await.unwrap();
+        let live: i64 = scalar(k, "select count(*) from oauth_refresh where agent_id = $1 and revoked_at is null", agent).await;
+        assert_eq!(live, 0, "revoking it ends its refresh tokens at once");
+        refused(consent(k, &asha, &client.id, Choice::Existing { id: agent, reach: None }).await, "forbidden", "choose again");
+    });
+}
+
+#[test]
+fn a_revoked_agents_refresh_revokes_the_family() {
+    run(async {
+        let (kit, ws, _admin) = workspace("family").await;
+        let k = &kit.k;
+        let client = k.oauth_register(Some("Claude".into()), vec![REDIRECT.into()]).await.unwrap();
+        let asha = at_screen(k, &ws.user("asha@family.test", &["Clerk"]).await).await;
+        let first = k.oauth_redeem_code(&client.id, &consent(k, &asha, &client.id, new("One", Reach::Read)).await.unwrap(), REDIRECT, VERIFIER).await.unwrap();
+        let one = first.agent.unwrap();
+        // Paused: its grant still turns (each use is refused at the door; resuming asks no consent again).
+        k.set_agent_state(&asha, one, "pause").await.unwrap();
+        let second = k.oauth_refresh(&client.id, &first.refresh_token).await.expect("a paused agent's grant turns");
+        k.set_agent_state(&asha, one, "resume").await.unwrap();
+        // Expired, with nothing else ending its tokens: the refresh reads the agent and ends the whole family.
+        let mut tx = k.db.system_tx().await.unwrap();
+        sqlx::query("update agent set expires_at = now() - interval '1 second' where id = $1").bind(one).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        refused(k.oauth_refresh(&client.id, &second.refresh_token).await, "invalid", "invalid_grant");
+        let live: i64 = scalar(k, "select count(*) from oauth_refresh where agent_id = $1 and revoked_at is null", one).await;
+        assert_eq!(live, 0, "the family is ended");
+        // An expired agent is not offered again.
+        let Offer::Open { agents, .. } = k.consent_offer(&asha, &client.id).await.unwrap() else { panic!("agents are open") };
+        assert!(agents.is_empty(), "{agents:?}");
+        // Revoked before its code is redeemed: no token.
+        let client = k.oauth_register(Some("Second".into()), vec![REDIRECT.into()]).await.unwrap();
+        let code = consent(k, &asha, &client.id, new("Two", Reach::Read)).await.unwrap();
+        let two = k.consent_offer(&asha, &client.id).await.map(|o| match o {
+            Offer::Open { agents, .. } => agents.iter().find(|a| a.1 == "Two").map(|a| a.0),
+            _ => None,
+        });
+        k.set_agent_state(&asha, two.unwrap().unwrap(), "revoke").await.unwrap();
+        refused(k.oauth_redeem_code(&client.id, &code, REDIRECT, VERIFIER).await, "invalid", "invalid_grant");
+    });
+}
+
+#[test]
+fn old_third_party_grants_are_gone() {
+    run(async {
+        let (kit, ws, _admin) = workspace("oldgrants").await;
+        let k = &kit.k;
+        let client = k.oauth_register(Some("Old".into()), vec![REDIRECT.into()]).await.unwrap();
+        for table in ["oauth_refresh", "oauth_code"] {
+            let sql = match table {
+                "oauth_refresh" => {
+                    "insert into oauth_refresh (token_hash, client_id, tenant_id, user_id, scope, expires_at, token_version) \
+                                    values ($1, $2, $3, $4, 'ferrum', now() + interval '1 day', 1)"
+                }
+                _ => {
+                    "insert into oauth_code (code_hash, client_id, tenant_id, user_id, redirect_uri, code_challenge, scope, expires_at) \
+                      values ($1, $2, $3, $4, 'x', 'x', 'ferrum', now() + interval '1 day')"
+                }
+            };
+            let mut tx = k.db.system_tx().await.unwrap();
+            let r = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(Uuid::now_v7().to_string())
+                .bind(&client.id)
+                .bind(ws.tenant)
+                .bind(ws.admin.user)
+                .execute(&mut *tx)
+                .await;
+            assert!(r.is_err(), "{table}: a third-party grant names an agent, by the database");
+        }
+    });
+}
+
+#[test]
+fn every_transaction_of_an_agents_request_names_it() {
+    run(async {
+        let (kit, _ws, admin) = workspace("named-tx").await;
+        let k = kit.k.clone();
+        let id = make(&k, &admin, json!({"name": "Traced"})).await;
+        let owner = request(&k, &admin, "10.1.2.3").await;
+        let tenant = owner.tenant;
+        let named = |k: Arc<Kernel>| async move {
+            let mut tx = k.db.tenant_tx(tenant).await.unwrap();
+            let v: Option<String> = sqlx::query_scalar("select nullif(current_setting('ferrum.agent', true), '')").fetch_one(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+            v
+        };
+        let (k1, k2) = (k.clone(), k.clone());
+        let seen = ferrum_kernel::Trace::default()
+            .scope(async move {
+                k1.agent_ctx(&owner, id).await.unwrap();
+                let here = named(k1.clone()).await;
+                let spawned = ferrum_kernel::Trace::spawn(named(k2)).await.unwrap();
+                (here, spawned)
+            })
+            .await;
+        assert_eq!(seen, (Some(id.to_string()), Some(id.to_string())), "the request's transactions and the work it spawns");
+        assert_eq!(named(k).await, None, "nothing outside the request");
     });
 }

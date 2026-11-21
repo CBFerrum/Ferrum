@@ -54,6 +54,9 @@ struct TokenSession {
     step_up_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The site host a site session works on alone (BD-89).
     host: Option<String>,
+    /// The agent an agent's key or OAuth token is (crates/kernel/src/agent.rs): it works only through [`Auth`], on the
+    /// routes [`agent_may_call`] lists, as that agent.
+    agent: Option<Uuid>,
 }
 
 impl TokenSession {
@@ -113,7 +116,7 @@ async fn session_of(st: &crate::state::AppState, token: &str, address: &str, act
         if door == Door::Site {
             return Err(ApiError(Error::Unauthorized(NOT_A_SITE_SESSION.into())));
         }
-        let (s, scope, narrowed) = st.kernel.api_key_session(token, address).await?;
+        let (s, scope, narrowed, agent) = st.kernel.verify_key(token, address).await?;
         narrowed_key_at(narrowed, door)?;
         // Support keys go through like anyone's: the role behind them decides what they reach.
         let records = match scope.as_deref() {
@@ -122,7 +125,7 @@ async fn session_of(st: &crate::state::AppState, token: &str, address: &str, act
                 ApiError(Error::Unauthorized("this key has a single purpose (calendar and contacts apps, or an identity provider) and works only there".into()))
             })?),
         };
-        st.user_limiter.check_local(&net(address), &format!("{}|{}", s.tenant, s.user))?;
+        st.user_limiter.check_local(&net(address), &limited(s.tenant, s.user, agent))?;
         crate::request_metrics::note_workspace(s.tenant);
         return Ok(TokenSession {
             session: s,
@@ -131,9 +134,10 @@ async fn session_of(st: &crate::state::AppState, token: &str, address: &str, act
             bound: None,
             app: None,
             records,
-            credential: Credential::ApiKey,
+            credential: if agent.is_some() { Credential::Agent } else { Credential::ApiKey },
             step_up_at: None,
             host: None,
+            agent,
         });
     }
     let data = st.sessions.validate(token).await.ok_or_else(|| ApiError(Error::Unauthorized("session expired or invalid; please sign in again".into())))?;
@@ -152,8 +156,8 @@ async fn session_of(st: &crate::state::AppState, token: &str, address: &str, act
             Some(v) => Ok(Some(v.as_str().and_then(|s| s.parse::<Uuid>().ok()).ok_or_else(|| ApiError(Error::Unauthorized("invalid session".into())))?)),
         }
     };
-    let (sid, bound) = (claim("sid")?, claim("bsid")?);
-    st.user_limiter.check_local(&net(address), &format!("{tenant}|{user}"))?;
+    let (sid, bound, agent) = (claim("sid")?, claim("bsid")?, claim("agent")?);
+    st.user_limiter.check_local(&net(address), &limited(tenant, user, agent))?;
     let (mut step_up_at, mut host) = (None, None);
     if let Some(device) = sid.or(bound) {
         let state = st.kernel.check_session_as(tenant, user, device, active).await?;
@@ -167,7 +171,13 @@ async fn session_of(st: &crate::state::AppState, token: &str, address: &str, act
         None => None,
         Some(v) => Some(v.as_str().filter(|a| crate::appmgr::valid_id(a)).ok_or_else(|| ApiError(Error::Unauthorized("invalid session".into())))?.to_string()),
     };
-    let credential = if app.is_some() {
+    // An agent's token is an OAuth client's, never an app's or a browser's.
+    if agent.is_some() && (app.is_some() || sid.is_some() || bound.is_some() || !claims.contains_key("client_id")) {
+        return Err(ApiError(Error::Unauthorized("invalid session".into())));
+    }
+    let credential = if agent.is_some() {
+        Credential::Agent
+    } else if app.is_some() {
         Credential::AppToken
     } else if claims.contains_key("client_id") {
         Credential::OAuth
@@ -187,7 +197,73 @@ async fn session_of(st: &crate::state::AppState, token: &str, address: &str, act
         credential,
         step_up_at,
         host,
+        agent,
     })
+}
+
+/// What the per-replica limiter counts a credential's calls by: its person's, or its agent's.
+fn limited(tenant: Uuid, user: Uuid, agent: Option<Uuid>) -> String {
+    match agent {
+        Some(a) => format!("{tenant}|agent:{a}"),
+        None => format!("{tenant}|{user}"),
+    }
+}
+
+/// Refused unless `t` is a person's credential: an agent's works only through [`Auth`] (A2-A3 F3).
+fn no_agent(t: &TokenSession) -> Result<(), ApiError> {
+    match t.agent {
+        Some(_) => Err(ApiError(Error::Forbidden(AGENTS_ONLY.into()))),
+        None => Ok(()),
+    }
+}
+
+/// What an agent's credential is told anywhere but its routes.
+const AGENTS_ONLY: &str = "an agent's credential works only for the records it may read, the catalog and /mcp";
+
+/// The routes an agent's credential calls (A2-A3 F3), by method and the path's decoded segments: anything else is refused
+/// before anything of the workspace is read.
+pub(crate) fn agent_may_call(method: &axum::http::Method, path: &str) -> bool {
+    use axum::http::Method as M;
+    let Some(segments) = decoded(path) else { return false };
+    let s: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let read = *method == M::GET || *method == M::HEAD;
+    let post = *method == M::POST;
+    match s.as_slice() {
+        ["mcp"] => post,
+        ["api", "v1", _] | ["api", "v1", _, "_duplicates"] => read,
+        ["api", "v1", _, "_calc"] => post,
+        ["api", "v1", _, _] | ["api", "v1", _, _, "approval" | "print" | "audit"] => read,
+        ["api", "meta", ..] | ["api", "search"] | ["api", "app", "studio", "catalog"] | ["api", "app", "studio", "catalog", _] => read,
+        ["api", "app", "studio", "catalog", _, "invoke"] => post,
+        ["api", "agent-requests", _] => read,
+        ["api", "agent-requests", _, "cancel"] => post,
+        _ => false,
+    }
+}
+
+/// A path's segments, each percent-decoded; none for one with an empty segment, a dot segment, a slash or backslash
+/// inside a segment, or text that is not UTF-8.
+fn decoded(path: &str) -> Option<Vec<String>> {
+    let rest = path.strip_prefix('/')?;
+    rest.split('/')
+        .map(|seg| {
+            let bytes = seg.as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%' {
+                    let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+                    out.push(u8::from_str_radix(hex, 16).ok()?);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            let seg = String::from_utf8(out).ok()?;
+            (!seg.is_empty() && seg != "." && seg != ".." && !seg.contains(['/', '\\'])).then_some(seg)
+        })
+        .collect()
 }
 
 /// Why a session is refused at a door that is not its own (BD-89).
@@ -255,6 +331,7 @@ async fn only_through_the_api(st: &crate::state::AppState, ctx: &Ctx, method: &s
 pub async fn ctx_from_token(st: &crate::state::AppState, token: &str, request_id: String, entry: &Arc<Entry>, active: bool) -> Result<Ctx, ApiError> {
     let t = session_of(st, token, &entry.address, active, Door::Elsewhere).await?;
     no_app_token(&t)?;
+    no_agent(&t)?;
     if t.setup_only {
         return Err(ApiError(Error::Forbidden("set up two-factor sign-in first; this workspace requires it".into())));
     }
@@ -286,7 +363,7 @@ async fn caller(st: &crate::state::AppState, parts: &Parts) -> Result<(Ctx, Opti
 /// See [`caller`]; for handlers that read the request themselves. `.1` is the browser session
 /// behind the credential (the cookie's, or the one a page's bearer token is bound to).
 pub async fn caller_on(st: &crate::state::AppState, method: &axum::http::Method, headers: &HeaderMap) -> Result<(Ctx, Option<Uuid>), ApiError> {
-    let (ctx, device, app, records) = caller_with_app(st, method, headers, None).await?;
+    let (ctx, device, app, records) = caller_with_app(st, method, headers, None, None).await?;
     if app.is_some() {
         return Err(ApiError(Error::Unauthorized("an app token works only for its app's calls to the API".into())));
     }
@@ -303,12 +380,14 @@ const RECORDS_ONLY: &str = "this key reaches records and their metadata only, th
 /// [`caller_on`], where an app token is welcome: `.2` names its app and `.3` holds a records key's
 /// grants (the caller narrows to them).
 /// With a `place`, the request also waits for its turn among its workspace's, before anything of the
-/// workspace's is read.
+/// workspace's is read. An agent's credential is taken only with the request's `path`, one [`agent_may_call`] lists;
+/// the context is then the agent's (crates/kernel/src/agent.rs).
 async fn caller_with_app(
     st: &crate::state::AppState,
     method: &axum::http::Method,
     headers: &HeaderMap,
     place: Option<&crate::state::Place>,
+    path: Option<&str>,
 ) -> Result<(Ctx, Option<Uuid>, Option<String>, Option<BTreeMap<String, BTreeSet<String>>>), ApiError> {
     let rid = request_id(headers);
     let (token, from_cookie) = match bearer(headers) {
@@ -331,6 +410,9 @@ async fn caller_with_app(
     if t.setup_only {
         return Err(ApiError(Error::Forbidden("set up two-factor sign-in first; this workspace requires it".into())));
     }
+    if t.agent.is_some() && !path.is_some_and(|p| agent_may_call(method, p)) {
+        return Err(ApiError(Error::Forbidden(AGENTS_ONLY.into())));
+    }
     if let Some(place) = place {
         st.shares.take(place, t.session.tenant).await?;
     }
@@ -341,6 +423,10 @@ async fn caller_with_app(
     }
     let entry = crate::zone::entry(st, headers, t.credential).await;
     let ctx = st.kernel.request_ctx_as(t.session.tenant, t.session.user, Some(t.session.token_version), rid, &entry, t.at_screen()).await?.proved(t.step_up_at);
+    let ctx = match t.agent {
+        Some(agent) => st.kernel.agent_ctx(&ctx, agent).await?,
+        None => ctx,
+    };
     Ok((ctx, t.device(), t.app, t.records))
 }
 
@@ -404,7 +490,10 @@ impl FromRequestParts<AppContext> for Auth {
     async fn from_request_parts(parts: &mut Parts, state: &AppContext) -> Result<Self, Self::Rejection> {
         let st = app_state(state)?;
         let place = parts.extensions.get::<crate::state::Place>().cloned();
-        let (mut ctx, _, token_app, records) = caller_with_app(&st, &parts.method, &parts.headers, place.as_ref()).await?;
+        let (mut ctx, _, token_app, records) = caller_with_app(&st, &parts.method, &parts.headers, place.as_ref(), Some(parts.uri.path())).await?;
+        if ctx.agent.is_some() && parts.headers.contains_key("x-ferrum-app") {
+            return Err(ApiError(Error::Forbidden(AGENTS_ONLY.into())));
+        }
         not_outside_administration(parts.uri.path(), &ctx)?;
         // Administration where the zone keeps administrators out (crate::zones, level 2): refused as level 1 refuses,
         // naming where the whole workspace opens. Nobody is an administrator there, so nothing else is lost.
@@ -529,6 +618,7 @@ async fn setup_caller(parts: &Parts, state: &AppContext, programs: bool) -> Resu
     };
     let t = session_of(&st, &token, &client_ip(&parts.headers), true, Door::Elsewhere).await?;
     no_app_token(&t)?;
+    no_agent(&t)?;
     if t.sid.is_some() {
         return Err(ApiError(Error::Unauthorized("this token works only as the browser's session cookie".into())));
     }
@@ -687,6 +777,54 @@ mod tests {
         assert!(narrowed_key_at(true, Door::Capabilities).is_ok());
         assert!(matches!(narrowed_key_at(true, Door::Elsewhere), Err(ApiError(Error::Forbidden(_)))));
         assert!(narrowed_key_at(false, Door::Elsewhere).is_ok() && narrowed_key_at(false, Door::Capabilities).is_ok(), "a whole key, as before");
+    }
+
+    #[test]
+    fn agents_call_only_their_routes() {
+        use axum::http::Method as M;
+        let id = "0195f5d0-0000-7000-8000-000000000000";
+        for (m, p) in [
+            (M::POST, "/mcp".to_string()),
+            (M::GET, "/api/v1/Customer".into()),
+            (M::HEAD, format!("/api/v1/Customer/{id}")),
+            (M::GET, format!("/api/v1/Customer/{id}/audit")),
+            (M::GET, "/api/v1/Customer/_duplicates".into()),
+            (M::POST, "/api/v1/Customer/_calc".into()),
+            (M::GET, "/api/meta".into()),
+            (M::GET, "/api/meta/Customer".into()),
+            (M::GET, "/api/search".into()),
+            (M::GET, "/api/app/studio/catalog/selling.quote.submit".into()),
+            (M::POST, "/api/app/studio/catalog/selling.quote.submit/invoke".into()),
+            (M::GET, format!("/api/agent-requests/{id}")),
+            (M::POST, format!("/api/agent-requests/{id}/cancel")),
+        ] {
+            assert!(agent_may_call(&m, &p), "{m} {p}");
+        }
+        for (m, p) in [
+            (M::GET, "/mcp".to_string()),
+            (M::POST, "/api/v1/Customer".into()),
+            (M::PUT, format!("/api/v1/Customer/{id}")),
+            (M::DELETE, format!("/api/v1/Customer/{id}")),
+            (M::POST, format!("/api/v1/Customer/{id}/submit")),
+            (M::GET, "/api/auth/me".into()),
+            (M::POST, "/api/auth/api_keys".into()),
+            (M::POST, "/api/agents".into()),
+            (M::GET, "/api/admin/users".into()),
+            (M::POST, "/api/oauth/authorize".into()),
+            (M::GET, "/api/v1/Customer/x/y/z".into()),
+            // Decoded before it is matched: an encoded dot segment, slash or backslash is no route of theirs.
+            (M::GET, "/api/v1/%2e%2e/admin".into()),
+            (M::GET, "/api/meta/..%2fadmin".into()),
+            (M::GET, "/api/v1/Customer%2Fsecret".into()),
+            (M::GET, "/api//v1/Customer".into()),
+            (M::GET, "/api/meta/%5c".into()),
+            (M::GET, "/api/meta/%zz".into()),
+            (M::GET, "/api/agent-requests/x/decide".into()),
+            (M::POST, format!("/api/agent-requests/{id}/decide")),
+        ] {
+            assert!(!agent_may_call(&m, &p), "{m} {p}");
+        }
+        assert!(agent_may_call(&M::GET, "/api/v1/Sales%20Invoice"), "an encoded space is a segment's own");
     }
 
     #[test]

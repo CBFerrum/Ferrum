@@ -19,7 +19,6 @@ use ferrum_server::state::AppState;
 use loco_rs::app::{AppContext, Hooks};
 use loco_rs::environment::Environment;
 use serde_json::{Value, json};
-use sha2::Digest;
 use std::sync::Arc;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -102,26 +101,6 @@ async fn sign_in(s: &Server, email: &str, page: bool) -> (Option<String>, Option
     let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
     let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (v["token"].as_str().map(str::to_string), cookie)
-}
-
-async fn oauth_token(s: &Server, k: &Kernel, ctx: &Ctx) -> String {
-    let client = k.oauth_register(Some("it".into()), vec!["http://127.0.0.1:9/cb".into()]).await.unwrap();
-    let verifier = "v".repeat(50);
-    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()));
-    let code = k.oauth_issue_code(ctx, &client.id, "http://127.0.0.1:9/cb", &challenge, "S256").await.unwrap();
-    let form =
-        format!("grant_type=authorization_code&code={code}&redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Fcb&code_verifier={verifier}&client_id={}", client.id);
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri("/oauth/token")
-        .header(header::HOST, STAFF_HOST)
-        .header("x-forwarded-for", "10.1.2.3")
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(Body::from(form))
-        .unwrap();
-    let res = s.router.clone().oneshot(req).await.unwrap();
-    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
-    serde_json::from_slice::<Value>(&bytes).unwrap()["access_token"].as_str().unwrap().to_string()
 }
 
 /// A refusal by zone: 403, `zone`, naming the staff address.
@@ -278,16 +257,12 @@ async fn scenario() {
     let (admin_token, admin_cookie) = (sign_in(&open, "admin@acme.test", false).await.0.unwrap(), sign_in(&open, "admin@acme.test", true).await.1.unwrap());
     let staff_key = k.create_api_key(&admin, staff, "it", None, None).await.unwrap().1;
     let staff_dav = k.create_api_key(&admin, staff, "dav", None, Some("dav")).await.unwrap().1;
-    let staff_oauth = oauth_token(&open, &k, &full).await;
+    // An OAuth client is an agent now (A2-A3 F2): the staff member's agent, at MCP.
+    let staff_agent = common::agent_key(&k, &full, json!({"entities": {"*": ["read"]}})).await;
     let admin_key = k.create_api_key(&admin, root, "it", None, None).await.unwrap().1;
     let portal_token = sign_in(&open, "portal@acme.test", false).await.0.unwrap();
     let service_key = k.create_api_key(&admin, service, "it", None, None).await.unwrap().1;
-    let creds = [
-        ("token", Cred::Bearer(&staff_token)),
-        ("cookie", Cred::Cookie(&staff_cookie)),
-        ("api key", Cred::Bearer(&staff_key)),
-        ("oauth", Cred::Bearer(&staff_oauth)),
-    ];
+    let creds = [("token", Cred::Bearer(&staff_token)), ("cookie", Cred::Cookie(&staff_cookie)), ("api key", Cred::Bearer(&staff_key))];
 
     // ── The wall, for every credential of the staff member ──
     let visible = [
@@ -368,13 +343,13 @@ async fn scenario() {
         assert!(!work.contains("look") && !work.contains(&ticket.to_string()), "{name}: my work: {work}");
         for (method, params) in [("resources/list", json!({})), ("resources/read", json!({"uri": "ferrum://overview"}))] {
             let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+            // MCP is for agents: a person's own credential, of whatever kind, is refused (A2-A3 2.10).
             let (status, here) = call(&sales, Method::POST, SALES_HOST, "/mcp", cred, Some(body.clone())).await;
-            if name == "cookie" {
-                assert_eq!(status, StatusCode::UNAUTHORIZED, "an agent's credential is a bearer one: {here}");
-                continue;
-            }
-            let (_, there) = call(&open, Method::POST, SALES_HOST, "/mcp", cred, Some(body)).await;
-            assert!(!here.contains("Ticket") && here.contains("Lead") && there.contains("Ticket"), "{name}: MCP {method}: {here}");
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{name}: a person's own credential at MCP: {here}");
+            let agent = Cred::Bearer(&staff_agent);
+            let (_, here) = call(&sales, Method::POST, SALES_HOST, "/mcp", agent, Some(body.clone())).await;
+            let (_, there) = call(&open, Method::POST, SALES_HOST, "/mcp", agent, Some(body)).await;
+            assert!(!here.contains("Ticket") && here.contains("Lead") && there.contains("Ticket"), "the staff member's agent: MCP {method}: {here}");
         }
     }
     // Files: one on the ticket answers as a file that is not there.

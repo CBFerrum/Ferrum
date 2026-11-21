@@ -1,8 +1,9 @@
 //! `/mcp`: the Model Context Protocol over stateless Streamable HTTP (revisions 2026-07-28, 2025-11-25 and
 //! 2025-06-18; `ferrum_mcp::serve` checks the protocol's headers and answers). Each POST carries one JSON-RPC message
-//! and gets a JSON reply, so any replica can serve any call. A client is a program, never a browser page:
-//! `Authorization: Bearer <session token, API key or OAuth token>` only, and a page of another origin is refused
-//! (`Origin`). It reads under the workspace's policy for the assistant (`Assistant::ai_policy`).
+//! and gets a JSON reply, so any replica can serve any call. A client is an agent (A2-A3 2.10), never a person's own
+//! credential and never a browser page: `Authorization: Bearer <an agent's key or OAuth token>` only, and a page of
+//! another origin is refused (`Origin`). What it reads is held to its agent's data policy; the assistant's policy has no
+//! say here, and the workspace's `agents` switch and the agent's pause shut it.
 
 use crate::error::ApiError;
 use crate::extract::BearerAuth;
@@ -44,12 +45,10 @@ async fn post(State(app): State<AppContext>, mut parts: Parts, body: Bytes) -> R
         Err(ApiError(e)) if e.status() == 401 => return unauthorized(&st, &parts.headers, e.to_string()),
         Err(e) => return e.into_response(),
     };
-    // An MCP client is an AI agent: what it reads goes on to its provider. The workspace's policy for the assistant is
-    // its too: shut where the assistant is turned off, and what may not go to a provider is not read.
-    let ctx = match st.assistant.ai_policy(&st.kernel, ctx.tenant).await {
-        Ok(policy) => ctx.for_provider(policy.egress),
-        Err(e) => return ApiError(e).into_response(),
-    };
+    // An MCP client is an agent a person set: its owner's own credential is not taken here.
+    if ctx.agent.is_none() {
+        return unauthorized(&st, &parts.headers, "MCP is for agents: connect this client through OAuth, or use an agent's key".into());
+    }
     let h = |name: &str| parts.headers.get(name).map(HeaderValue::as_bytes);
     let headers = ferrum_mcp::Headers { protocol_version: h("mcp-protocol-version"), method: h("mcp-method"), name: h("mcp-name") };
     // The App Manager's tools (administrators only) beside the platform's.
