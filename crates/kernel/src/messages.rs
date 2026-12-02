@@ -1230,7 +1230,7 @@ pub const REPLY_TEMPLATE: &str = "core.reply";
 /// What `ferrum.message` was given, checked where it enters, and whether `ctx` may send it: with a `record`, someone who
 /// reads it and may change it (no one outside), and only a template about that record's entity or [`REPLY_TEMPLATE`]
 /// (one about no record is an administrator's); without a record, an administrator. [`REPLY_TEMPLATE`] needs a record,
-/// and goes only to a number that wrote in on it or is one of its phone fields. At most [`SENDER_PER_HOUR`] recipients an
+/// and goes only to a number that wrote in on it or is one of its phone fields. At most [`SENDER_PER_HOUR`] messages an
 /// hour for one sender.
 pub(crate) async fn from_capability(k: &Kernel, tx: &mut Tx, ctx: &Ctx, input: &Value) -> Result<Message> {
     let bad = |field: &str, why: &str| Error::field(field, why);
@@ -1335,8 +1335,8 @@ pub(crate) async fn from_capability(k: &Kernel, tx: &mut Tx, ctx: &Ctx, input: &
             }
         }
     }
-    // At most SENDER_PER_HOUR recipients an hour for one sender through the gate, counted with the sends it made; two
-    // calls of one sender wait for each other while they count.
+    // At most SENDER_PER_HOUR messages an hour for one sender through the gate, counted with the sends it made; two
+    // calls of one sender wait for each other while they count. A caller who is no person (the system) is not counted.
     sqlx::query("select pg_advisory_xact_lock(hashtextextended('ferrum.message.sender ' || $1::text || ' ' || $2::text, 0))")
         .bind(ctx.tenant)
         .bind(ctx.user)
@@ -1350,13 +1350,15 @@ pub(crate) async fn from_capability(k: &Kernel, tx: &mut Tx, ctx: &Ctx, input: &
     .bind(ctx.user)
     .fetch_one(&mut **tx)
     .await?;
-    if sent + to.len() as i64 > SENDER_PER_HOUR {
-        return Err(Error::TooManyRequests(format!("one sender sends to at most {SENDER_PER_HOUR} recipients an hour through ferrum.message")));
+    // Messages, not recipients: with `all`, one to each channel tried (S2 review Lb).
+    let each = if all { if channels.is_empty() { def.order().len() } else { channels.len() } } else { 1 };
+    if sent + (to.len() * each.max(1)) as i64 > SENDER_PER_HOUR {
+        return Err(Error::TooManyRequests(format!("one sender sends at most {SENDER_PER_HOUR} messages an hour through ferrum.message")));
     }
     Ok(Message { template, entity, record, to, channels, all, values, ..Default::default() })
 }
 
-/// Recipients one sender reaches an hour through `ferrum.message`.
+/// Messages one sender sends an hour through `ferrum.message`.
 const SENDER_PER_HOUR: i64 = 100;
 
 /// Why a text or chat-app message may not go to `address` on `kind`: asked when it is recorded and again when it is
