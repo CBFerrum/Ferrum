@@ -1180,13 +1180,8 @@ async fn send_with(k: &Kernel, tx: &mut Tx, ctx: &Ctx, m: &Message) -> Result<Ve
                     let channel = connection(tx, ctx.tenant, kind).await?;
                     let refused = if channel.is_none() {
                         Some("no channel configured".to_string())
-                    // A person's own words keep a number's stop too: only codes, receipts and the like go after one.
-                    } else if (promotional || def.key == REPLY_TEMPLATE)
-                        && opted_out(tx, ctx.tenant, &address, kind, &k.erased_marks(ctx.tenant, kind, &address).await?).await?
-                    {
-                        Some("opted out".into())
-                    } else if promotional && cfg.consent_required.iter().any(|c| c == kind) && !consented(tx, ctx.tenant, &address, kind).await? {
-                        Some("no consent recorded".into())
+                    } else if let Some(why) = withheld(k, tx, ctx.tenant, &cfg, kind, &address, promotional, def.key == REPLY_TEMPLATE).await? {
+                        Some(why)
                     } else {
                         over_limit(tx, ctx.tenant, &address, &cfg).await?
                     };
@@ -1332,6 +1327,33 @@ pub(crate) async fn from_capability(k: &Kernel, tx: &mut Tx, ctx: &Ctx, input: &
         }
     }
     Ok(Message { template, entity, record, to, channels, all, values, ..Default::default() })
+}
+
+/// Recipients one sender reaches an hour through `ferrum.message`.
+const SENDER_PER_HOUR: i64 = 100;
+
+/// Why a text or chat-app message may not go to `address` on `kind`: asked when it is recorded and again when it is
+/// delivered, in the delivering transaction (S2 review M2). A promotional message, and a person's own words (`replying`:
+/// a number's stop holds them too; codes, receipts and the like go after one), not to a number that opted out; a
+/// promotional one, on a channel that needs it, not without a recorded consent.
+#[allow(clippy::too_many_arguments)]
+async fn withheld(
+    k: &Kernel,
+    tx: &mut Tx,
+    tenant: Uuid,
+    cfg: &Settings,
+    kind: &str,
+    address: &str,
+    promotional: bool,
+    replying: bool,
+) -> Result<Option<String>> {
+    if (promotional || replying) && opted_out(tx, tenant, address, kind, &k.erased_marks(tenant, kind, address).await?).await? {
+        return Ok(Some("opted out".into()));
+    }
+    if promotional && cfg.consent_required.iter().any(|c| c == kind) && !consented(tx, tenant, address, kind).await? {
+        return Ok(Some("no consent recorded".into()));
+    }
+    Ok(None)
 }
 
 /// Whether `address` gave its consent to promotional messages on `channel` (a recorded `granted`).
@@ -1868,13 +1890,14 @@ impl Kernel {
         let id: Uuid = job.payload["send"].as_str().and_then(|s| s.parse().ok()).ok_or_else(|| Error::invalid("names its send"))?;
         let tenant = job.tenant_id;
         let mut tx = self.db.system_tenant_tx(tenant).await?;
-        let row: Option<(Option<Value>, Option<Uuid>, String)> =
-            sqlx::query_as("select pending, channel_id, channel from message_send where tenant_id = $1 and id = $2 and state in ('queued', 'held') for update")
-                .bind(tenant)
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some((Some(pending), channel_id, kind)) = row else {
+        let row: Option<(Option<Value>, Option<Uuid>, String, Option<String>)> = sqlx::query_as(
+            "select pending, channel_id, channel, template from message_send where tenant_id = $1 and id = $2 and state in ('queued', 'held') for update",
+        )
+        .bind(tenant)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((Some(pending), channel_id, kind, template)) = row else {
             // Moved on by a report while its answer was awaited: what waited to go is kept no longer.
             sqlx::query("update message_send set pending = null where tenant_id = $1 and id = $2 and state not in ('queued', 'held')")
                 .bind(tenant)
@@ -1885,9 +1908,23 @@ impl Kernel {
             return Ok(json!({"done": "already"}));
         };
         let (cfg, _) = workspace(&mut tx, tenant).await?;
-        if pending["promotional"] == json!(true)
-            && let Some(secs) = quiet_for(cfg.quiet_hours.as_ref(), pending["zone"].as_str().unwrap_or("UTC"), Utc::now())
-        {
+        // A stop, or a consent taken back, since it was recorded: it does not go (S2 review M2).
+        let promotional = pending["promotional"] == json!(true);
+        let to = pending["to"].as_str().unwrap_or_default().to_string();
+        if let Some(why) = withheld(self, &mut tx, tenant, &cfg, &kind, &to, promotional, template.as_deref() == Some(REPLY_TEMPLATE)).await? {
+            sqlx::query(
+                "update message_send set state = 'skipped', reason = $3, pending = null, cost = null, cost_currency = null, cost_source = null, \
+                 updated_at = now() where tenant_id = $1 and id = $2",
+            )
+            .bind(tenant)
+            .bind(id)
+            .bind(&why)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(json!({"skipped": why}));
+        }
+        if promotional && let Some(secs) = quiet_for(cfg.quiet_hours.as_ref(), pending["zone"].as_str().unwrap_or("UTC"), Utc::now()) {
             sqlx::query("update message_send set state = 'held', updated_at = now() where tenant_id = $1 and id = $2")
                 .bind(tenant)
                 .bind(id)
@@ -2358,6 +2395,20 @@ impl Kernel {
             if let Some(granted) = choice {
                 let source = if simulated { "a simulated reply" } else { "a reply to a message" };
                 record_choice(&mut tx, tenant, None, &number, &kind, granted, source).await?;
+                // What waits to go to that number and honours a stop is skipped now (delivery asks again, M2).
+                if !granted {
+                    sqlx::query(
+                        "update message_send set state = 'skipped', reason = 'opted out', pending = null, cost = null, cost_currency = null, \
+                           cost_source = null, updated_at = now() where tenant_id = $1 and direction = 'out' and channel = $2 and recipient = $3 \
+                           and state in ('queued', 'held') and (pending->>'promotional' = 'true' or template = $4)",
+                    )
+                    .bind(tenant)
+                    .bind(&kind)
+                    .bind(&number)
+                    .bind(REPLY_TEMPLATE)
+                    .execute(&mut *tx)
+                    .await?;
+                }
             }
             // No number and no words in the event: who reads it reads the message as its record allows.
             let thread = (!thread.is_nil()).then_some(thread);

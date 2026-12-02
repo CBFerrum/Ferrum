@@ -1036,6 +1036,16 @@ fn stop_start_stop_ends_opted_out() {
 }
 
 #[test]
+fn a_stop_or_a_withdrawn_consent_holds_what_waits_to_go() {
+    run(held_at_delivery());
+}
+
+#[test]
+fn a_stop_skips_what_waits_for_that_number() {
+    run(stop_skips_waiting());
+}
+
+#[test]
 fn reports_and_replies_in_one_batch_are_each_applied() {
     run(batch());
 }
@@ -1698,4 +1708,55 @@ async fn cap_sent_by() {
     let system = Ctx::system(admin.tenant, admin.schema.clone());
     let s = send(&k, &system, about(n)).await;
     assert_eq!(row(&k, &admin, s[0].id).await["sent_by"], Value::Null);
+}
+
+/// A promotional text and a reply recorded, then the number opts out (or a consent is withdrawn) before delivery: they
+/// do not go, and the provider is never called (M2).
+async fn held_at_delivery() {
+    let (k, admin, _, seen) = provider_channel(vec![], None).await;
+    let writer = person(&k, &admin, "wri@msg.test", "Writer").await;
+    let n = note(&k, &writer, "Ann").await;
+    let promo = Message {
+        template: "notes.promo".into(),
+        to: to(ANN),
+        channels: vec!["text".into()],
+        values: serde_json::Map::from_iter([("percent".to_string(), json!(20))]),
+        ..Default::default()
+    };
+    let p = send(&k, &admin, promo.clone()).await[0].id;
+    let reply = json!({"template": "core.reply", "entity": "Note", "record": n, "to": [ANN], "values": {"text": "Hello"}});
+    let r: uuid::Uuid = k.invoke(&writer, message(reply, "h-1")).await.unwrap().result["sends"][0]["id"].as_str().unwrap().parse().unwrap();
+    k.set_message_opt_out(&admin, ANN, "text", true).await.unwrap();
+    run_jobs(&k).await;
+    for id in [p, r] {
+        let row = row(&k, &admin, id).await;
+        assert_eq!((row["state"].clone(), row["reason"].clone()), (json!("skipped"), json!("opted out")), "{row}");
+    }
+    // A promotional text recorded before the workspace required consent on text: at delivery it needs one too.
+    let bea = "+491706666666";
+    let q = send(&k, &admin, Message { to: to(bea), ..promo }).await[0].id;
+    assert_eq!(row(&k, &admin, q).await["state"], "queued");
+    let settings = json!({"messages": {"calling_code": "+49", "trunk_prefix": "0", "consent_required": ["text"]}});
+    k.update_tenant_settings(&admin, settings.as_object().unwrap()).await.unwrap();
+    run_jobs(&k).await;
+    assert_eq!(row(&k, &admin, q).await["reason"], "no consent recorded");
+    assert!(seen.lock().unwrap().is_empty(), "the provider was never called");
+}
+
+/// A STOP skips, in its own transaction, the promotional sends and replies waiting for that number on that channel; an
+/// operational one still goes (M2).
+async fn stop_skips_waiting() {
+    let (k, admin, channel, _) = provider_channel(vec![], None).await;
+    let promo = Message {
+        template: "notes.promo".into(),
+        to: to(ANN),
+        channels: vec!["text".into()],
+        values: serde_json::Map::from_iter([("percent".to_string(), json!(20))]),
+        ..Default::default()
+    };
+    let p = send(&k, &admin, promo).await[0].id;
+    let o = send(&k, &admin, about(note(&k, &admin, "Ann").await)).await[0].id;
+    report(&k, channel, json!({"from": ANN, "text": "STOP"})).await.unwrap();
+    assert_eq!(row(&k, &admin, p).await["state"], "skipped");
+    assert_eq!(row(&k, &admin, o).await["state"], "queued", "an operational message still goes");
 }
