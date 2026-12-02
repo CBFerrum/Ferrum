@@ -483,7 +483,6 @@ const EVENT_LEASE_SECS: f64 = EVENT_TIMEOUT.as_secs() as f64 + CLAIM_SECS;
 /// The same for webhooks: requests run side by side and time out after 10 seconds.
 const WEBHOOK_LEASE_SECS: f64 = 60.0;
 
-/// Why a dead event or delivery of a record erased since is not replayed: it would go out without the record.
 /// What came of one webhook delivery that did not fail.
 enum Sent {
     /// The receiver answered with this 2xx.
@@ -492,6 +491,7 @@ enum Sent {
     Settled(&'static str, &'static str),
 }
 
+/// Why a dead event or delivery of a record erased since is not replayed: it would go out without the record.
 pub(crate) const ERASED_SINCE: &str = "the record this is about has been erased since: it is not sent again";
 
 fn require_admin(ctx: &Ctx) -> Result<()> {

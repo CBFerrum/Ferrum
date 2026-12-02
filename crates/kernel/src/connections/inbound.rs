@@ -188,7 +188,7 @@ impl Act {
         if let Some(p) = [&self.token_at, &self.who_at]
             .into_iter()
             .chain(self.params.values())
-            .find_map(|p| (p.is_empty()).then(|| "an empty pointer".to_string()).or_else(|| super::pointer_problem(p)))
+            .find_map(|p| p.is_empty().then(|| "an empty pointer".to_string()).or_else(|| super::pointer_problem(p)))
         {
             return Some(format!("inbound.act: {p}"));
         }
@@ -486,14 +486,14 @@ fn verified(
                         return None;
                     }
                     let given: Vec<String> = pairs.iter().filter(|(k, _)| *k == p.signature).map(|(_, v)| v.trim().to_string()).collect();
-                    (signed_text(Some(&ts)), given)
+                    (signed_text(Some(ts.as_str())), given)
                 }
                 (None, Some(th)) => {
                     let ts = header(th)?.trim().to_string();
                     if !fresh(&ts, window_secs) {
                         return None;
                     }
-                    (signed_text(Some(&ts)), vec![header(h)?])
+                    (signed_text(Some(ts.as_str())), vec![header(h)?])
                 }
                 (None, None) => (signed_text(None), vec![header(h)?]),
             };
@@ -775,13 +775,10 @@ impl Kernel {
                 .await?;
         let Some((Some(payload), query)) = row else { return Ok(json!({"done": "already"})) };
         let query: BTreeMap<String, String> = query.and_then(|q| serde_json::from_value(q).ok()).unwrap_or_default();
-        let done = match (&inbound.map, &inbound.handler) {
-            _ if conn.desc.inbound_more.act.is_some() => {
-                let act = conn.desc.inbound_more.act.as_ref().expect("act");
-                self.act_inbound(&mut tx, tenant, act, &payload, &delivery).await
-            }
-            (Some(map), _) => self.apply_mapping(&ctx, &mut tx, map, &payload, &conn).await.map(|n| json!({"items": n})),
-            (None, Some(app)) if conn.desc.apps.contains(app) => match self.hooks.inbound_handler(app) {
+        let done = match (&inbound.map, &inbound.handler, &conn.desc.inbound_more.act) {
+            (_, _, Some(act)) => self.act_inbound(&mut tx, tenant, act, &payload, &delivery).await,
+            (Some(map), _, _) => self.apply_mapping(&ctx, &mut tx, map, &payload, &conn).await.map(|n| json!({"items": n})),
+            (None, Some(app), _) if conn.desc.apps.contains(app) => match self.hooks.inbound_handler(app) {
                 Some(h) => h.handle_call(self, &mut tx, &ctx, &conn.name, &payload, &query).await.map(|()| json!({"handled": app})),
                 None => Err(Error::invalid(format!("{app} has not registered for calls"))),
             },

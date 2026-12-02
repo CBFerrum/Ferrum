@@ -507,7 +507,9 @@ pub fn validate_actions(actions: &Value) -> Result<Vec<Step>> {
             let fine = match &later.action {
                 AutomationAction::Call { queue: false, key, .. } => key.as_deref().is_none_or(free),
                 AutomationAction::Message { to, values, attachments, secret, .. } => {
-                    to.iter().all(|t| free(t)) && attachments.iter().all(|t| free(t)) && values.iter().all(|(n, src)| secret.contains(n) || free(src))
+                    to.iter().all(|t| free(t.as_str()))
+                        && attachments.iter().all(|t| free(t.as_str()))
+                        && values.iter().all(|(n, src)| secret.contains(n) || free(src.as_str()))
                 }
                 _ => step_sources(later).into_iter().all(free),
             };
