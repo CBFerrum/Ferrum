@@ -1857,8 +1857,10 @@ send by `send_at` is applied even before the provider's answer is recorded, and 
 `text_at`) is kept beside the sends (S2-P1, BD-TBD): a row of the message log with `direction` `in` and state `received`,
 its sender's number in international form (`from_prefix` taken off; `from_plus` for a provider writing it without the
 `+`), its words (none for a picture), filed on the record of the latest send to that number on that channel kind in
-the last 30 days (else unfiled). It is kept once, by the provider's id at `reply_id_at` or the digest of the item: a
-retry, or a call captured and sent again, is a duplicate and changes nothing. A `stop` or `start` word records the
+the last 30 days (else unfiled). It is kept once by the provider's id at `reply_id_at` (a retry, or a call captured
+and sent again, is a duplicate and changes nothing); without one, the same item is a repeat only of the number's latest
+reply on the channel within 60 minutes, so STOP, START, STOP ends opted out. A STOP skips the promotional sends and
+replies still waiting for that number, and delivery asks the opt-out and required consent again. A `stop` or `start` word records the
 number's choice for that channel (source "a reply to a message", or "a simulated reply"). Each reply kept commits the
 event `ferrum.message.received` (`entity`, `record_id` when filed; payload `{send, channel, thread, sent_by,
 simulated}`, never a number or words); an app's sink reads it with `Kernel::received_message` and files an unfiled one
@@ -1872,8 +1874,9 @@ expect}`, Meta's `hub.verify_token`, `hub.challenge`, `hub.mode=subscribe`) with
 counted. Requests may use the `b64` filter (`Authorization: Basic {{ (secret.sid ~ ':' ~ secret.token) | b64 }}`) and
 `{{ inbound }}`, the channel's public address; a form field that renders empty is not sent. A description's `price`
 (`{each, currency}`) estimates each send (`units`: a text's segments, a chat template 1, free chat text 0); `cost_at`
-and `currency_at` in the answer, or in a report, replace it with the provider's charge. `GET
-/api/admin/messages/costs?from=&to=` sums them by channel, currency and source. The `messages` setting's
+and `currency_at` in the answer, or in a report, replace it with the provider's charge; a send that fails without a
+charge drops its estimate. `GET /api/admin/messages/costs?from=&to=` sums sent, delivered and failed sends by channel,
+currency and source. The `messages` setting's
 `consent_required` (`text`, `chat`) makes a promotional message there need a recorded consent; apps record one with
 `Kernel::record_message_consent`. A message's `notice` (`{kind, default}`, also on the `message` effect) sends its
 in-app body as that notification kind with that default delivery (`push` for a page).
@@ -1885,9 +1888,11 @@ description refused then).
 
 **Sending through the gate** (S2-P3): the capability `ferrum.message` `{template, entity?, record?, to: [address,
 number or {email, phone, user, language, time_zone}] (1-50), channels?, all?, values? (texts)}`, with a key, answers
-`{sends: [{id, channel, state, reason?}]}`. With a record: someone who reads it and may change it (no one outside);
+`{sends: [{id, channel, state, reason?}]}`. With a record: someone who reads it and may change it (no one outside),
+sending a template about that record's entity or `core.reply` (a template about no record is an administrator's);
 without: an administrator. Template `core.reply` (`values.text`, a person's own words) needs a record and goes only to
-a number already in its conversation or in one of its phone fields, and not after that number's stop. Each send
+a number that wrote in on it or is one of its phone fields, and not after that number's stop. One sender reaches at
+most 100 recipients an hour this way (429). Each send
 records `sent_by`, the caller.
 
 ## Documents
