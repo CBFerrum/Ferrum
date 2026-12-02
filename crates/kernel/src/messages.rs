@@ -2012,7 +2012,14 @@ impl Kernel {
             .filter(|v| v.chars().count() >= 4)
             .map(str::to_string)
             .collect();
+        // A Basic credential made with `b64` from two of them, as a provider may echo the request's header (S2 review L2).
+        let basic: Vec<String> = {
+            use base64::Engine as _;
+            let values: Vec<&str> = secrets.as_object().into_iter().flatten().filter_map(|(_, v)| v.as_str()).collect();
+            values.iter().flat_map(|a| values.iter().map(move |b| base64::engine::general_purpose::STANDARD.encode(format!("{a}:{b}")))).collect()
+        };
         mask.extend(encodings(&echoed));
+        mask.extend(basic);
         mask.sort_by_key(|m| std::cmp::Reverse(m.len()));
         let hide = |s: String| masked(&Value::String(s), &mask).as_str().unwrap_or_default().to_string();
         // The channel's public address, for a provider told per request where to report (empty without one).
@@ -2465,9 +2472,10 @@ impl Kernel {
     }
 
     /// Files a message received unfiled on `entity`'s record `record` (an app's sink that made or found the record):
-    /// whether it was filed. A message already filed stays where it is; the record must be one `ctx` reads.
+    /// whether it was filed. A message already filed stays where it is; the record must be one `ctx` may change (filing
+    /// makes the sender one of its counterparts, S2 review L4).
     pub async fn file_message(&self, tx: &mut Tx, ctx: &Ctx, id: Uuid, entity: &str, record: Uuid) -> Result<bool> {
-        self.get_tx(ctx, tx, entity, record, false).await?;
+        self.may_attach_tx(ctx, tx, entity, record).await?;
         let n = sqlx::query(
             "update message_send set entity = $3, record_id = $4, updated_at = now() where tenant_id = $1 and id = $2 and direction = 'in' and entity is null",
         )
