@@ -201,11 +201,11 @@ pub(crate) fn sha256_hex(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
 
-/// An agent never mints, narrows or revokes a person's key (A2-A3 2.9.2).
+/// An agent never mints a key (A2-A3 2.9.2), nor does code inside an agent's request, whatever context it made (2.4).
 fn no_agent(ctx: &Ctx) -> Result<()> {
-    match ctx.agent {
-        Some(_) => ctx.person_only("managing API keys"),
-        None => Ok(()),
+    match ctx.agent.is_some() || crate::db::Trace::agent().is_some() {
+        true => Err(Error::Refused { code: "at_screen", status: 403, message: "managing API keys is done by a person at a screen".into(), pointer: None }),
+        false => Ok(()),
     }
 }
 
@@ -511,7 +511,8 @@ impl Kernel {
     /// API keys look like `fk_<prefix>_<secret>`; only a SHA-256 of the secret is stored. A key
     /// with a `scope` works only there: `dav`, the app password of calendar and contacts apps;
     /// `scim`, an administrator's key for an identity provider; or `records:…`, a key to the records
-    /// API for the entities and actions it names ([`records_scope`]).
+    /// API for the entities and actions it names ([`records_scope`]). The kernel's own keys and an app's (support, a
+    /// service, an LTI tool's), from any context but an agent's; a person's own go through [`Kernel::create_api_key_on`].
     pub async fn create_api_key(
         &self,
         ctx: &Ctx,
@@ -520,12 +521,25 @@ impl Kernel {
         expires_at: Option<chrono::DateTime<chrono::Utc>>,
         scope: Option<&str>,
     ) -> Result<(Uuid, String)> {
-        self.create_api_key_on(ctx, user, name, expires_at, scope, &[]).await
+        self.mint_key(ctx, user, name, expires_at, scope, &[]).await
     }
 
-    /// [`Kernel::create_api_key`] that works only from `networks` (none: from anywhere). A key made with
-    /// networks is on the audit trail with them.
+    /// [`Kernel::create_api_key`] that works only from `networks` (none: from anywhere), by a person at a screen: no
+    /// key, token, app or agent mints one here (A2-A3 §2.9.2). A key made with networks is on the audit trail with them.
     pub async fn create_api_key_on(
+        &self,
+        ctx: &Ctx,
+        user: Uuid,
+        name: &str,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+        scope: Option<&str>,
+        networks: &[String],
+    ) -> Result<(Uuid, String)> {
+        ctx.person_only("making an API key")?;
+        self.mint_key(ctx, user, name, expires_at, scope, networks).await
+    }
+
+    async fn mint_key(
         &self,
         ctx: &Ctx,
         user: Uuid,
@@ -648,9 +662,9 @@ impl Kernel {
     }
 
     /// Sets the networks a key works from (none: anywhere): its owner's, or anyone's for an
-    /// administrator. On the audit trail.
+    /// administrator, at a screen (A2-A3 §2.9.2). On the audit trail.
     pub async fn set_api_key_networks(&self, ctx: &Ctx, id: Uuid, networks: &[String]) -> Result<()> {
-        no_agent(ctx)?;
+        ctx.person_only("changing where an API key works")?;
         let networks = key_networks(networks)?;
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         // A person's key, never an agent's: those change only through the agent's console (AG-1-2-fix 2).
@@ -673,8 +687,9 @@ impl Kernel {
         Ok(())
     }
 
+    /// Revokes a key: its owner's, or anyone's for an administrator, at a screen (A2-A3 §2.9.2).
     pub async fn revoke_api_key(&self, ctx: &Ctx, id: Uuid) -> Result<()> {
-        no_agent(ctx)?;
+        ctx.person_only("revoking an API key")?;
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         let n = sqlx::query("update api_key set revoked_at = now() where tenant_id = $1 and id = $2 and agent_id is null and (user_id = $3 or $4)")
             .bind(ctx.tenant)

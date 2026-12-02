@@ -5,6 +5,7 @@
   label: Interface Word
   label_plural: Interface Words
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: setup
   title_field: english
   search_fields: [english, words]

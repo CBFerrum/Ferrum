@@ -653,6 +653,21 @@ impl Kernel {
         // The agent, and the grants a reach chosen for one already made replaced (its line says so).
         let (id, grants) = match choice {
             Choice::New { name, reach } => {
+                // One of theirs bound to this client and past its expiry is offered no more, yet would keep the client from
+                // a new one: it gives way, revoked with its credentials (AG-3-review 4).
+                let expired: Vec<Uuid> = sqlx::query_scalar(
+                    "update agent set state = 'revoked', revoked_at = now(), revoked_by = $3, updated_at = now() where tenant_id = $1 \
+                     and oauth_client = $2 and owner_id = $3 and state <> 'revoked' and expires_at <= now() returning id",
+                )
+                .bind(ctx.tenant)
+                .bind(&client.id)
+                .bind(ctx.user)
+                .fetch_all(&mut **tx)
+                .await?;
+                for gone in expired {
+                    revoke_credentials(tx, ctx.tenant, gone).await?;
+                    crate::audit::record_admin(tx, ctx, "Agent", gone, "revoke", None, json!({"state": "revoked", "expired": true})).await?;
+                }
                 let n = New {
                     name: name.clone(),
                     owner: None,
@@ -831,7 +846,12 @@ impl Kernel {
         };
         if narrow_only {
             let old_nets: BTreeSet<&String> = row.networks.iter().flatten().collect();
-            let nets_widened = !old_nets.is_empty() && networks.as_ref().is_none_or(|n| n.iter().any(|x| !old_nets.contains(x)));
+            // None is the staff networks where they are enforced, and networks of its own replace them (agent_ctx): so an
+            // owner gives none where the administrator gave none (AG-3-review 6).
+            let nets_widened = match old_nets.is_empty() {
+                true => networks.as_ref().is_some_and(|n| !n.is_empty()),
+                false => networks.as_ref().is_none_or(|n| n.iter().any(|x| !old_nets.contains(x))),
+            };
             let later = row.expires_at.is_some_and(|old| expires_at.is_none_or(|new| new > old));
             let limits_raised = limits.effective(&ws.caps) != limits_lowered(&limits.effective(&ws.caps), &old_limits.effective(&ws.caps));
             if nets_widened || later || limits_raised {
@@ -916,16 +936,7 @@ impl Kernel {
         .rows_affected();
         if changed > 0 {
             if state == "revoked" {
-                sqlx::query("update api_key set revoked_at = now() where tenant_id = $1 and agent_id = $2 and revoked_at is null")
-                    .bind(ctx.tenant)
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query("update oauth_refresh set revoked_at = now() where tenant_id = $1 and agent_id = $2 and revoked_at is null")
-                    .bind(ctx.tenant)
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
+                revoke_credentials(&mut tx, ctx.tenant, id).await?;
             }
             crate::audit::record_admin(&mut tx, ctx, "Agent", id, to, None, json!({"state": state})).await?;
         }
@@ -1262,6 +1273,18 @@ fn as_agent(ctx: &Ctx, a: &Row, ws: &Settings) -> Result<Ctx> {
         agent: Some(Arc::new(agent)),
         ..ctx.clone()
     })
+}
+
+/// Agent `id`'s keys and refresh tokens, revoked with it in `tx`.
+async fn revoke_credentials(tx: &mut Tx, tenant: Uuid, id: Uuid) -> Result<()> {
+    for table in ["api_key", "oauth_refresh"] {
+        sqlx::query(AssertSqlSafe(format!("update {table} set revoked_at = now() where tenant_id = $1 and agent_id = $2 and revoked_at is null")))
+            .bind(tenant)
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Agent `id`, its row locked for this change, if `ctx` may manage it (its owner, an administrator); else not found.
