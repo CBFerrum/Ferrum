@@ -23,7 +23,7 @@ thiserror = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 sqlx = { workspace = true }
-tokio = { workspace = true, features = ["process", "io-util"] }
+tokio = { workspace = true, features = ["process", "io-util", "fs"] }
 tracing = { workspace = true }
 async-trait = { workspace = true }
 dashmap = { workspace = true }
