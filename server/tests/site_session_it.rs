@@ -739,3 +739,46 @@ fn me_names_the_roles_held_by_default() {
         assert_eq!((me["user"]["roles"].clone(), me["user"]["default_roles"].clone()), (json!([]), json!(["Patrons"])), "{body}");
     });
 }
+
+/// A connection an app owns is changed through that app alone: the platform's connection routes refuse a person at a
+/// screen and a key alike, naming the app (conn-owned).
+#[test]
+#[serial]
+fn an_owned_connection_is_refused_at_the_platforms_routes() {
+    run(|| async {
+        let w = world().await;
+        let s = w.k.login("acme", "admin@acme.test", PASSWORD).await.unwrap();
+        let admin = w.k.load_ctx(s.tenant, s.user, None, "it".into()).await.unwrap();
+        let shop = ferrum_kernel::Ctx { app: Some("shop".into()), ..ferrum_kernel::Ctx::system(s.tenant, admin.schema.clone()) };
+        let desc = json!({"base": "https://pay.example.test/v1", "apps": ["shop"], "exclusive": true, "operations": {"look": {"path": "/look"}}});
+        let made: ferrum_kernel::connections::ConnectionInput =
+            serde_json::from_value(json!({"name": "pay", "label": "Pay", "description": desc, "enabled": true})).unwrap();
+        let id = w.k.save_connection_def(&shop, None, &made).await.expect("the app makes it");
+        let key = w.k.create_api_key(&admin, s.user, "it", None, None).await.unwrap().1;
+        let mut open = desc.clone();
+        open["exclusive"] = json!(false);
+        let body = json!({"name": "pay", "label": "Pay", "description": open, "enabled": true}).to_string();
+        for (who, cookie, bearer) in [("a screen", Some(w.member.clone()), None), ("a key", None, Some(key))] {
+            for method in [Method::PUT, Method::DELETE] {
+                let mut req = Request::builder()
+                    .method(method.clone())
+                    .uri(format!("/api/admin/connections/{id}"))
+                    .header(header::HOST, PORTAL)
+                    .header("x-forwarded-for", "203.0.113.5")
+                    .header("sec-fetch-site", "same-origin")
+                    .header(header::CONTENT_TYPE, "application/json");
+                if let Some(c) = &cookie {
+                    req = req.header(header::COOKIE, format!("{}={c}", SESSION()));
+                }
+                if let Some(b) = &bearer {
+                    req = req.header(header::AUTHORIZATION, format!("Bearer {b}"));
+                }
+                let res = w.r.clone().oneshot(req.body(Body::from(body.clone())).unwrap()).await.unwrap();
+                let status = res.status();
+                let text = String::from_utf8_lossy(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).into_owned();
+                assert_eq!(status, StatusCode::FORBIDDEN, "{who} {method}: {text}");
+                assert!(text.contains("shop"), "{who} {method}: the app is named: {text}");
+            }
+        }
+    });
+}
