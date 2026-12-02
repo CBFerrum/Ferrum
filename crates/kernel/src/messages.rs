@@ -1228,8 +1228,10 @@ async fn send_with(k: &Kernel, tx: &mut Tx, ctx: &Ctx, m: &Message) -> Result<Ve
 pub const REPLY_TEMPLATE: &str = "core.reply";
 
 /// What `ferrum.message` was given, checked where it enters, and whether `ctx` may send it: with a `record`, someone who
-/// reads it and may change it (no one outside); without, an administrator. [`REPLY_TEMPLATE`] needs a record, and goes
-/// only to a number the record's conversation already has (a send or a reply on it) or one of its phone fields.
+/// reads it and may change it (no one outside), and only a template about that record's entity or [`REPLY_TEMPLATE`]
+/// (one about no record is an administrator's); without a record, an administrator. [`REPLY_TEMPLATE`] needs a record,
+/// and goes only to a number that wrote in on it or is one of its phone fields. At most [`SENDER_PER_HOUR`] recipients an
+/// hour for one sender.
 pub(crate) async fn from_capability(k: &Kernel, tx: &mut Tx, ctx: &Ctx, input: &Value) -> Result<Message> {
     let bad = |field: &str, why: &str| Error::field(field, why);
     let input = input.as_object().ok_or_else(|| Error::invalid("ferrum.message takes an object"))?;
@@ -1280,6 +1282,7 @@ pub(crate) async fn from_capability(k: &Kernel, tx: &mut Tx, ctx: &Ctx, input: &
         Some(_) => return Err(bad("values", "names to texts of at most 4000 characters")),
     };
     // Who may send it.
+    let def = effective(tx, ctx, &template).await?;
     match (&entity, record) {
         (Some(e), Some(id)) => {
             if ctx.outside {
@@ -1289,6 +1292,11 @@ pub(crate) async fn from_capability(k: &Kernel, tx: &mut Tx, ctx: &Ctx, input: &
                 Error::Forbidden(_) => Error::Forbidden("only someone who may change this record sends messages from it".into()),
                 other => other,
             })?;
+            // A record's writer sends that record's templates and a reply; a template about no record (the platform's
+            // wording, a code) is an administrator's, whatever record is named (S2 review M1).
+            if def.entity.is_none() && template != REPLY_TEMPLATE && !ctx.is_admin {
+                return Err(Error::Forbidden(format!("{template} is about no record: an administrator's to send")));
+            }
         }
         _ if template == REPLY_TEMPLATE => return Err(bad("record", "a reply is sent from a record")),
         _ => admin_only(ctx).map_err(|_| Error::Forbidden("a message about no record is an administrator's".into()))?,
@@ -1312,8 +1320,9 @@ pub(crate) async fn from_capability(k: &Kernel, tx: &mut Tx, ctx: &Ctx, input: &
             let Some(number) = number.filter(|_| r.email.is_none() && r.user.is_none()) else {
                 return Err(bad("to", "a reply goes to a number"));
             };
+            // A counterpart wrote in on this record, or is one of its numbers: a send someone made does not make one (M1).
             let in_conversation: bool = sqlx::query_scalar(
-                "select exists (select 1 from message_send where tenant_id = $1 and entity = $2 and record_id = $3 and recipient = $4 and state <> 'skipped')",
+                "select exists (select 1 from message_send where tenant_id = $1 and entity = $2 and record_id = $3 and recipient = $4 and direction = 'in')",
             )
             .bind(ctx.tenant)
             .bind(e)
@@ -1325,6 +1334,24 @@ pub(crate) async fn from_capability(k: &Kernel, tx: &mut Tx, ctx: &Ctx, input: &
                 return Err(Error::Forbidden(format!("{number} is not in this record's conversation")));
             }
         }
+    }
+    // At most SENDER_PER_HOUR recipients an hour for one sender through the gate, counted with the sends it made; two
+    // calls of one sender wait for each other while they count.
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('ferrum.message.sender ' || $1::text || ' ' || $2::text, 0))")
+        .bind(ctx.tenant)
+        .bind(ctx.user)
+        .execute(&mut **tx)
+        .await?;
+    let sent: i64 = sqlx::query_scalar(
+        "select count(*) from message_send where tenant_id = $1 and sent_by = $2 and direction = 'out' and state <> 'skipped' \
+           and created_at > now() - interval '1 hour'",
+    )
+    .bind(ctx.tenant)
+    .bind(ctx.user)
+    .fetch_one(&mut **tx)
+    .await?;
+    if sent + to.len() as i64 > SENDER_PER_HOUR {
+        return Err(Error::TooManyRequests(format!("one sender sends to at most {SENDER_PER_HOUR} recipients an hour through ferrum.message")));
     }
     Ok(Message { template, entity, record, to, channels, all, values, ..Default::default() })
 }

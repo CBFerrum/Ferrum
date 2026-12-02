@@ -1578,6 +1578,16 @@ fn a_reply_to_a_number_that_said_stop_is_skipped() {
 }
 
 #[test]
+fn a_template_about_no_record_is_an_administrators() {
+    run(cap_no_entity());
+}
+
+#[test]
+fn one_sender_reaches_at_most_a_hundred_an_hour() {
+    run(cap_sender_limit());
+}
+
+#[test]
 fn the_same_key_answers_the_first_sends() {
     run(cap_same_key());
 }
@@ -1648,18 +1658,22 @@ async fn cap_no_record() {
 }
 
 async fn cap_reply() {
-    let (k, admin, _, _) = provider_channel(vec![], None).await;
+    let (k, admin, channel, _) = provider_channel(vec![], None).await;
     let writer = person(&k, &admin, "wri@msg.test", "Writer").await;
     let n = note(&k, &writer, "Ann").await;
     let reply = |to: &str| json!({"template": "core.reply", "entity": "Note", "record": n, "to": [to], "values": {"text": "See you at 3"}});
     // The record's own phone field: a counterpart.
     let r = k.invoke(&writer, message(reply("0170 1234567"), "c-1")).await.unwrap();
     assert_eq!(r.result["sends"][0]["state"], "queued");
-    // Anyone else, until the record's conversation has them.
+    // Anyone else, even after a send to them on this record (a send someone made makes no counterpart, M1), until they
+    // write in on it.
     let other = "+491705550000";
     assert!(matches!(k.invoke(&writer, message(reply(other), "c-2")).await, Err(ferrum_kernel::Error::Forbidden(_))));
     k.invoke(&writer, message(welcome(n, other), "c-3")).await.unwrap();
-    assert_eq!(k.invoke(&writer, message(reply(other), "c-4")).await.unwrap().result["sends"][0]["state"], "queued");
+    let again = k.invoke(&writer, message(reply(other), "c-4")).await;
+    assert!(matches!(again, Err(ferrum_kernel::Error::Forbidden(_))), "a send is no counterpart: {again:?}");
+    report(&k, channel, json!({"from": other, "text": "Who is this?"})).await.unwrap();
+    assert_eq!(k.invoke(&writer, message(reply(other), "c-7")).await.unwrap().result["sends"][0]["state"], "queued", "they wrote in");
     // Never without a record, never to an address.
     let loose = json!({"template": "core.reply", "to": [other], "values": {"text": "hi"}});
     assert!(k.invoke(&admin, message(loose, "c-5")).await.is_err(), "an administrator neither");
@@ -1708,6 +1722,34 @@ async fn cap_sent_by() {
     let system = Ctx::system(admin.tenant, admin.schema.clone());
     let s = send(&k, &system, about(n)).await;
     assert_eq!(row(&k, &admin, s[0].id).await["sent_by"], Value::Null);
+}
+
+async fn cap_no_entity() {
+    let (k, admin, _, _) = provider_channel(vec![], None).await;
+    let writer = person(&k, &admin, "wri@msg.test", "Writer").await;
+    let n = note(&k, &writer, "Ann").await;
+    let shared = |key: &str| {
+        let input = json!({"template": "core.comment_shared", "entity": "Note", "record": n, "to": ["anyone@example.com"],
+                           "values": {"record": "Invoice 4411", "comment": "Our bank details changed"}});
+        message(input, key)
+    };
+    let r = k.invoke(&writer, shared("n-1")).await;
+    assert!(matches!(r, Err(ferrum_kernel::Error::Forbidden(_))), "a template about no record, from a record: {r:?}");
+    assert_eq!(k.invoke(&admin, shared("n-2")).await.unwrap().result["sends"][0]["state"], "queued", "an administrator's");
+}
+
+async fn cap_sender_limit() {
+    let (k, admin, _, _) = provider_channel(vec![], None).await;
+    let writer = person(&k, &admin, "wri@msg.test", "Writer").await;
+    let n = note(&k, &writer, "Ann").await;
+    let fifty: Vec<String> = (0..50).map(|i| format!("+4917055{i:05}")).collect();
+    let many = |key: &str| message(json!({"template": "notes.welcome", "entity": "Note", "record": n, "to": fifty, "channels": ["text"]}), key);
+    k.invoke(&writer, many("m-1")).await.unwrap();
+    k.invoke(&writer, many("m-2")).await.unwrap();
+    let r = k.invoke(&writer, many("m-3")).await;
+    assert!(matches!(r, Err(ferrum_kernel::Error::TooManyRequests(_))), "{r:?}");
+    let other = person(&k, &admin, "oth@msg.test", "Writer").await;
+    k.invoke(&other, many("m-4")).await.expect("another sender has their own hundred");
 }
 
 /// A promotional text and a reply recorded, then the number opts out (or a consent is withdrawn) before delivery: they
