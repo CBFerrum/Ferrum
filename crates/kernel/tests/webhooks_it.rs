@@ -33,8 +33,8 @@ const ENTITIES: &str = r#"
 "#;
 const PASSWORD: &str = "Correct-Horse-9";
 
-/// What the receiver heard: each request's headers (lower-cased) and body.
-type Heard = Arc<std::sync::Mutex<Vec<(BTreeMap<String, String>, Value)>>>;
+/// What the receiver heard: each request's headers (lower-cased), body as JSON, and body as sent.
+type Heard = Arc<std::sync::Mutex<Vec<(BTreeMap<String, String>, Value, Vec<u8>)>>>;
 
 /// A receiver on 127.0.0.1 answering every request with `status`, keeping what it heard.
 async fn receiver(status: Arc<AtomicU16>) -> (String, Heard) {
@@ -72,7 +72,7 @@ async fn receiver(status: Arc<AtomicU16>) -> (String, Heard) {
                     buf.extend_from_slice(&chunk[..n]);
                 }
                 let headers = head.lines().skip(1).filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string())).collect();
-                kept.lock().unwrap().push((headers, serde_json::from_slice(&buf).unwrap_or(Value::Null)));
+                kept.lock().unwrap().push((headers, serde_json::from_slice(&buf).unwrap_or(Value::Null), buf.clone()));
                 let code = status.load(Ordering::SeqCst);
                 let _ = socket.write_all(format!("HTTP/1.1 {code} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes()).await;
             });
@@ -270,13 +270,12 @@ async fn scenario() {
     assert!(stored.get("doc").is_none() && stored.get("was").is_none(), "the row keeps no record: {stored}");
     assert_eq!((stored["entity"].clone(), stored["id"].clone(), stored["event"].clone()), (json!("Note"), json!(note_id), json!("created")));
     send(&k).await;
-    let (headers, body) = heard.lock().unwrap().last().cloned().expect("sent");
+    let (headers, body, raw) = heard.lock().unwrap().last().cloned().expect("sent");
     assert_eq!(body["doc"]["title"], json!("One"), "{body}");
     assert!(body["doc"].get("pay").is_none(), "a field in a group she may not read is not sent: {body}");
     assert!(body.get("was").is_none());
     let sig = &headers["x-ferrum-signature"];
     let ts: i64 = sig.strip_prefix("t=").and_then(|s| s.split(',').next()).unwrap().parse().unwrap();
-    let raw = serde_json::to_vec(&body).unwrap();
     assert_eq!(sig, &ferrum_kernel::outbox::signature(&secret, ts, &raw).unwrap(), "signed with the secret shown once");
     assert_eq!(deliveries(&k, hook).await[0].1, "delivered");
 
