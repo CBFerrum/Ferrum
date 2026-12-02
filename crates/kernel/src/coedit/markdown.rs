@@ -669,6 +669,8 @@ fn number(v: Option<Out>) -> Option<i64> {
 
 /// What Markdown cannot say, of what a document may use (`format::features`' words).
 pub(super) const CANNOT: &[&str] = &[
+    "named styles",
+    "columns",
     "fonts",
     "text sizes",
     "text colours",

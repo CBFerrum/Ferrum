@@ -89,6 +89,8 @@ struct Writer<'a> {
     title: &'a str,
     date: String,
     page: Page,
+    /// The document's named styles (format 4): `D-<id>` in `styles.xml`.
+    named: Vec<format::Style>,
     outline: Outline,
     /// The part being written's hyperlinks and images: (id, type, target, external).
     rels: Vec<(String, &'static str, String, bool)>,
@@ -295,6 +297,7 @@ impl Writer<'_> {
                 out.push_str("<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"1\" w:color=\"D0D7DE\"/></w:pBdr></w:pPr></w:p>")
             }
             "pageBreak" => out.push_str("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>"),
+            "columnBreak" => out.push_str("<w:p><w:r><w:br w:type=\"column\"/></w:r></w:p>"),
             "tableOfContents" => self.contents(e, txn, out),
             // Bodies go to the footnotes part, in the order of their references.
             "footnote" => {}
@@ -374,6 +377,9 @@ impl Writer<'_> {
 
     fn paragraph<T: ReadTxn>(&mut self, e: &XmlElementRef, txn: &T, place: &Place, style: Option<&str>, mark_as: Option<&str>, out: &mut String) {
         let attr = |k: &str| any(e.get_attribute(txn, k));
+        // Its named style (format 4), which is based on the paragraph's or heading's own.
+        let named = format::style_of(e, txn, &self.named).map(|s| format!("D-{}", s.id));
+        let style = named.as_deref().or(style);
         let mut words = String::new();
         for c in e.children(txn) {
             if let XmlOut::Text(t) = c {
@@ -1019,6 +1025,71 @@ const STYLES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 
 /// The numbering of each list: one definition per kind, level and format, one instance per list
 /// (numbered ones restart where the document starts them).
+/// `styles.xml`: the built-in styles and the document's named ones (format 4), each `D-<id>` based on its kind's.
+fn named_styles(named: &[format::Style]) -> String {
+    let mut own = String::new();
+    for s in named {
+        let based = match s.base {
+            "p" => "Normal".to_string(),
+            h => format!("Heading{}", &h[1..]),
+        };
+        let name = attr(&s.name);
+        let _ = write!(
+            own,
+            "<w:style w:type=\"paragraph\" w:customStyle=\"1\" w:styleId=\"D-{}\"><w:name w:val=\"{name}\"/><w:basedOn w:val=\"{based}\"/><w:qFormat/>",
+            s.id
+        );
+        let mut ppr = String::new();
+        if s.space_before.is_some() || s.space_after.is_some() || s.line_height.is_some() {
+            ppr.push_str("<w:spacing");
+            if let Some(pt) = s.space_before {
+                let _ = write!(ppr, " w:before=\"{}\"", pt * 20);
+            }
+            if let Some(pt) = s.space_after {
+                let _ = write!(ppr, " w:after=\"{}\"", pt * 20);
+            }
+            if let Some(lh) = s.line_height {
+                let _ = write!(ppr, " w:line=\"{}\" w:lineRule=\"auto\"", (lh * 240.0).round() as u32);
+            }
+            ppr.push_str("/>");
+        }
+        if let Some(n) = s.indent {
+            let _ = write!(ppr, "<w:ind w:left=\"{}\"/>", n * 720);
+        }
+        if let Some(al) = s.align {
+            let _ = write!(ppr, "<w:jc w:val=\"{}\"/>", if al == "justify" { "both" } else { al });
+        }
+        if !ppr.is_empty() {
+            let _ = write!(own, "<w:pPr>{ppr}</w:pPr>");
+        }
+        let mut rpr = String::new();
+        if let Some(f) = &s.font {
+            let f = attr(&format::word_font(f).0);
+            let _ = write!(rpr, "<w:rFonts w:ascii=\"{f}\" w:hAnsi=\"{f}\" w:cs=\"{f}\"/>");
+        }
+        for (on, tag) in [(s.bold, "<w:b/>"), (s.italic, "<w:i/>")] {
+            if on {
+                rpr.push_str(tag);
+            }
+        }
+        if let Some(c) = &s.color {
+            let _ = write!(rpr, "<w:color w:val=\"{}\"/>", c.trim_start_matches('#').to_ascii_uppercase());
+        }
+        if let Some(pt) = s.size {
+            let half = (pt * 2.0).round() as u32;
+            let _ = write!(rpr, "<w:sz w:val=\"{half}\"/><w:szCs w:val=\"{half}\"/>");
+        }
+        if s.underline {
+            rpr.push_str("<w:u w:val=\"single\"/>");
+        }
+        if !rpr.is_empty() {
+            let _ = write!(own, "<w:rPr>{rpr}</w:rPr>");
+        }
+        own.push_str("</w:style>");
+    }
+    STYLES.replacen("</w:styles>", &format!("{own}</w:styles>"), 1)
+}
+
 fn numbering(lists: &[List]) -> String {
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">",
@@ -1094,6 +1165,7 @@ pub(super) fn write(
         title,
         date: chrono::Utc::now().format("%-d %B %Y").to_string(),
         page: format::page(&txn),
+        named: format::styles(&txn),
         outline: format::outline(&txn),
         rels: Vec::new(),
         media: Vec::new(),
@@ -1222,6 +1294,8 @@ pub(super) fn write(
     }
     let orient = if p.landscape { " w:orient=\"landscape\"" } else { "" };
     let title_pg = if p.different_first { "<w:titlePg/>" } else { "" };
+    // Text columns (format 5): after the margins, before the first page's own header.
+    let title_pg = if p.columns > 1 { format!("<w:cols w:num=\"{}\" w:space=\"{}\"/>{title_pg}", p.columns, p.column_gap) } else { title_pg.to_string() };
     let document = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<w:document {NS}><w:body>{body}\
          <w:sectPr>{refs}<w:pgSz w:w=\"{}\" w:h=\"{}\"{orient}/><w:pgMar w:top=\"{}\" w:right=\"{}\" w:bottom=\"{}\" w:left=\"{}\" \
@@ -1293,13 +1367,14 @@ pub(super) fn write(
     let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let failed = |e: &dyn std::fmt::Display| Error::internal(format!("writing the Word file: {e}"));
     let numbering = numbering(&w.lists);
+    let styles_xml = named_styles(&w.named);
     let mut files: Vec<(String, &[u8])> = vec![
         ("[Content_Types].xml".into(), types.as_bytes()),
         ("_rels/.rels".into(), root_rels.as_bytes()),
         ("docProps/core.xml".into(), core.as_bytes()),
         ("docProps/app.xml".into(), app.as_bytes()),
         ("word/document.xml".into(), document.as_bytes()),
-        ("word/styles.xml".into(), STYLES.as_bytes()),
+        ("word/styles.xml".into(), styles_xml.as_bytes()),
         ("word/numbering.xml".into(), numbering.as_bytes()),
         ("word/settings.xml".into(), settings.as_bytes()),
         ("word/fontTable.xml".into(), fonts.as_bytes()),
@@ -1445,6 +1520,76 @@ mod tests {
         let mut img = Vec::new();
         z.by_name("word/media/image1.png").unwrap().read_to_end(&mut img).unwrap();
         assert_eq!(img, png);
+    }
+
+    /// A document with a named style (and two that are not ones), two text columns and a column break.
+    fn styled() -> Doc {
+        use yrs::Map;
+        let doc = new_doc();
+        let fragment = doc.get_or_insert_xml_fragment(FRAGMENT);
+        let (styles, page) = (doc.get_or_insert_map("styles"), doc.get_or_insert_map("page"));
+        let mut txn = doc.transact_mut();
+        let look = |pairs: &[(&str, Any)]| Any::from(pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<HashMap<String, Any>>());
+        styles.insert(
+            &mut txn,
+            "pull-quote",
+            look(&[
+                ("name", Any::from("Pull <quote>")),
+                ("base", Any::from("h2")),
+                ("font", Any::from("Georgia")),
+                ("size", Any::from(14)),
+                ("color", Any::from("#336699")),
+                ("italic", Any::from(true)),
+                ("align", Any::from("justify")),
+                ("spaceBefore", Any::from(6)),
+                ("indent", Any::from(1)),
+            ]),
+        );
+        styles.insert(&mut txn, "BAD", look(&[("name", Any::from("Bad")), ("base", Any::from("p"))]));
+        styles.insert(&mut txn, "evil", look(&[("name", Any::from("Evil")), ("base", Any::from("p")), ("font", Any::from("x}body{display:none"))]));
+        page.insert(&mut txn, "columns", Any::from(2));
+        page.insert(&mut txn, "columnGap", Any::from(600));
+        page.insert(&mut txn, "format", Any::from(5));
+        let p = fragment.push_back(&mut txn, XmlElementPrelim::empty("paragraph"));
+        p.insert_attribute(&mut txn, "styleId", "pull-quote");
+        p.push_back(&mut txn, XmlTextPrelim::new("Quoted"));
+        fragment.push_back(&mut txn, XmlElementPrelim::empty("columnBreak"));
+        let q = fragment.push_back(&mut txn, XmlElementPrelim::empty("paragraph"));
+        q.insert_attribute(&mut txn, "styleId", "missing");
+        q.push_back(&mut txn, XmlTextPrelim::new("Plain"));
+        drop(txn);
+        doc
+    }
+
+    #[test]
+    fn named_styles_and_columns_reach_word_and_the_page() {
+        let doc = styled();
+        let file = docx(&doc, "Styled", &|_| None).unwrap();
+        let styles = part(&file, "word/styles.xml");
+        assert!(
+            styles.contains("<w:style w:type=\"paragraph\" w:customStyle=\"1\" w:styleId=\"D-pull-quote\"><w:name w:val=\"Pull &lt;quote&gt;\"/><w:basedOn w:val=\"Heading2\"/>"),
+            "{styles}"
+        );
+        assert!(styles.contains("<w:jc w:val=\"both\"/>") && styles.contains("<w:color w:val=\"336699\"/><w:sz w:val=\"28\"/>"), "{styles}");
+        assert!(!styles.contains("D-BAD") && !styles.contains("display:none"), "only what is a style, cleaned");
+        let body = part(&file, "word/document.xml");
+        assert!(body.contains("<w:pStyle w:val=\"D-pull-quote\"/>") && !body.contains("D-missing"), "{body}");
+        assert!(body.contains("<w:br w:type=\"column\"/>") && body.contains("<w:cols w:num=\"2\" w:space=\"600\"/>"), "{body}");
+        let html = super::super::html_page("Styled", &doc);
+        assert!(
+            html.contains("[data-style=\"pull-quote\"]{font-family:") && html.contains("font-size:14pt;color:#336699;font-style:italic;text-align:justify"),
+            "{html}"
+        );
+        assert!(
+            html.contains("data-style=\"pull-quote\"") && html.contains("body{column-count:2;column-gap:30pt}") && html.contains("class=\"column-break\""),
+            "{html}"
+        );
+        assert!(!html.contains("display:none"));
+        let used = format::features(&doc.transact());
+        assert!(
+            used.contains("named styles") && used.contains("columns") && !used.iter().any(|f| f.starts_with("unknown") || f.starts_with("content from")),
+            "{used:?}"
+        );
     }
 
     #[test]
