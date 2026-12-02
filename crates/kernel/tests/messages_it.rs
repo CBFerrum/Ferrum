@@ -848,7 +848,7 @@ async fn scenario() {
             "id_at": "/messages/0/id",
             "error_at": "/error/message",
             "inbound": {"auth": "hmac", "header": "X-Signature", "secret": "hook", "id_at": "/id", "status_at": "/status",
-                        "statuses": {"read": "delivered", "failed": "failed"}, "from_at": "/from", "text_at": "/text", "stop": ["STOP"], "start": ["START"]}
+                        "statuses": {"read": "delivered", "failed": "failed"}, "from_at": "/from", "text_at": "/text", "reply_id_at": "/id", "stop": ["STOP"], "start": ["START"]}
         }))
         .unwrap(),
         secrets: Some(BTreeMap::from([("token".to_string(), "t0ken".to_string()), ("hook".to_string(), "h00k".to_string())])),
@@ -888,16 +888,16 @@ async fn scenario() {
     assert_eq!(k.message_channels(&admin).await.unwrap().iter().find(|c| c["id"] == json!(chat_id)).unwrap()["refused"], json!(2));
     // A reply with a start word opts the number in; one with a stop word opts it out of promotional messages on that
     // channel only.
-    let start = br#"{"from": "+4915199999", "text": "START"}"#;
+    let start = br#"{"id": "in-start", "from": "+4915199999", "text": "START"}"#;
     let start_signed = BTreeMap::from([("X-Signature".to_string(), hmac_hex("h00k", start))]);
     assert_eq!(k.message_inbound(chat_id, &start_signed, &none, start).await.unwrap(), json!({"reports": 0, "replies": 1, "duplicates": 0}));
-    let reply = br#"{"from": "+4915199999", "text": " stop "}"#;
+    let reply = br#"{"id": "in-stop", "from": "+4915199999", "text": " stop "}"#;
     let signed = BTreeMap::from([("X-Signature".to_string(), hmac_hex("h00k", reply))]);
     k.message_inbound(chat_id, &signed, &none, reply).await.unwrap();
     assert_eq!(send(&k, &admin, promo("chat")).await[0].reason.as_deref(), Some("opted out"));
     assert_eq!(send(&k, &admin, promo("text")).await[0].state, "queued");
-    // The start reply, captured and sent again, finds its row and changes nothing (S2-P1, replacing message_reply_seen):
-    // the stop stands.
+    // The start reply, captured and sent again with its provider's id, finds its row and changes nothing (S2-P1, replacing
+    // message_reply_seen): the stop stands.
     let again = k.message_inbound(chat_id, &start_signed, &none, start).await;
     let mut tx = k.db.tenant_tx(tenant).await.unwrap();
     assert!(k.opted_out(&mut tx, tenant, "chat", "+4915199999").await.unwrap(), "the replayed start opted the number back in: {again:?}");
@@ -1028,6 +1028,11 @@ fn a_reply_sent_twice_is_kept_once() {
 #[test]
 fn a_replayed_stop_after_start_changes_nothing() {
     run(replayed_stop());
+}
+
+#[test]
+fn stop_start_stop_ends_opted_out() {
+    run(stop_start_stop());
 }
 
 #[test]
@@ -1183,17 +1188,36 @@ async fn reply_twice() {
     assert_eq!(report(&k, channel, item.clone()).await.unwrap(), json!({"reports": 0, "replies": 1, "duplicates": 0}));
     assert_eq!(report(&k, channel, item).await.unwrap(), json!({"reports": 0, "replies": 0, "duplicates": 1}), "a provider's retry");
     assert_eq!((replies(&k, &admin).await.len(), received(&k, &admin).await.len()), (1, 1), "kept once, told once");
+    // The same words later than the window are the person's again (no provider id to tell them apart).
+    let mut tx = k.db.system_tx().await.unwrap();
+    sqlx::query("update message_send set created_at = now() - interval '61 minutes' where direction = 'in'").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(report(&k, channel, json!({"from": ANN, "text": "On my way"})).await.unwrap()["replies"], json!(1));
 }
 
 async fn replayed_stop() {
-    let (k, admin, channel, _) = provider_channel(vec![], None).await;
-    let stop = json!({"from": ANN, "text": "STOP"});
+    // With the provider's id, the stop sent again after a start is its repeat: the start stands.
+    let inbound = json!({"from_at": "/from", "text_at": "/text", "reply_id_at": "/id", "stop": ["STOP"], "start": ["START"]});
+    let (k, admin, channel, _) = channel_with(inbound, json!({}), vec![]).await;
+    let stop = json!({"id": "r1", "from": ANN, "text": "STOP"});
     report(&k, channel, stop.clone()).await.unwrap();
-    report(&k, channel, json!({"from": ANN, "text": "START"})).await.unwrap();
-    // The stop, captured and sent again later: its row is there, so it changes nothing.
+    report(&k, channel, json!({"id": "r2", "from": ANN, "text": "START"})).await.unwrap();
     assert_eq!(report(&k, channel, stop).await.unwrap()["duplicates"], json!(1));
     let mut tx = k.db.tenant_tx(admin.tenant).await.unwrap();
     assert!(!k.opted_out(&mut tx, admin.tenant, "text", ANN).await.unwrap(), "the start stands");
+    tx.commit().await.unwrap();
+}
+
+async fn stop_start_stop() {
+    // Without the provider's id, words are told apart only by what came between: the second STOP is the person's (M3).
+    let (k, admin, channel, _) = provider_channel(vec![], None).await;
+    let stop = json!({"from": ANN, "text": "STOP"});
+    assert_eq!(report(&k, channel, stop.clone()).await.unwrap()["replies"], json!(1));
+    assert_eq!(report(&k, channel, stop.clone()).await.unwrap()["duplicates"], json!(1), "the provider's retry");
+    report(&k, channel, json!({"from": ANN, "text": "START"})).await.unwrap();
+    assert_eq!(report(&k, channel, stop).await.unwrap()["replies"], json!(1), "a stop after a start is new");
+    let mut tx = k.db.tenant_tx(admin.tenant).await.unwrap();
+    assert!(k.opted_out(&mut tx, admin.tenant, "text", ANN).await.unwrap(), "the last word stands");
     tx.commit().await.unwrap();
 }
 

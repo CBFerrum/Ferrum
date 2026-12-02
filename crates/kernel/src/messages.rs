@@ -56,6 +56,9 @@ pub const RECEIVED_TOPIC: &str = "ferrum.message.received";
 /// The most one inbound call carries: bytes, and reports and replies together.
 const MAX_INBOUND_BYTES: usize = 1 << 20;
 const MAX_INBOUND_ITEMS: usize = 100;
+/// A reply without the provider's id is its retry when its words are those of the number's latest reply, this recent.
+// ponytail: a retry later than this, or after another reply, is kept twice; give the channel `reply_id_at` to be exact.
+const REPEAT_MINUTES: i32 = 60;
 /// A reply's words, kept up to this many characters.
 const MAX_REPLY_CHARS: usize = 4000;
 
@@ -2274,10 +2277,37 @@ impl Kernel {
                     Err(_) => continue,
                 }
             };
-            let provider_id = at(item, inbound.reply_id_at.as_deref())
-                .filter(|p| !p.is_empty())
-                .map(|p| p.chars().take(200).collect::<String>())
-                .unwrap_or_else(|| format!("sha256:{}", hex::encode(Sha256::digest(item.to_string()))));
+            let provider_id = match at(item, inbound.reply_id_at.as_deref()).filter(|p| !p.is_empty()) {
+                Some(p) => p.chars().take(200).collect::<String>(),
+                // Without the provider's id a repeat is known only by its words, which a person may say again: the same
+                // item is the provider's retry only when it is this number's latest reply on the channel and came within
+                // REPEAT_MINUTES; once another reply came between them (a START between two STOPs) it is new (S2 review M3).
+                None => {
+                    let digest = format!("sha256:{}:", hex::encode(Sha256::digest(item.to_string())));
+                    sqlx::query("select pg_advisory_xact_lock(hashtextextended('ferrum.message.reply ' || $1::text || ' ' || $2::text || ' ' || $3, 0))")
+                        .bind(tenant)
+                        .bind(channel)
+                        .bind(&number)
+                        .execute(&mut *tx)
+                        .await?;
+                    let latest: Option<String> = sqlx::query_scalar(
+                        "select provider_id from message_send where tenant_id = $1 and channel_id = $2 and direction = 'in' and recipient = $3 \
+                           and created_at > now() - make_interval(mins => $4) order by created_at desc, id desc limit 1",
+                    )
+                    .bind(tenant)
+                    .bind(channel)
+                    .bind(&number)
+                    .bind(REPEAT_MINUTES)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .flatten();
+                    if latest.is_some_and(|l| l.starts_with(&digest)) {
+                        duplicates += 1;
+                        continue;
+                    }
+                    format!("{digest}{}", Uuid::now_v7())
+                }
+            };
             let text = at(item, inbound.text_at.as_deref()).map(|t| t.chars().take(MAX_REPLY_CHARS).collect::<String>());
             let simulated = at(item, inbound.simulated_at.as_deref()).is_some_and(|v| v == "true");
             // The thread is what the platform itself sent to that number, never what the sender says.
