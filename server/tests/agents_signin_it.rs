@@ -199,6 +199,12 @@ fn agents_call_only_their_routes_as_the_agent() {
         assert_eq!(status, StatusCode::UNAUTHORIZED, "DAV");
         let (status, _, _) = send(&w.r, Method::GET, "/api/scim/v2/Users", agent, &[], None).await;
         assert!(status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN, "SCIM: {status}");
+        // An export is no record read, even for an agent given `export` by an owner who may export.
+        let root = w.k.login("acme", "admin@acme.test", PASSWORD).await.unwrap();
+        let admin = w.k.load_ctx(w.mia_ctx.tenant, root.user, None, "it".into()).await.unwrap();
+        let exporter = common::agent_key(&w.k, &admin, json!({"entities": {"*": ["read", "export"]}})).await;
+        let (status, body) = api(&w.r, Method::GET, "/api/v1/Contact/_export", Cred::Bearer(&exporter), None).await;
+        assert!(status == StatusCode::FORBIDDEN && body.to_string().contains("an agent's credential works only"), "{status} {body}");
     });
 }
 

@@ -228,15 +228,17 @@ pub(crate) fn agent_may_call(method: &axum::http::Method, path: &str) -> bool {
     let s: Vec<&str> = segments.iter().map(String::as_str).collect();
     let read = *method == M::GET || *method == M::HEAD;
     let post = *method == M::POST;
+    // A record or a request is named by its id: an entity's other routes (`_export`, ...) are none of these.
+    let id = |x: &str| x.parse::<Uuid>().is_ok();
     match s.as_slice() {
         ["mcp"] => post,
         ["api", "v1", _] | ["api", "v1", _, "_duplicates"] => read,
         ["api", "v1", _, "_calc"] => post,
-        ["api", "v1", _, _] | ["api", "v1", _, _, "approval" | "print" | "audit"] => read,
+        ["api", "v1", _, record] | ["api", "v1", _, record, "approval" | "print" | "audit"] if id(record) => read,
         ["api", "meta", ..] | ["api", "search"] | ["api", "app", "studio", "catalog"] | ["api", "app", "studio", "catalog", _] => read,
         ["api", "app", "studio", "catalog", _, "invoke"] => post,
-        ["api", "agent-requests", _] => read,
-        ["api", "agent-requests", _, "cancel"] => post,
+        ["api", "agent-requests", request] if id(request) => read,
+        ["api", "agent-requests", request, "cancel"] if id(request) => post,
         _ => false,
     }
 }
@@ -821,6 +823,12 @@ mod tests {
             (M::GET, "/api/meta/%zz".into()),
             (M::GET, "/api/agent-requests/x/decide".into()),
             (M::POST, format!("/api/agent-requests/{id}/decide")),
+            // Only an id names a record or a request: an entity's other routes are no agent's.
+            (M::GET, "/api/v1/Customer/_export".into()),
+            (M::HEAD, "/api/v1/Customer/_export".into()),
+            (M::GET, "/api/v1/Customer/x/audit".into()),
+            (M::GET, "/api/agent-requests/x".into()),
+            (M::POST, "/api/agent-requests/x/cancel".into()),
         ] {
             assert!(!agent_may_call(&m, &p), "{m} {p}");
         }

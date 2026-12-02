@@ -650,7 +650,8 @@ impl Kernel {
     pub(crate) async fn connect(&self, tx: &mut Tx, ctx: &Ctx, client: &crate::oauth::OAuthClient, redirect: &str, choice: &Choice) -> Result<Uuid> {
         self.agents_admitted()?;
         ctx.person_only("connecting an AI assistant")?;
-        let id = match choice {
+        // The agent, and the grants a reach chosen for one already made replaced (its line says so).
+        let (id, grants) = match choice {
             Choice::New { name, reach } => {
                 let n = New {
                     name: name.clone(),
@@ -664,7 +665,7 @@ impl Kernel {
                     approver_role: None,
                     oauth_client: Some(client.id.clone()),
                 };
-                self.make(tx, ctx, n, Some(redirect)).await?.0
+                (self.make(tx, ctx, n, Some(redirect)).await?.0, None)
             }
             Choice::Existing { id, reach } => {
                 let row = locked(tx, ctx, *id).await?;
@@ -673,8 +674,16 @@ impl Kernel {
                 if !theirs {
                     return Err(Error::Forbidden("that agent is not one of yours connected to this client: choose again".into()));
                 }
-                if !settings(tx, ctx.tenant).await?.enabled {
+                let ws = settings(tx, ctx.tenant).await?;
+                if !ws.enabled {
                     return Err(refused("agents_off", 403, "agents are turned off in this workspace"));
+                }
+                // The page narrows an administrator's agent as the console does, never widens it (AG-1-2-fix 1).
+                if let Some(r) = reach
+                    && admins_choice(ctx, &row, &ws)
+                    && !narrower(&r.grants(), &row.grants()?)
+                {
+                    return Err(Error::Forbidden(ADMINS_CHOICE.into()));
                 }
                 let grants = reach.map(|r| json!(r.grants()));
                 sqlx::query(
@@ -687,10 +696,10 @@ impl Kernel {
                 .bind(redirect)
                 .execute(&mut **tx)
                 .await?;
-                *id
+                (*id, grants)
             }
         };
-        crate::audit::record_admin(tx, ctx, "Agent", id, "connect", None, json!({"client": client.id, "redirect": redirect})).await?;
+        crate::audit::record_admin(tx, ctx, "Agent", id, "connect", None, json!({"client": client.id, "redirect": redirect, "grants": grants})).await?;
         Ok(id)
     }
 
@@ -751,9 +760,7 @@ impl Kernel {
             return Err(Error::Conflict("this agent changed since it was read: read it again".into()));
         }
         let ws = settings(&mut tx, ctx.tenant).await?;
-        // Where members do not make their own, an agent an administrator made for one is the administrator's choice: its
-        // owner may narrow it, never widen it (AG-1-2-fix 1).
-        let narrow_only = !ctx.is_admin && row.created_by != row.owner_id && !ws.members_may_create;
+        let narrow_only = admins_choice(ctx, &row, &ws);
         admins_only(ctx, c.data_policy.is_some(), "an agent's data policy")?;
         admins_only(ctx, c.approver_role.is_some(), "an agent's approver")?;
         admins_only(ctx, c.oauth_client.is_some(), "binding an OAuth client")?;
@@ -1188,6 +1195,12 @@ impl Kernel {
 
 /// What an owner is told when they try to widen what an administrator chose for their agent.
 const ADMINS_CHOICE: &str = "an administrator chose this for your agent: you may narrow it, pause it or revoke it, never widen it";
+
+/// Whether `ctx` may only narrow agent `row`: where members do not make their own, an agent an administrator made for one
+/// is the administrator's choice (AG-1-2-fix 1), in the console and on the consent page alike.
+fn admins_choice(ctx: &Ctx, row: &Row, ws: &Settings) -> bool {
+    !ctx.is_admin && row.created_by != row.owner_id && !ws.members_may_create
+}
 
 /// The console is a person's: an agent reads none of it (AG-1-2-fix 8).
 fn no_agent(ctx: &Ctx) -> Result<()> {

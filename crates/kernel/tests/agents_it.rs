@@ -1036,6 +1036,28 @@ fn connect_again_keeps_or_replaces_the_reach_of_ones_own_agent_only() {
 }
 
 #[test]
+fn connecting_again_never_widens_an_administrators_agent() {
+    run(async {
+        let (kit, ws, admin) = workspace("again-given").await;
+        let k = &kit.k;
+        let client = k.oauth_register(Some("Claude".into()), vec![REDIRECT.into()]).await.unwrap();
+        let mia = at_screen(k, &ws.user("mia@again-given.test", &["North Approver"]).await).await;
+        settings(k, &admin, json!({"members_may_create": false})).await;
+        let chosen = json!({"entities": {"*": ["read", "write"]}, "operations": []});
+        let id = make(k, &admin, json!({"name": "Given", "owner": mia.user, "grants": chosen, "oauth_client": client.id})).await;
+        // Where members make none of their own, the page narrows what an administrator chose, never widens it (AG-1-2-fix 1).
+        refused(consent(k, &mia, &client.id, Choice::Existing { id, reach: Some(Reach::All) }).await, "forbidden", "an administrator chose this");
+        assert_eq!(k.agent(&mia, id).await.unwrap()["grants"], chosen, "as the administrator chose it");
+        consent(k, &mia, &client.id, Choice::Existing { id, reach: Some(Reach::Read) }).await.unwrap();
+        let a = k.agent(&mia, id).await.unwrap();
+        assert_eq!((a["revision"].clone(), a["grants"]["entities"].clone()), (json!(2), json!({"*": ["read"]})), "narrowed");
+        let line = k.agent_activity(&mia, id, None, 1).await.unwrap();
+        assert_eq!(line["items"][0]["details"]["grants"]["entities"], json!({"*": ["read"]}), "its line names the grants it set: {line}");
+        refused(consent(k, &mia, &client.id, Choice::Existing { id, reach: Some(Reach::All) }).await, "forbidden", "an administrator chose this");
+    });
+}
+
+#[test]
 fn a_revoked_agents_refresh_revokes_the_family() {
     run(async {
         let (kit, ws, _admin) = workspace("family").await;
