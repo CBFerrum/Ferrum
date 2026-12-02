@@ -1073,11 +1073,11 @@ fn studio_item_problem(all: &[StudioItem], item: &StudioItem) -> Result<(), Stri
         return Err(format!("{k} is not set by a package"));
     }
     let ours = |entity: &str, label: &str| all.iter().any(|i| i.entity == entity && i.name == label);
-    let mut named: Vec<(&str, &str)> = Vec::new();
+    let mut named: Vec<(&str, String)> = Vec::new();
     let mut refs = |m: &serde_json::Map<String, Value>| {
         for (key, entity) in STUDIO_REFS {
             if let Some(Value::String(label)) = m.get(key) {
-                named.push((entity, label));
+                named.push((entity, label.clone()));
             }
         }
     };
@@ -1093,7 +1093,7 @@ fn studio_item_problem(all: &[StudioItem], item: &StudioItem) -> Result<(), Stri
         if item.entity == holder
             && let Some(Value::String(label)) = item.record.get(field)
         {
-            named.push((entity, label));
+            named.push((entity, label.clone()));
         }
     }
     match named.into_iter().find(|(e, l)| !ours(e, l)) {

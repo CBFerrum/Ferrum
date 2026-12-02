@@ -1921,6 +1921,8 @@ async fn capability_tile(k: &Kernel, ctx: &Ctx, block: &Block) -> Result<Option<
 /// refuses the whole copy.
 async fn duplicate(hc: &mut HookCtx<'_>, id: Uuid, params: &Value) -> Result<Value> {
     let (k, ctx) = (hc.kernel, hc.ctx);
+    // Who saves the copies: the caller, so that each is checked with their own rights.
+    let saver = ctx;
     let src = load(k, ctx, DASHBOARD, id).await?;
     let deep = params.get("deep").and_then(Value::as_bool).unwrap_or(false);
     let mut layout = src.get("layout").cloned().unwrap_or(Value::Null);
@@ -1938,7 +1940,7 @@ async fn duplicate(hc: &mut HookCtx<'_>, id: Uuid, params: &Value) -> Result<Val
                 let mut copy = copy_of(ctx, entity, &w);
                 let base = format!("{} (copy)", s(&w, "label").unwrap_or_default());
                 copy.insert("label".into(), json!(free_label(hc, entity, &base).await?));
-                let made = k.insert_tx(ctx, hc.tx, entity, copy).await?;
+                let made = k.insert_tx(saver, hc.tx, entity, copy).await?;
                 item.insert(key.into(), made.get("id").cloned().unwrap_or_default());
             }
         }
@@ -1950,7 +1952,7 @@ async fn duplicate(hc: &mut HookCtx<'_>, id: Uuid, params: &Value) -> Result<Val
         None => free_label(hc, DASHBOARD, &format!("{} (copy)", s(&src, "label").unwrap_or_default())).await?,
     };
     new.insert("label".into(), json!(label));
-    let made = k.insert_tx(ctx, hc.tx, DASHBOARD, new).await?;
+    let made = k.insert_tx(saver, hc.tx, DASHBOARD, new).await?;
     Ok(json!({"id": made.get("id")}))
 }
 

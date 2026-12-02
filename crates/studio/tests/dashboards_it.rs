@@ -266,6 +266,7 @@ async fn scenario() {
     k.update(&a, DASHBOARD, pats_id, obj(json!({"people": [{"email": "Pat@Deals.test"}]})), None).await.expect("share with Pat");
     builder::load(&k, &pat, DASHBOARD, pats_id).await.expect("a_person_listed_in_people_opens_it");
     assert!(listed(pat.clone()).await.contains("Pat's board"), "and lists it");
+    assert!(!listed(outsider.clone()).await.contains("Pat's board"), "a person not listed does not see it in a list");
     let pat_sees = w.board(&pat, pats_id, false).await;
     assert!(pat_sees.contains_key("note") && !pat_sees.contains_key("open"), "Pat may read no deal: the card is left out, {pat_sees:?}");
 
@@ -353,6 +354,11 @@ async fn scenario() {
     assert_eq!((copy["sharing"].clone(), copy["is_standard"].clone(), copy["label"].clone()), (json!("private"), json!(false), json!("Deals (copy)")));
     assert_eq!(copy["created_by"], json!(viewer.user.to_string()), "the caller owns it");
     assert!(!copy["layout"].to_string().contains(&open_card.to_string()), "it shows a copy of the card");
+    let mine = |ctx: Ctx, board: Uuid| {
+        let k = k.clone();
+        async move { k.invoke(&ctx, Invocation::new("studio.dashboard.duplicate", json!({"params": {"dashboard": board.to_string()}})).key("copy-pat")).await }
+    };
+    assert_eq!(mine(viewer.clone(), pats_id).await.expect_err("Pat's board is not the viewer's").code(), "not_found", "a copy only of what one opens");
     // duplicate_refused_whole_when_a_widget_field_is_unreadable
     let before = w.text(counts).await;
     dup(reader.clone(), "copy-2").await.expect_err("duplicate_refused_whole_when_a_widget_field_is_unreadable");
