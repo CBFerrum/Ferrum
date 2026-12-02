@@ -34,7 +34,7 @@ route by who calls it (anonymous visitors, portal people, an outside program) an
 Intelligence's feedback and accept routes, which make the record calls themselves.
 
 Routes in debt allowed: 148
-Actions without a contract allowed: 595
+Actions without a contract allowed: 594
 
 ## Routes
 
@@ -1106,6 +1106,5 @@ Actions without a contract allowed: 595
 | social | social | SocialPublication | delete_remote |
 | social | social | SocialSet | use_set |
 | social | social | SocialTemplate | use_template |
-| studio | studio | Report | run |
 | website | website | WebPage | publish |
 | website | website | WebPage | unpublish |

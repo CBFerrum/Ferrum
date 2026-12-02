@@ -12,6 +12,7 @@ use crate::run::{run, title_map};
 use crate::spec::{Bucket, DateRange, Sort, Spec, TimeSeries, filter_list, resolve_date};
 use async_trait::async_trait;
 use chrono::{NaiveDate, SecondsFormat, TimeZone};
+use ferrum_kernel::capability::Invocation;
 use ferrum_kernel::ddl::q;
 use ferrum_kernel::store::field_expr;
 use ferrum_kernel::{Access, Action, Ctx, Doc, DocHook, Error, FieldError, HookCtx, Kernel, ListQuery, Result};
@@ -55,6 +56,14 @@ fn field_errors(field: &str, e: Error) -> Vec<FieldError> {
     }
 }
 
+/// An exact number held as text (as decimals are kept) or as a JSON number.
+fn decimal_of(v: &Value) -> Option<Decimal> {
+    v.as_str()
+        .and_then(|t| Decimal::from_str(t.trim()).ok())
+        .or_else(|| v.as_i64().map(Decimal::from))
+        .or_else(|| v.as_number().and_then(|n| Decimal::from_str(&n.to_string()).ok()))
+}
+
 fn parse<T: serde::de::DeserializeOwned>(v: &Value, at: &str) -> std::result::Result<T, String> {
     serde_json::from_value(v.clone()).map_err(|e| format!("{at}: {e}"))
 }
@@ -75,6 +84,30 @@ pub enum ChartType {
     Scatter,
     Funnel,
     Number,
+    /// A grid of one measure over two dimensions: `x_field` gives its columns, `group_field` its rows (a risk heat map).
+    Matrix,
+    /// The query's rows as a table.
+    Table,
+}
+
+/// What a capability tile shows of its operation's answer.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityView {
+    /// `{value, unit?, as_of?, stale?, drill_down?}`
+    Number,
+    /// `{points: [{start, value, partial?}], unit?}`
+    Series,
+    /// `{columns, rows}`
+    Table,
+}
+
+/// Which way a number should move against its target.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    Higher,
+    Lower,
 }
 
 /// A report's chart settings (`Report.chart`).
@@ -241,6 +274,27 @@ pub enum Block {
         #[serde(default)]
         title: Option<String>,
         steps: Vec<Step>,
+    },
+    /// What a query operation of any installed app answers (`metrics.metric.value`), invoked as the viewer.
+    Capability {
+        label: String,
+        capability: String,
+        /// The one record it is asked about, by one unique field of the operation's entity (`{"metric_name": "Revenue"}`).
+        #[serde(default)]
+        record: Map<String, Value>,
+        /// The operation's parameters.
+        #[serde(default)]
+        params: Value,
+        view: CapabilityView,
+        #[serde(default)]
+        format: Option<String>,
+        /// A number's target (exact, as text), with which way it should move and the band still "at risk".
+        #[serde(default)]
+        target: Option<Decimal>,
+        #[serde(default)]
+        direction: Option<Direction>,
+        #[serde(default)]
+        tolerance_percent: Option<Decimal>,
     },
 }
 
@@ -421,7 +475,70 @@ fn check_chart(kind: ChartType, x: Option<&str>, y: &[String], colors: &[String]
         ChartType::Bar | ChartType::StackedBar | ChartType::Line | ChartType::Area if dims.is_empty() => {
             errs.push("bar, line and area charts need at least one dimension (group_by or time_series)".into())
         }
+        ChartType::Matrix if dims.len() != 2 || measures != 1 => errs.push("a matrix needs two dimensions (its columns and its rows) and one measure".into()),
         _ => {}
+    }
+    errs
+}
+
+/// A matrix's rows (`group_field`): the query's other dimension than its columns (`x_field`).
+fn check_matrix(kind: ChartType, x: Option<&str>, group: Option<&str>, cols: Option<&Value>) -> Vec<String> {
+    let Some(cols) = cols.and_then(Value::as_array) else { return vec![] };
+    let dims: Vec<&str> = cols.iter().filter(|c| c["role"] == "dimension").filter_map(|c| c["name"].as_str()).collect();
+    match (kind, group) {
+        (ChartType::Matrix, Some(g)) if !dims.contains(&g) || Some(g) == x => {
+            vec![format!("group_field: '{g}' is not the query's other dimension (one of: {})", dims.join(", "))]
+        }
+        (ChartType::Matrix, _) => vec![],
+        (_, Some(_)) => vec!["group_field is a matrix's rows: only a matrix has one".into()],
+        _ => vec![],
+    }
+}
+
+/// How a number stands against its target (design S8, P1), exactly: on track at or past it, at risk within
+/// `tolerance_percent` of its size short of it, off track beyond.
+pub fn status(value: Decimal, target: Decimal, direction: Direction, tolerance_percent: Decimal) -> &'static str {
+    let band = target.abs() * tolerance_percent / Decimal::ONE_HUNDRED;
+    let (on, near) = match direction {
+        Direction::Higher => (value >= target, value >= target - band),
+        Direction::Lower => (value <= target, value <= target + band),
+    };
+    if on {
+        "on_track"
+    } else if near {
+        "at_risk"
+    } else {
+        "off_track"
+    }
+}
+
+/// A capability tile as saved (design S8, P5): a query operation, asked about one record by one of its entity's unique
+/// fields; one the saver may not use is refused, but a package's (`standard`) whose app is not installed here is kept,
+/// and shows nothing until it is.
+fn check_capability(k: &Kernel, ctx: &Ctx, b: &Block, standard: bool) -> Vec<String> {
+    let Block::Capability { label, capability, record, view, target, tolerance_percent, .. } = b else { return vec![] };
+    let mut errs = Vec::new();
+    if label.trim().is_empty() || label.chars().count() > 140 {
+        errs.push("a tile needs a label (up to 140 characters)".into());
+    }
+    if (target.is_some() || tolerance_percent.is_some()) && *view != CapabilityView::Number {
+        errs.push("a target is a number's".into());
+    }
+    if tolerance_percent.is_some_and(|t| t < Decimal::ZERO || t > Decimal::ONE_HUNDRED) {
+        errs.push("tolerance_percent is 0 to 100".into());
+    }
+    match k.capability(ctx, capability) {
+        Err(_) if standard => {}
+        Err(e) => errs.push(format!("{capability}: {e}")),
+        Ok(c) if c.effect.changes() => errs.push(format!("a dashboard only reads; {capability} changes something")),
+        Ok(c) if !record.is_empty() => match c.entity.as_deref().and_then(|e| ctx.schema.entity(e)) {
+            None => errs.push(format!("{capability} is about no record: leave record out")),
+            Some(ent) if record.len() != 1 || record.keys().any(|f| ent.field(f).is_none_or(|d| !d.unique)) => {
+                errs.push(format!("record names its {} by one unique field", ent.def.label))
+            }
+            Some(_) => {}
+        },
+        Ok(_) => {}
     }
     errs
 }
@@ -549,6 +666,8 @@ fn check_block(ctx: &Ctx, b: &Block, at: &str, ids: &mut HashMap<&'static str, V
         }
         Block::Chart { chart } => ids.entry(CHART).or_default().push(*chart),
         Block::Card { card } => ids.entry(CARD).or_default().push(*card),
+        // Checked with the kernel at hand (`check_capability`).
+        Block::Capability { .. } => {}
         Block::List { entity, filters, fields, sort, limit, .. } => {
             if let Err(m) = entity_ok(ctx, entity).and_then(|_| filters_ok(ctx, entity, filters)) {
                 err(m);
@@ -641,10 +760,6 @@ pub struct StudioHook(pub &'static str);
 #[async_trait]
 impl DocHook for StudioHook {
     async fn before_validate(&self, hc: &mut HookCtx<'_>, doc: &mut Doc) -> Result<()> {
-        // Standard records come with packages: only the package (the system) changes them.
-        if doc.get("is_standard") == Some(&json!(true)) && doc.contains_key("created_at") && !hc.ctx.is_system {
-            return Err(Error::Forbidden("standard records come with their package and cannot be changed; duplicate it to customize".into()));
-        }
         let spec_entity = doc.get("spec").and_then(|v| v.get("entity")).and_then(Value::as_str).map(str::to_string);
         match self.0 {
             REPORT | CARD => {
@@ -691,6 +806,7 @@ impl DocHook for StudioHook {
 
     async fn validate(&self, hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {
         let ctx = hc.ctx.clone();
+        let standard = doc.get("is_standard") == Some(&json!(true));
         let mut errs: Vec<FieldError> = Vec::new();
         let roles: Vec<String> = doc
             .get("roles")
@@ -708,6 +824,9 @@ impl DocHook for StudioHook {
             add(&mut errs, "roles", vec![format!("unknown roles: {}", unknown.join(", "))]);
         }
         let mut ids: HashMap<&'static str, Vec<Uuid>> = HashMap::new();
+        if self.0 == CARD && doc.get("tolerance_percent").and_then(decimal_of).is_some_and(|t| t < Decimal::ZERO || t > Decimal::ONE_HUNDRED) {
+            add(&mut errs, "tolerance_percent", vec!["is 0 to 100".into()]);
+        }
         match self.0 {
             REPORT => {
                 let compiled = match doc.get("spec") {
@@ -854,6 +973,7 @@ impl DocHook for StudioHook {
                     other => add(&mut errs, "source", vec![format!("unknown source '{other}'")]),
                 }
                 add(&mut errs, "chart_type", check_chart(kind, s(doc, "x_field"), &y, &colors, columns.as_ref()));
+                add(&mut errs, "group_field", check_matrix(kind, s(doc, "x_field"), s(doc, "group_field"), columns.as_ref()));
             }
             CARD => match doc.get("spec").filter(|v| !v.is_null()) {
                 None => add(&mut errs, "spec", vec!["is required".into()]),
@@ -880,6 +1000,7 @@ impl DocHook for StudioHook {
                         let mut list = Vec::new();
                         for (n, it) in items.iter().enumerate() {
                             check_block(&ctx, &it.block, &format!("[{n}]"), &mut ids, &mut list);
+                            list.extend(check_capability(hc.kernel, &ctx, &it.block, standard).into_iter().map(|m| format!("[{n}]: {m}")));
                         }
                         add(&mut errs, "layout", list);
                     }
@@ -906,6 +1027,7 @@ impl DocHook for StudioHook {
                     let mut list = Vec::new();
                     for (n, (_, b)) in blocks.iter().enumerate() {
                         check_block(&ctx, b, &format!("[{n}]"), &mut ids, &mut list);
+                        list.extend(check_capability(hc.kernel, &ctx, b, standard).into_iter().map(|m| format!("[{n}]: {m}")));
                     }
                     add(&mut errs, "blocks", list);
                 }
@@ -928,14 +1050,84 @@ impl DocHook for StudioHook {
         if errs.is_empty() { Ok(()) } else { Err(Error::Validation(errs)) }
     }
 
-    /// `run` on a Report (generic action API, MCP `run_action`): its data with runtime settings
-    /// (`filters`, `search`, `sort`, `limit`, `from`, `to`), with the caller's permissions.
+    /// What a standard item's changes may touch: who sees it (its sharing, roles and people) is the workspace's to set;
+    /// what it shows comes with its package (the system), and a copy is how a workspace changes that.
+    async fn validate_change(&self, hc: &mut HookCtx<'_>, old: Option<&Doc>, doc: &Doc) -> Result<()> {
+        let Some(old) = old.filter(|o| o.get("is_standard") == Some(&json!(true))) else { return Ok(()) };
+        if hc.ctx.is_system {
+            return Ok(());
+        }
+        match hc
+            .entity
+            .def
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .filter(|f| !matches!(*f, "sharing" | "roles" | "people"))
+            .find(|f| old.get(*f) != doc.get(*f))
+        {
+            Some(f) => {
+                Err(Error::Forbidden(format!("standard records come with their package: who sees one may change, its {f} may not; duplicate it to customize")))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// `run` on a Report (generic action API, MCP `run_action`, `studio.report.run`): its data with runtime settings
+    /// (`filters`, `search`, `sort`, `limit`, `from`, `to`; filters and sort as JSON text), with the caller's permissions.
     async fn action(&self, hc: &mut HookCtx<'_>, name: &str, doc: &Doc, params: &Value) -> Result<Option<Value>> {
         if self.0 != REPORT || name != "run" {
             return Ok(None);
         }
-        let data = report_data(hc.kernel, hc.ctx, doc, &Runtime::parse(params)?).await?;
+        // The report the caller opens: its sharing, as the endpoint judges it.
+        if !visible(hc.ctx, REPORT, doc) {
+            return Err(Error::NotFound(entity_label(hc.ctx, REPORT)));
+        }
+        let mut p = match params {
+            Value::Object(m) => m.clone(),
+            _ => Map::new(),
+        };
+        p.retain(|_, v| !v.is_null());
+        for key in ["filters", "sort"] {
+            if let Some(Value::String(text)) = p.get(key).cloned() {
+                p.insert(key.into(), serde_json::from_str(&text).map_err(|e| Error::field(key, format!("must be JSON: {e}")))?);
+            }
+        }
+        let data = report_data(hc.kernel, hc.ctx, doc, &Runtime::parse(&Value::Object(p))?).await?;
         Ok(Some(json!({"report": summary(doc, &["base_entity", "kind", "columns", "chart", "space"]), "data": data})))
+    }
+
+    /// Studio's operations bound to no record (design S8, 2.5): a dashboard's, a chart's or a card's data, each widget
+    /// read with the caller's own rights, and a copy of a dashboard. Each opens only what `visible()` lets the caller open.
+    async fn collection(&self, hc: &mut HookCtx<'_>, name: &str, params: &Value) -> Result<Option<Value>> {
+        let (k, ctx) = (hc.kernel, hc.ctx);
+        let values = match params.get("values") {
+            None | Some(Value::Null) => Map::new(),
+            Some(Value::String(t)) if t.trim().is_empty() => Map::new(),
+            Some(Value::String(t)) => match serde_json::from_str(t) {
+                Ok(Value::Object(m)) => m,
+                _ => return Err(Error::field("values", "must be a JSON object of the dashboard's filter values")),
+            },
+            Some(_) => return Err(Error::field("values", "must be a JSON object of the dashboard's filter values, as text")),
+        };
+        let fresh = params.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+        let link = |key: &str| -> Result<Option<Uuid>> {
+            match params.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => v.as_str().and_then(|t| t.parse().ok()).map(Some).ok_or_else(|| Error::field(key, "is not an id")),
+            }
+        };
+        let need = |key: &str| link(key)?.ok_or_else(|| Error::field(key, "is needed"));
+        Ok(Some(match (self.0, name) {
+            (DASHBOARD, "data") => dashboard_read(k, ctx, need("dashboard")?, &values, fresh).await?,
+            (CHART | CARD, "data") => {
+                let id = need(if self.0 == CHART { "chart" } else { "card" })?;
+                let req = WidgetRequest { rt: Runtime::default(), dashboard: link("dashboard")?, values, record: None, filter_defs: Value::Null, fresh };
+                widget_data(k, ctx, if self.0 == CHART { CHART } else { CARD }, Some(id), &req).await?
+            }
+            (DASHBOARD, "duplicate") => duplicate(hc, need("dashboard")?, params).await?,
+            _ => return Ok(None),
+        }))
     }
 
     async fn before_delete(&self, hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {
@@ -990,6 +1182,18 @@ pub fn visible(ctx: &Ctx, entity: &str, doc: &Doc) -> bool {
     if doc.get("created_by").and_then(Value::as_str).and_then(|v| v.parse::<Uuid>().ok()) == Some(ctx.user) {
         return true;
     }
+    // A person it is shared with by address opens it, whatever its sharing says.
+    let me = ctx.email.trim().to_lowercase();
+    if !me.is_empty()
+        && doc
+            .get("people")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|p| p.get("email").and_then(Value::as_str).is_some_and(|e| e.trim().to_lowercase() == me))
+    {
+        return true;
+    }
     match s(doc, "sharing") {
         Some("everyone") => true,
         Some("roles") => doc
@@ -1024,10 +1228,11 @@ fn entity_label(ctx: &Ctx, entity: &str) -> String {
     ctx.schema.entity(entity).map(|e| e.def.label.clone()).unwrap_or_else(|| entity.into())
 }
 
-/// Builder records of one kind the viewer may open, optionally for a module or base entity.
-pub async fn list(k: &Kernel, ctx: &Ctx, entity: &str, module: Option<&str>, base: Option<&str>) -> Result<Value> {
+/// Builder records of one kind the viewer may open, optionally for a module, a base entity or the package shipping them.
+pub async fn list(k: &Kernel, ctx: &Ctx, entity: &str, module: Option<&str>, base: Option<&str>, package: Option<&str>) -> Result<Value> {
     let ent = ctx.schema.entity(entity).cloned().ok_or_else(|| Error::NotFound(entity.into()))?;
     let roles_table = ent.children.get("roles").map(|c| c.table.clone()).ok_or_else(|| Error::internal("roles table missing"))?;
+    let people_table = ent.children.get("people").map(|c| c.table.clone()).ok_or_else(|| Error::internal("people table missing"))?;
     let extra: &[&str] = match entity {
         REPORT => &["base_entity", "kind", "space"],
         CHART => &["base_entity", "chart_type", "source"],
@@ -1036,7 +1241,7 @@ pub async fn list(k: &Kernel, ctx: &Ctx, entity: &str, module: Option<&str>, bas
         _ => &["icon", "sequence"],
     };
     let mut cols = vec!["a.id".to_string(), "a.updated_at".to_string(), "a.created_by = $2 as mine".to_string()];
-    for f in ["label", "module", "sharing", "is_standard", "description"].iter().chain(extra) {
+    for f in ["label", "module", "sharing", "is_standard", "package", "description"].iter().chain(extra) {
         if let Some(e) = field_expr(&ent, f, "a") {
             cols.push(format!("{e} as {}", q(f)));
         }
@@ -1045,11 +1250,14 @@ pub async fn list(k: &Kernel, ctx: &Ctx, entity: &str, module: Option<&str>, bas
     let order = if entity == SPACE { "a.\"sequence\" nulls last, a.\"label\"" } else { "a.\"label\"" };
     let sql = format!(
         "select to_jsonb(x) from (select {} from {} a where a.tenant_id = $1 and ($3 or a.created_by = $2 or a.\"sharing\" = 'everyone' \
-         or (a.\"sharing\" = 'roles' and exists (select 1 from {} r where r.tenant_id = a.tenant_id and r.parent_id = a.id and r.\"role\" = any($4)))) \
-         and ($5::text is null or a.\"module\" = $5) and ($6::text is null or {} = $6) order by {order}, a.id limit 1000) x",
+         or (a.\"sharing\" = 'roles' and exists (select 1 from {} r where r.tenant_id = a.tenant_id and r.parent_id = a.id and r.\"role\" = any($4))) \
+         or ($7 <> '' and exists (select 1 from {} p where p.tenant_id = a.tenant_id and p.parent_id = a.id and lower(trim(p.\"email\")) = $7))) \
+         and ($5::text is null or a.\"module\" = $5) and ($6::text is null or {} = $6) and ($8::text is null or a.\"package\" = $8) \
+         order by {order}, a.id limit 1000) x",
         cols.join(", "),
         q(&ent.table),
         q(&roles_table),
+        q(&people_table),
         if ent.field("base_entity").is_some() { "a.\"base_entity\"" } else { "null::text" },
     );
     let mut tx = k.db.tenant_tx(ctx.tenant).await?;
@@ -1060,6 +1268,8 @@ pub async fn list(k: &Kernel, ctx: &Ctx, entity: &str, module: Option<&str>, bas
         .bind(&ctx.roles)
         .bind(module)
         .bind(base)
+        .bind(ctx.email.trim().to_lowercase())
+        .bind(package)
         .fetch_all(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -1399,7 +1609,7 @@ pub async fn chart_data(k: &Kernel, ctx: &Ctx, doc: &Doc, saved: bool, rt: &Runt
             .filter_map(|c| c["name"].as_str().map(str::to_string))
             .collect(),
     };
-    let mut chart = summary(doc, &["chart_type", "source", "base_entity", "colors", "builtin_report"]);
+    let mut chart = summary(doc, &["chart_type", "source", "base_entity", "colors", "builtin_report", "group_field"]);
     chart["x"] = json!(x);
     chart["y"] = json!(y);
     // A point drills into the list: these filters plus the point's dimension values.
@@ -1440,6 +1650,13 @@ pub async fn card_data(k: &Kernel, ctx: &Ctx, doc: &Doc, rt: &Runtime, defs: &[F
             Err(e) => out["sparkline_error"] = error_json(&e),
         }
     }
+    // Against its target, when it has one (design S8, P1).
+    if let (Some(v), Some(target)) = (decimal_of(&value), doc.get("target").and_then(decimal_of)) {
+        let direction = if s(doc, "direction") == Some("Lower is better") { Direction::Lower } else { Direction::Higher };
+        let tolerance = doc.get("tolerance_percent").and_then(decimal_of).unwrap_or(Decimal::TEN);
+        out["target"] = json!(target.normalize().to_string());
+        out["status"] = json!(status(v, target, direction, tolerance));
+    }
     let prev_key = format!("previous({measure})");
     if let Some(prev) = data["totals"].get(&prev_key) {
         let num = |v: &Value| v.as_str().and_then(|s| Decimal::from_str(s).ok()).or_else(|| v.as_i64().map(Decimal::from));
@@ -1460,7 +1677,7 @@ pub async fn card_data(k: &Kernel, ctx: &Ctx, doc: &Doc, rt: &Runtime, defs: &[F
 
 /// Filters that open the list view on exactly what a card counts (paths the list API supports;
 /// date ranges as local-day bounds).
-fn drill_down(ctx: &Ctx, spec: &Spec, data: &Value) -> Value {
+pub fn drill_down(ctx: &Ctx, spec: &Spec, data: &Value) -> Value {
     let mut filters: Vec<Value> =
         filter_list(&spec.filters, "filters").unwrap_or_default().into_iter().filter(|f| f[0].as_str().is_some_and(|p| p.split('.').count() <= 2)).collect();
     let range = &data["meta"]["date_range"];
@@ -1487,9 +1704,38 @@ fn drill_down(ctx: &Ctx, spec: &Spec, data: &Value) -> Value {
 
 // ───────────────────────────── dashboards and spaces ─────────────────────────────
 
+/// How a container's widgets are read: kept for `ttl` (design S8, P3), read again on `fresh` when older than 10 s.
+pub struct Reading {
+    pub ttl: std::time::Duration,
+    pub fresh: bool,
+}
+
+/// One widget for the viewer, through the cache and within the workspace's bounds (design S8, P3): what only shows
+/// what the container holds (markdown, a heading, links, a shortcut without a count, onboarding steps) is not kept.
+async fn resolve_block(k: &Kernel, ctx: &Ctx, block: &Block, defs: &[FilterDef], values: &Map<String, Value>, rd: &Reading) -> Result<Option<Value>> {
+    let reads = match block {
+        Block::Chart { .. } | Block::Card { .. } | Block::List { .. } | Block::Capability { .. } => true,
+        Block::Shortcut { show_count, .. } => *show_count,
+        _ => false,
+    };
+    if !reads {
+        return resolve_block_now(k, ctx, block, defs, values).await;
+    }
+    // A placed chart or card is kept by its definition's version too: a saved change reads again.
+    let version = match block {
+        Block::Chart { chart } => load_any(k, ctx, CHART, *chart).await.ok().and_then(|d| d.get("updated_at").cloned()),
+        Block::Card { card } => load_any(k, ctx, CARD, *card).await.ok().and_then(|d| d.get("updated_at").cloned()),
+        _ => None,
+    };
+    let what = json!({"block": block, "version": version, "defs": defs, "values": values});
+    let v =
+        crate::cache::get(ctx, &what, rd.ttl, rd.fresh, || async { Ok(resolve_block_now(k, ctx, block, defs, values).await?.unwrap_or(Value::Null)) }).await?;
+    Ok((!v.is_null()).then_some(v))
+}
+
 /// Resolves one widget for the viewer: `None` when they cannot read it (its entity, a field it
 /// uses, a report or dashboard they may not open), an `error` entry when it is broken.
-async fn resolve_block(k: &Kernel, ctx: &Ctx, block: &Block, defs: &[FilterDef], values: &Map<String, Value>) -> Result<Option<Value>> {
+async fn resolve_block_now(k: &Kernel, ctx: &Ctx, block: &Block, defs: &[FilterDef], values: &Map<String, Value>) -> Result<Option<Value>> {
     let readable = |e: &str| ctx.schema.entity(e).is_some() && ctx.perms.access(e, Action::Read) != Access::None;
     let hidden = |e: &Error| matches!(e, Error::Forbidden(_) | Error::NotFound(_));
     let opened = |entity: &'static str, id: Uuid| async move { load(k, ctx, entity, id).await.ok().and_then(|d| s(&d, "label").map(str::to_string)) };
@@ -1591,6 +1837,7 @@ async fn resolve_block(k: &Kernel, ctx: &Ctx, block: &Block, defs: &[FilterDef],
                 Err(e) => Some(json!({"type": "list", "label": label, "entity": entity, "error": error_json(&e)})),
             }
         }
+        Block::Capability { .. } => capability_tile(k, ctx, block).await?,
         Block::Markdown { content } => Some(json!({"type": "markdown", "content": content})),
         Block::Heading { text, level } => Some(json!({"type": "heading", "text": text, "level": level.unwrap_or(2)})),
         Block::Onboarding { title, steps } => {
@@ -1615,6 +1862,126 @@ async fn resolve_block(k: &Kernel, ctx: &Ctx, block: &Block, defs: &[FilterDef],
     })
 }
 
+/// A capability tile (design S8, P5), invoked as the viewer: left out when the operation is not installed here, is not
+/// the viewer's, or is about a record they cannot read; an error when it changes something or answers in another shape.
+async fn capability_tile(k: &Kernel, ctx: &Ctx, block: &Block) -> Result<Option<Value>> {
+    let Block::Capability { label, capability, record, params, view, format, target, direction, tolerance_percent } = block else { return Ok(None) };
+    let fail = |m: &str| -> Result<Option<Value>> {
+        Ok(Some(json!({"type": "capability", "label": label, "view": view, "error": {"error": "invalid", "message": m}})))
+    };
+    let Ok(cap) = k.capability(ctx, capability) else { return Ok(None) };
+    if cap.effect.changes() {
+        return fail("a dashboard only reads; this operation changes something");
+    }
+    let mut input = json!({"params": params});
+    if !record.is_empty() {
+        let Some(entity) = cap.entity.clone() else { return fail("this operation is about no record") };
+        let filters: Vec<ferrum_kernel::Filter> = record.iter().map(|(f, v)| ferrum_kernel::Filter::eq(f, v.clone())).collect();
+        let q = ListQuery { filters, limit: Some(2), ..Default::default() };
+        let rows = match k.list(ctx, &entity, &q).await {
+            Ok(page) => page.rows,
+            Err(Error::Forbidden(_) | Error::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        match rows.as_slice() {
+            [] => return Ok(None),
+            [one] => input["id"] = one.get("id").cloned().unwrap_or_default(),
+            _ => return fail("more than one record matches"),
+        }
+    }
+    let r = match k.invoke(ctx, Invocation::new(capability.clone(), input)).await {
+        Ok(r) => r.result,
+        Err(e) if matches!(e.code(), "forbidden" | "not_found" | "permission_denied" | "capability_unavailable") => return Ok(None),
+        Err(e) => return Ok(Some(json!({"type": "capability", "label": label, "view": view, "error": error_json(&e)}))),
+    };
+    let shaped = match view {
+        CapabilityView::Number => r.get("value").is_some(),
+        CapabilityView::Series => r.get("points").is_some_and(Value::is_array),
+        CapabilityView::Table => r.get("columns").is_some_and(Value::is_array) && r.get("rows").is_some_and(Value::is_array),
+    };
+    if !shaped {
+        return fail("the operation did not answer with what this tile shows (a value, points or rows)");
+    }
+    let mut out = r;
+    out["type"] = json!("capability");
+    out["label"] = json!(label);
+    out["view"] = json!(view);
+    out["format"] = json!(format);
+    if *view == CapabilityView::Number
+        && let (Some(t), Some(v)) = (target, out.get("value").and_then(decimal_of))
+    {
+        out["target"] = json!(t.normalize().to_string());
+        out["status"] = json!(status(v, *t, direction.unwrap_or(Direction::Higher), tolerance_percent.unwrap_or(Decimal::TEN)));
+    }
+    Ok(Some(out))
+}
+
+/// A copy of dashboard `id` the caller owns, shared with nobody (design S8, P6), in the operation's transaction: with
+/// `deep`, of its charts and cards too, each saved with the caller's own rights, so a widget they could not save
+/// refuses the whole copy.
+async fn duplicate(hc: &mut HookCtx<'_>, id: Uuid, params: &Value) -> Result<Value> {
+    let (k, ctx) = (hc.kernel, hc.ctx);
+    let src = load(k, ctx, DASHBOARD, id).await?;
+    let deep = params.get("deep").and_then(Value::as_bool).unwrap_or(false);
+    let mut layout = src.get("layout").cloned().unwrap_or(Value::Null);
+    // A tile of an operation the caller cannot use here shows them nothing: the copy goes without it.
+    if let Some(items) = layout.as_array_mut() {
+        items.retain(|it| it["type"] != "capability" || it["capability"].as_str().is_some_and(|c| k.capability(ctx, c).is_ok()));
+    }
+    if deep {
+        ctx.require(CHART, Action::Create)?;
+        ctx.require(CARD, Action::Create)?;
+        for item in layout.as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+            for (key, entity) in [("chart", CHART), ("card", CARD)] {
+                let Some(wid) = item.get(key).and_then(Value::as_str).and_then(|v| v.parse::<Uuid>().ok()) else { continue };
+                let w = load_any(k, ctx, entity, wid).await?;
+                let mut copy = copy_of(ctx, entity, &w);
+                let base = format!("{} (copy)", s(&w, "label").unwrap_or_default());
+                copy.insert("label".into(), json!(free_label(hc, entity, &base).await?));
+                let made = k.insert_tx(ctx, hc.tx, entity, copy).await?;
+                item.insert(key.into(), made.get("id").cloned().unwrap_or_default());
+            }
+        }
+    }
+    let mut new = copy_of(ctx, DASHBOARD, &src);
+    new.insert("layout".into(), layout);
+    let label = match params.get("label").and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty()) {
+        Some(l) => l.to_string(),
+        None => free_label(hc, DASHBOARD, &format!("{} (copy)", s(&src, "label").unwrap_or_default())).await?,
+    };
+    new.insert("label".into(), json!(label));
+    let made = k.insert_tx(ctx, hc.tx, DASHBOARD, new).await?;
+    Ok(json!({"id": made.get("id")}))
+}
+
+/// What a copy of a Studio item keeps: its own settings, never who it is shared with or where it came from.
+fn copy_of(ctx: &Ctx, entity: &str, doc: &Doc) -> Doc {
+    let mut out = Doc::new();
+    for f in ctx.schema.entity(entity).map(|e| e.def.fields.clone()).unwrap_or_default() {
+        if f.read_only || f.ftype == ferrum_meta::FieldType::Table || matches!(f.name.as_str(), "label" | "sharing" | "is_standard" | "package") {
+            continue;
+        }
+        if let Some(v) = doc.get(&f.name).filter(|v| !v.is_null()) {
+            out.insert(f.name.clone(), v.clone());
+        }
+    }
+    out.insert("sharing".into(), json!("private"));
+    out
+}
+
+/// `base`, else `base 2`, `base 3`… : the first label no item of the workspace's own of `entity` holds.
+async fn free_label(hc: &mut HookCtx<'_>, entity: &str, base: &str) -> Result<String> {
+    let sys = system(hc.ctx);
+    for n in 1..1000 {
+        let label = if n == 1 { base.to_string() } else { format!("{base} {n}") };
+        let found = hc.kernel.find_tx(&sys, hc.tx, entity, &[ferrum_kernel::Filter::eq("label", label.clone())], None, 100).await?;
+        if !found.iter().any(|d| d.get("is_standard") != Some(&json!(true))) {
+            return Ok(label);
+        }
+    }
+    Err(Error::Conflict(format!("too many copies of '{base}'")))
+}
+
 fn error_json(e: &Error) -> Value {
     let mut v = json!({"error": e.code(), "message": e.to_string()});
     if let Error::Validation(fields) = e {
@@ -1624,11 +1991,18 @@ fn error_json(e: &Error) -> Value {
 }
 
 pub async fn dashboard_data(k: &Kernel, ctx: &Ctx, id: Uuid, given: &Map<String, Value>) -> Result<Value> {
+    dashboard_read(k, ctx, id, given, false).await
+}
+
+/// Every widget of dashboard `id` the viewer may see (`studio.dashboard.data`), each read with their rights, kept for
+/// the dashboard's refresh interval and read again on `fresh` (design S8, F2).
+pub async fn dashboard_read(k: &Kernel, ctx: &Ctx, id: Uuid, given: &Map<String, Value>, fresh: bool) -> Result<Value> {
     let doc = load(k, ctx, DASHBOARD, id).await?;
     let defs = parse_filters_def(doc.get("filters").unwrap_or(&Value::Null)).map_err(|m| Error::field("filters", m))?;
     let values = filter_values(&defs, given)?;
     let items = parse_layout(doc.get("layout").unwrap_or(&Value::Null)).map_err(|m| Error::field("layout", m))?;
-    let pending: Vec<_> = items.iter().map(|it| resolve_block(k, ctx, &it.block, &defs, &values)).collect();
+    let rd = Reading { ttl: crate::cache::ttl(doc.get("refresh_interval").and_then(Value::as_i64)), fresh };
+    let pending: Vec<_> = items.iter().map(|it| resolve_block(k, ctx, &it.block, &defs, &values, &rd)).collect();
     let resolved: Vec<Result<Option<Value>>> = futures::stream::iter(pending).buffered(PARALLEL).collect().await;
     let mut out = Vec::new();
     for (it, r) in items.iter().zip(resolved) {
@@ -1648,7 +2022,8 @@ pub async fn space_data(k: &Kernel, ctx: &Ctx, id: Uuid) -> Result<Value> {
     let doc = load(k, ctx, SPACE, id).await?;
     let blocks = parse_blocks(doc.get("blocks").unwrap_or(&Value::Null)).map_err(|m| Error::field("blocks", m))?;
     let none = Map::new();
-    let pending: Vec<_> = blocks.iter().map(|(_, b)| resolve_block(k, ctx, b, &[], &none)).collect();
+    let rd = Reading { ttl: crate::cache::ttl(None), fresh: false };
+    let pending: Vec<_> = blocks.iter().map(|(_, b)| resolve_block(k, ctx, b, &[], &none, &rd)).collect();
     let resolved: Vec<Result<Option<Value>>> = futures::stream::iter(pending).buffered(PARALLEL).collect().await;
     let mut out = Vec::new();
     for ((width, _), r) in blocks.iter().zip(resolved) {
@@ -1674,6 +2049,8 @@ pub struct WidgetRequest {
     pub values: Map<String, Value>,
     pub record: Option<Doc>,
     pub filter_defs: Value,
+    /// Read again now, unless what is kept is younger than 10 s.
+    pub fresh: bool,
 }
 
 impl WidgetRequest {
@@ -1698,12 +2075,20 @@ impl WidgetRequest {
             Some(_) => return Err(Error::field("record", "must be the unsaved record")),
         };
         let filter_defs = m.remove("filter_defs").unwrap_or(Value::Null);
-        Ok(WidgetRequest { rt: Runtime::parse(&Value::Object(m))?, dashboard, values, record, filter_defs })
+        let fresh = match m.remove("fresh") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => b,
+            Some(Value::String(t)) => t == "true",
+            Some(_) => return Err(Error::field("fresh", "is true or false")),
+        };
+        Ok(WidgetRequest { rt: Runtime::parse(&Value::Object(m))?, dashboard, values, record, filter_defs, fresh })
     }
 }
 
-/// Data of a chart or card (`entity`): a saved one by `id`, or the request's unsaved `record`.
+/// Data of a chart or card (`entity`): a saved one by `id` (kept as a dashboard's widgets are), or the request's unsaved
+/// `record` (the builder's preview, read each time).
 pub async fn widget_data(k: &Kernel, ctx: &Ctx, entity: &'static str, id: Option<Uuid>, req: &WidgetRequest) -> Result<Value> {
+    let mut refresh = None;
     let (doc, defs) = match (id, req.dashboard) {
         (Some(id), Some(did)) => {
             // Shown on a dashboard the viewer opened: the dashboard lends its sharing.
@@ -1717,6 +2102,7 @@ pub async fn widget_data(k: &Kernel, ctx: &Ctx, entity: &'static str, id: Option
                 return Err(Error::NotFound(entity_label(ctx, entity)));
             }
             let defs = parse_filters_def(dash.get("filters").unwrap_or(&Value::Null)).map_err(|m| Error::field("filters", m))?;
+            refresh = dash.get("refresh_interval").and_then(Value::as_i64);
             (load_any(k, ctx, entity, id).await?, defs)
         }
         (Some(id), None) => (load(k, ctx, entity, id).await?, parse_filters_def(&req.filter_defs).map_err(|m| Error::field("filter_defs", m))?),
@@ -1726,7 +2112,19 @@ pub async fn widget_data(k: &Kernel, ctx: &Ctx, entity: &'static str, id: Option
         ),
     };
     let values = filter_values(&defs, &req.values)?;
-    if entity == CHART { chart_data(k, ctx, &doc, id.is_some(), &req.rt, &defs, &values).await } else { card_data(k, ctx, &doc, &req.rt, &defs, &values).await }
+    let read = || async {
+        if entity == CHART {
+            chart_data(k, ctx, &doc, id.is_some(), &req.rt, &defs, &values).await
+        } else {
+            card_data(k, ctx, &doc, &req.rt, &defs, &values).await
+        }
+    };
+    if id.is_none() {
+        return read().await;
+    }
+    let what = json!({"entity": entity, "id": id, "version": doc.get("updated_at"), "dashboard": req.dashboard, "defs": defs, "values": values,
+        "runtime": format!("{:?}", req.rt)});
+    crate::cache::get(ctx, &what, crate::cache::ttl(refresh), req.fresh, read).await
 }
 
 #[cfg(test)]
@@ -1826,5 +2224,44 @@ mod tests {
         ctx.roles = vec![];
         ctx.default_roles = vec!["Sales User".into()];
         assert!(!visible(&ctx, REPORT, &doc(json!({"created_by": other, "sharing": "roles", "roles": [{"role": "Sales User"}]}))));
+    }
+
+    #[test]
+    fn status_bands_higher_and_lower() {
+        let d = |t: &str| Decimal::from_str(t).unwrap();
+        let st = |v: &str, t: &str, dir: Direction| status(d(v), d(t), dir, d("10"));
+        // Higher is better: at or past the target, then within 10% of its size short of it.
+        assert_eq!(st("100", "100", Direction::Higher), "on_track");
+        assert_eq!(st("90", "100", Direction::Higher), "at_risk");
+        assert_eq!(st("89.99", "100", Direction::Higher), "off_track");
+        // Lower is better: at or under it, then within 10% over it.
+        assert_eq!(st("100", "100", Direction::Lower), "on_track");
+        assert_eq!(st("110", "100", Direction::Lower), "at_risk");
+        assert_eq!(st("110.01", "100", Direction::Lower), "off_track");
+        // A negative target: the band is 10% of its size, never inverted.
+        assert_eq!(st("-55", "-50", Direction::Higher), "at_risk");
+        assert_eq!(st("-55.01", "-50", Direction::Higher), "off_track");
+        assert_eq!(st("-45", "-50", Direction::Lower), "at_risk");
+        // A zero target has no band: on it or off it.
+        assert_eq!(st("0", "0", Direction::Higher), "on_track");
+        assert_eq!(st("-0.01", "0", Direction::Higher), "off_track");
+        assert_eq!(st("0.01", "0", Direction::Lower), "off_track");
+        assert_eq!(status(d("95"), d("100"), Direction::Higher, Decimal::ZERO), "off_track", "no tolerance: no band");
+    }
+
+    #[test]
+    fn matrix_needs_two_dimensions_and_one_measure() {
+        let two = json!([{"name": "stage", "role": "dimension"}, {"name": "region", "role": "dimension"}, {"name": "count", "role": "measure"}]);
+        assert!(check_chart(ChartType::Matrix, Some("stage"), &[], &[], Some(&two)).is_empty());
+        assert!(check_matrix(ChartType::Matrix, Some("stage"), Some("region"), Some(&two)).is_empty());
+        assert!(!check_matrix(ChartType::Matrix, Some("stage"), Some("stage"), Some(&two)).is_empty(), "rows and columns differ");
+        assert!(!check_matrix(ChartType::Matrix, Some("stage"), Some("owner"), Some(&two)).is_empty(), "rows are a dimension");
+        assert!(!check_matrix(ChartType::Bar, None, Some("region"), Some(&two)).is_empty(), "only a matrix has rows");
+        let one = json!([{"name": "stage", "role": "dimension"}, {"name": "count", "role": "measure"}]);
+        assert!(!check_chart(ChartType::Matrix, None, &[], &[], Some(&one)).is_empty(), "one dimension");
+        let measures = json!([{"name": "stage", "role": "dimension"}, {"name": "region", "role": "dimension"}, {"name": "count", "role": "measure"}, {"name": "sum(amount)", "role": "measure"}]);
+        assert!(!check_chart(ChartType::Matrix, None, &[], &[], Some(&measures)).is_empty(), "two measures");
+        assert!(check_chart(ChartType::Matrix, None, &["count".into()], &[], Some(&measures)).is_empty(), "one measure chosen of two");
+        assert!(check_chart(ChartType::Table, None, &[], &[], Some(&measures)).is_empty(), "a table shows any rows");
     }
 }

@@ -4,6 +4,12 @@
   fields:
     - {name: role, type: data, required: true, in_list: true, max_length: 100}
 
+- name: StudioPerson
+  label: Shared With Person
+  kind: child
+  fields:
+    - {name: email, type: email, required: true, in_list: true}
+
 - name: Report
   label: Report
   label_plural: Reports
@@ -25,9 +31,25 @@
     - {name: module, type: data, max_length: 63, in_filter: true, description: Module whose menu shows it}
     - {name: space, type: link, to: Space, on_delete: set_null, description: Space it is pinned to}
     - {name: is_standard, type: check, read_only: true, in_filter: true, description: Shipped by a package (duplicate it to customize)}
+    - {name: people, type: table, of: StudioPerson, label: Shared With People, description: "Besides the roles: these people open it, whatever its sharing says"}
+    - {name: package, type: data, read_only: true, no_copy: true, in_filter: true, max_length: 63, description: "The package that ships it (standard items only)"}
     - {name: description, type: text}
   actions:
-    - {name: run, label: Run, permission: read}
+    - name: run
+      label: Run
+      permission: read
+      read_only: true
+      params:
+        - {name: filters, label: Filters, type: text, description: "JSON list of extra filters, joined with AND"}
+        - {name: search, label: Search, type: data}
+        - {name: sort, label: Sort, type: text, description: "JSON list of [field, asc|desc]"}
+        - {name: limit, label: Rows At Most, type: int}
+        - {name: from, label: From, type: data, description: "A date or a relative date (start_of_month); replaces the report's own"}
+        - {name: to, label: To, type: data}
+      contract:
+        effect: query
+        returns: {type: object, properties: {report: {type: object}, data: {type: object}}}
+        completion: "The report's rows as the caller may read them; nothing is written"
   list: {columns: [label, kind, base_entity, sharing], sort: label asc}
 
 - name: DashboardChart
@@ -41,7 +63,7 @@
   description: A chart over a query, a saved report or a built-in report, placed on dashboards and spaces.
   fields:
     - {name: label, type: data, required: true, in_list: true, max_length: 140}
-    - {name: chart_type, type: select, options: [bar, stacked_bar, line, area, pie, donut, percentage, heatmap, scatter, funnel, number], default: bar, required: true, in_list: true, in_filter: true}
+    - {name: chart_type, type: select, options: [bar, stacked_bar, line, area, pie, donut, percentage, heatmap, scatter, funnel, number, matrix, table], default: bar, required: true, in_list: true, in_filter: true}
     - {name: source, type: select, options: [query, report, builtin], default: query, required: true, in_list: true, in_filter: true}
     - {name: base_entity, type: data, read_only: true, in_list: true, in_filter: true, max_length: 63, description: The entity its query or report reads}
     - {name: spec, type: json, visible_if: "doc.source == 'query'", description: The query (source query)}
@@ -49,6 +71,7 @@
     - {name: builtin_report, type: data, max_length: 100, visible_if: "doc.source == 'builtin'", description: A report from /api/reports}
     - {name: builtin_params, type: json, visible_if: "doc.source == 'builtin'", description: "Its parameters: {name: text}"}
     - {name: x_field, type: data, max_length: 200, description: Column on the x axis (defaults to the first dimension)}
+    - {name: group_field, type: data, max_length: 200, visible_if: "doc.chart_type == 'matrix'", description: "The second dimension: the rows of a matrix (x_field gives its columns)"}
     - {name: y_fields, type: json, description: "Columns plotted: [name, ...] (defaults to every measure)"}
     - {name: colors, type: json, description: "[\"#336699\", \"teal\", ...]"}
     - {name: accepts, type: json, description: "Dashboard filters it takes: {filter: field path | false}; unmapped filters apply to a field of the same name and date ranges to its date field"}
@@ -56,7 +79,25 @@
     - {name: roles, type: table, of: StudioRole, visible_if: "doc.sharing == 'roles'"}
     - {name: module, type: data, max_length: 63, in_filter: true}
     - {name: is_standard, type: check, read_only: true, in_filter: true}
+    - {name: people, type: table, of: StudioPerson, label: Shared With People, description: "Besides the roles: these people open it, whatever its sharing says"}
+    - {name: package, type: data, read_only: true, no_copy: true, in_filter: true, max_length: 63, description: "The package that ships it (standard items only)"}
     - {name: description, type: text}
+  actions:
+    - name: data
+      label: Its Data
+      permission: read
+      read_only: true
+      collection: true
+      hidden: true
+      params:
+        - {name: chart, label: Chart, type: link, to: DashboardChart, required: true}
+        - {name: dashboard, label: On Dashboard, type: link, to: Dashboard, description: "The dashboard showing it, which lends it its sharing and its filters"}
+        - {name: values, label: Filter Values, type: text, description: "JSON object of that dashboard's filter values"}
+        - {name: fresh, label: Read Again Now, type: check}
+      contract:
+        effect: query
+        returns: {type: object, properties: {chart: {type: object}, data: {type: object}, drill_down: {type: object}, as_of: {type: string}}}
+        completion: "The chart's data, read with the caller's own rights; nothing is written"
   list: {columns: [label, chart_type, source, base_entity], sort: label asc}
 
 - name: NumberCard
@@ -77,12 +118,33 @@
     - {name: currency, type: link, to: Currency}
     - {name: sparkline, type: select, options: [day, week, month, quarter, year, fiscal_quarter, fiscal_year], description: Trend under the number over the card's date range}
     - {name: color, type: color}
+    - {name: target, type: decimal, description: "What the number should reach in the card's own period"}
+    - {name: direction, type: select, options: [Higher is better, Lower is better], default: Higher is better, visible_if: "doc.target != null"}
+    - {name: tolerance_percent, type: percent, default: 10, min: 0, max: 100, visible_if: "doc.target != null", description: "How far from the target is still At risk rather than Off track"}
     - {name: accepts, type: json, description: "Dashboard filters it takes: {filter: field path | false}"}
     - {name: sharing, type: select, options: [private, roles, everyone], default: private, required: true, in_list: true, in_filter: true}
     - {name: roles, type: table, of: StudioRole, visible_if: "doc.sharing == 'roles'"}
     - {name: module, type: data, max_length: 63, in_filter: true}
     - {name: is_standard, type: check, read_only: true, in_filter: true}
+    - {name: people, type: table, of: StudioPerson, label: Shared With People, description: "Besides the roles: these people open it, whatever its sharing says"}
+    - {name: package, type: data, read_only: true, no_copy: true, in_filter: true, max_length: 63, description: "The package that ships it (standard items only)"}
     - {name: description, type: text}
+  actions:
+    - name: data
+      label: Its Data
+      permission: read
+      read_only: true
+      collection: true
+      hidden: true
+      params:
+        - {name: card, label: Number Card, type: link, to: NumberCard, required: true}
+        - {name: dashboard, label: On Dashboard, type: link, to: Dashboard, description: "The dashboard showing it, which lends it its sharing and its filters"}
+        - {name: values, label: Filter Values, type: text, description: "JSON object of that dashboard's filter values"}
+        - {name: fresh, label: Read Again Now, type: check}
+      contract:
+        effect: query
+        returns: {type: object, properties: {card: {type: object}, value: {}, previous: {}, delta: {}, target: {}, status: {}, drill_down: {type: object}, as_of: {type: string}}}
+        completion: "The number, its comparison, target and status, read with the caller's own rights; nothing is written"
   list: {columns: [label, base_entity, format], sort: label asc}
 
 - name: Dashboard
@@ -103,7 +165,36 @@
     - {name: roles, type: table, of: StudioRole, visible_if: "doc.sharing == 'roles'"}
     - {name: module, type: data, max_length: 63, in_filter: true}
     - {name: is_standard, type: check, read_only: true, in_filter: true}
+    - {name: people, type: table, of: StudioPerson, label: Shared With People, description: "Besides the roles: these people open it, whatever its sharing says"}
+    - {name: package, type: data, read_only: true, no_copy: true, in_filter: true, max_length: 63, description: "The package that ships it (standard items only)"}
     - {name: description, type: text}
+  actions:
+    - name: data
+      label: Its Data
+      permission: read
+      read_only: true
+      collection: true
+      hidden: true
+      params:
+        - {name: dashboard, label: Dashboard, type: link, to: Dashboard, required: true}
+        - {name: values, label: Filter Values, type: text, description: "JSON object of the dashboard's filter values"}
+        - {name: fresh, label: Read Again Now, type: check}
+      contract:
+        effect: query
+        returns: {type: object, properties: {dashboard: {type: object}, filters: {type: object}, items: {type: array}}}
+        completion: "Every widget the caller may see, each read with the caller's own rights; nothing is written"
+    - name: duplicate
+      label: Make A Copy
+      permission: create
+      collection: true
+      params:
+        - {name: dashboard, label: Dashboard, type: link, to: Dashboard, required: true}
+        - {name: label, label: Name Of The Copy, type: data}
+        - {name: deep, label: Copy Its Charts And Cards Too, type: check}
+      contract:
+        effect: transactional_action
+        returns: {type: object, properties: {id: {type: string, x-ferrum-link: Dashboard}}}
+        completion: "A dashboard the caller owns exists, shared with nobody yet, showing copies of the charts and cards when deep"
   list: {columns: [label, module, sharing], sort: label asc}
 
 - name: Space
@@ -124,5 +215,7 @@
     - {name: sharing, type: select, options: [private, roles, everyone], default: private, required: true, in_list: true, in_filter: true}
     - {name: roles, type: table, of: StudioRole, visible_if: "doc.sharing == 'roles'"}
     - {name: is_standard, type: check, read_only: true, in_filter: true}
+    - {name: people, type: table, of: StudioPerson, label: Shared With People, description: "Besides the roles: these people open it, whatever its sharing says"}
+    - {name: package, type: data, read_only: true, no_copy: true, in_filter: true, max_length: 63, description: "The package that ships it (standard items only)"}
     - {name: description, type: text}
   list: {columns: [label, module, sequence, sharing], sort: sequence asc}

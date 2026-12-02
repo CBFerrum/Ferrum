@@ -569,6 +569,18 @@ impl Catalog {
                 }
             }
         }
+        // Studio's items packages ship (design S8): one label per kind across the catalog, so that a workspace finds
+        // each by its label; each well formed and naming only its own package's items.
+        let mut shipped: BTreeMap<(String, String), String> = BTreeMap::new();
+        for name in &self.order {
+            for item in &self.packages[name].manifest.studio {
+                studio_item_problem(&self.packages[name].manifest.studio, item)
+                    .map_err(|m| MetaError::Invalid(format!("{name}: studio {} '{}': {m}", item.entity, item.name)))?;
+                if let Some(other) = shipped.insert((item.entity.clone(), item.name.clone()), name.clone()) {
+                    return invalid(format!("{name} and {other} both ship the {} '{}': a label is one package's", item.entity, item.name));
+                }
+            }
+        }
         // Every package works with only its dependencies installed: what it links to, overlays
         // (in dependency order, so it may place fields after its dependencies' ones), runs
         // workflows on and seeds is within reach.
@@ -582,6 +594,11 @@ impl Catalog {
             let reach = |e: &str| schema.entities.contains_key(e);
             if let Some(s) = p.manifest.seed.iter().find(|s| !reach(&s.entity)) {
                 return invalid(format!("{name}: seeds {}, which is not among its dependencies' entities", s.entity));
+            }
+            if let Some(i) =
+                p.manifest.studio.iter().find(|i| i.record.get("spec").and_then(|v| v.get("entity")).and_then(Value::as_str).is_some_and(|e| !reach(e)))
+            {
+                return invalid(format!("{name}: studio {} '{}' reads an entity that is not among its dependencies' entities", i.entity, i.name));
             }
             if let Some(d) = p.manifest.personal_data.iter().find(|d| !reach(&d.entity)) {
                 return invalid(format!("{name}: personal data of {}, which is not among its dependencies' entities", d.entity));
@@ -1041,6 +1058,48 @@ pub(crate) fn validate_entity(e: &EntityDef, all: &HashMap<&str, &EntityDef>, cu
         validate_numbering(e, n)?;
     }
     crate::effective::validate_targets(e)
+}
+
+/// What is wrong with one of Studio's items a package ships (design S8, 2.2): its kind, its label, what only Studio or
+/// the workspace sets, and every item its layout, blocks or report link names, which must be the same package's.
+fn studio_item_problem(all: &[StudioItem], item: &StudioItem) -> Result<(), String> {
+    if !STUDIO_ENTITIES.contains(&item.entity.as_str()) {
+        return Err(format!("is not one of Studio's items ({})", STUDIO_ENTITIES.join(", ")));
+    }
+    if item.name.trim().is_empty() || item.name.chars().count() > 140 {
+        return Err("its name is 1 to 140 characters".into());
+    }
+    if let Some(k) = ["id", "label", "is_standard", "package", "people", "created_by", "modified_by"].iter().find(|k| item.record.contains_key(**k)) {
+        return Err(format!("{k} is not set by a package"));
+    }
+    let ours = |entity: &str, label: &str| all.iter().any(|i| i.entity == entity && i.name == label);
+    let mut named: Vec<(&str, &str)> = Vec::new();
+    let mut refs = |m: &serde_json::Map<String, Value>| {
+        for (key, entity) in STUDIO_REFS {
+            if let Some(Value::String(label)) = m.get(key) {
+                named.push((entity, label));
+            }
+        }
+    };
+    if let Some(Value::Array(list)) = item.record.get(if item.entity == "Space" { "blocks" } else { "layout" }) {
+        for one in list.iter().filter_map(Value::as_object) {
+            refs(one);
+            for link in one.get("items").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object) {
+                refs(link);
+            }
+        }
+    }
+    for (holder, field, entity) in [("DashboardChart", "report", "Report"), ("Report", "space", "Space")] {
+        if item.entity == holder
+            && let Some(Value::String(label)) = item.record.get(field)
+        {
+            named.push((entity, label));
+        }
+    }
+    match named.into_iter().find(|(e, l)| !ours(e, l)) {
+        Some((e, l)) => Err(format!("names the {e} '{l}', which this package does not ship")),
+        None => Ok(()),
+    }
 }
 
 /// Configured actions one entity holds, and effects and refusals one of them holds.
@@ -1825,5 +1884,48 @@ mod tests {
         validate_entity(&order("company"), &all, false).expect("the order's company");
         assert!(validate_entity(&order("nope"), &all, false).unwrap_err().contains("nope is not a field of XOrder"));
         assert!(validate_entity(&order("parent.company"), &all, false).unwrap_err().contains("parent. is only for a line"));
+    }
+
+    /// Packages' Studio items (design S8, 2.2): refused with the package and the item named.
+    #[test]
+    fn catalog_refuses_a_studio_item_of_another_kind() {
+        let with = |studio: &str| Catalog::from_packages(vec![pkg("{package: core, version: '1'}", CORE), pkg(studio, "[]")]);
+        let ok = "{package: sales, version: '1', depends: [core], studio: [
+            {entity: NumberCard, name: Customers, record: {spec: {entity: Customer, measures: [{fn: count}]}}},
+            {entity: Dashboard, name: Sales, record: {layout: [{x: 0, y: 0, w: 3, h: 2, type: card, card: Customers}]}}]}";
+        with(ok).expect("a card and the dashboard showing it");
+        let e = with("{package: sales, version: '1', depends: [core], studio: [{entity: Invoice, name: X, record: {}}]}").unwrap_err().to_string();
+        assert!(e.contains("sales: studio Invoice 'X'") && e.contains("not one of Studio's items"), "{e}");
+        let e =
+            with("{package: sales, version: '1', depends: [core], studio: [{entity: Report, name: X, record: {is_standard: false}}]}").unwrap_err().to_string();
+        assert!(e.contains("is_standard is not set by a package"), "{e}");
+        let e = with("{package: sales, version: '1', depends: [core], studio: [{entity: Report, name: X, record: {people: []}}]}").unwrap_err().to_string();
+        assert!(e.contains("people is not set by a package"), "{e}");
+        let e = with("{package: sales, version: '1', depends: [core], studio: [{entity: Report, name: '', record: {}}]}").unwrap_err().to_string();
+        assert!(e.contains("1 to 140"), "{e}");
+        let e = with("{package: sales, version: '1', studio: [{entity: Report, name: X, record: {spec: {entity: Customer}}}]}").unwrap_err().to_string();
+        assert!(e.contains("not among its dependencies"), "{e}");
+    }
+
+    #[test]
+    fn catalog_refuses_two_packages_shipping_one_label() {
+        let one =
+            |p: &str| pkg(&format!("{{package: {p}, version: '1', depends: [core], studio: [{{entity: Dashboard, name: Overview, record: {{}}}}]}}"), "[]");
+        let e = Catalog::from_packages(vec![pkg("{package: core, version: '1'}", CORE), one("aa"), one("bb")]).unwrap_err().to_string();
+        assert!(e.contains("both ship the Dashboard 'Overview'"), "{e}");
+    }
+
+    #[test]
+    fn catalog_refuses_a_layout_naming_another_packages_item() {
+        let core = pkg("{package: core, version: '1'}", CORE);
+        let aa = pkg("{package: aa, version: '1', depends: [core], studio: [{entity: NumberCard, name: Count, record: {}}]}", "[]");
+        let bb = |layout: &str| {
+            pkg(&format!("{{package: bb, version: '1', depends: [aa], studio: [{{entity: Dashboard, name: Board, record: {{layout: [{layout}]}}}}]}}"), "[]")
+        };
+        let e = Catalog::from_packages(vec![core.clone(), aa.clone(), bb("{x: 0, y: 0, w: 3, h: 2, type: card, card: Count}")]).unwrap_err().to_string();
+        assert!(e.contains("bb: studio Dashboard 'Board': names the NumberCard 'Count', which this package does not ship"), "{e}");
+        let e =
+            Catalog::from_packages(vec![core, aa, bb("{x: 0, y: 0, w: 3, h: 2, type: shortcut, label: Go, dashboard: Elsewhere}")]).unwrap_err().to_string();
+        assert!(e.contains("names the Dashboard 'Elsewhere'"), "{e}");
     }
 }

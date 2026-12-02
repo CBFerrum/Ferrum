@@ -21,7 +21,8 @@ use crate::db::Tx;
 use crate::error::{Error, Result};
 use crate::query::Filter;
 use chrono::{DateTime, Utc};
-use ferrum_meta::{EffEntity, FieldDef, FieldType, OverlayOp, PermissionDef, RoleDef};
+pub use ferrum_meta::StudioItem;
+use ferrum_meta::{EffEntity, FieldDef, FieldType, OverlayOp, PermissionDef, RoleDef, STUDIO_REFS};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -37,13 +38,8 @@ pub const MAX_ROWS: usize = 10_000;
 /// First key of the advisory lock an install holds (the two-key form, apart from the kernel's 64-bit locks);
 /// the second is made from the workspace.
 const INSTALL_LOCK: i32 = 0x7061_636b;
-/// Studio's items, in the order an install writes them: a report names its space, a chart its report, a
-/// dashboard its charts and cards; a space's blocks, which name any of them, are written last.
-// ponytail: Studio's entities by name, since the kernel does not depend on Studio; a new kind of Studio item
-// is added here.
-const STUDIO: [&str; 5] = ["Space", "Report", "DashboardChart", "NumberCard", "Dashboard"];
-/// Where a dashboard's layout or a space's blocks name another Studio item by id, and its entity.
-const STUDIO_REFS: [(&str, &str); 4] = [("chart", "DashboardChart"), ("card", "NumberCard"), ("report", "Report"), ("dashboard", "Dashboard")];
+/// Studio's items, in the order an install writes them (one list with the package manifest's).
+const STUDIO: [&str; 5] = ferrum_meta::STUDIO_ENTITIES;
 /// Roles the platform makes for accounts that are not people (support, solutions, plugins, services): they
 /// belong to what made them, never to a pack.
 const MACHINE_ROLES: [&str; 4] = ["support:", "solution:", "plugin:", "service:"];
@@ -184,15 +180,6 @@ pub struct Automation {
     pub condition: Option<String>,
     pub actions: Value,
     pub is_active: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StudioItem {
-    pub entity: String,
-    /// Its label: Studio's items are matched by entity and label.
-    pub name: String,
-    pub record: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -715,6 +702,8 @@ impl Kernel {
                 let label = doc.get("label").and_then(Value::as_str).unwrap_or_default().to_string();
                 let owner = format!("{} '{label}'", ent.def.label);
                 let mut record = self.portable(ctx, tx, &ent, &doc, &mut keys).await?;
+                // Who a workspace shares an item with by address is its own: a pack carries no person's address.
+                record.remove("people");
                 if let Some(v) = refs_field(entity).and_then(|f| record.get_mut(f)) {
                     rewrite_refs(v, |e, id| label_of_id(&index, e, id, &owner))?;
                 }
@@ -835,7 +824,9 @@ impl Kernel {
     async fn key_for(&self, ctx: &Ctx, tx: &mut Tx, ent: &EffEntity, f: &FieldDef, to: &str, id: &str) -> Result<Value> {
         let target = ctx.schema.entity(to).cloned().ok_or_else(|| Error::internal(format!("{to} is not an entity")))?;
         let field = format!("{}.{}", ent.def.name, f.name);
-        if ferrum_meta::holds_personal_data(&target.def, |n| ctx.schema.personal_data.iter().any(|d| d.entity == n)) {
+        // Studio's items are named by their label, never by a person's detail (the addresses they are shared with stay
+        // behind: `export_studio`).
+        if !STUDIO.contains(&to) && ferrum_meta::holds_personal_data(&target.def, |n| ctx.schema.personal_data.iter().any(|d| d.entity == n)) {
             return Err(Error::invalid(format!("{field} links to {to}, which holds people's details: a pack carries none, so clear it before exporting")));
         }
         let key =
@@ -1128,6 +1119,150 @@ impl Kernel {
             }
         }
         Ok(())
+    }
+
+    /// A package's Studio items (`studio:` in its manifest) as this workspace's standard items (design S8, F1), written as
+    /// the system under the pack install's lock: each found by (package, label) and kept equal to the manifest but for
+    /// who sees it (`sharing`, `roles`, `people`: the workspace's once it is there); one the package no longer ships is
+    /// deleted unless a workspace's own dashboard or space still shows it. Returns what was kept for that reason. Nothing
+    /// happens where Studio is not installed: the items arrive when it is.
+    pub async fn sync_package_studio(&self, ctx: &Ctx, package: &str, items: &[StudioItem]) -> Result<Vec<String>> {
+        if STUDIO.iter().any(|e| ctx.schema.entity(e).is_none()) {
+            if !items.is_empty() {
+                tracing::info!(tenant = %ctx.tenant, package, "Studio is not installed: {package}'s dashboards wait");
+            }
+            return Ok(vec![]);
+        }
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        sqlx::query("select pg_advisory_xact_lock($1, hashtext($2))").bind(INSTALL_LOCK).bind(ctx.tenant.to_string()).execute(&mut *tx).await?;
+        let kept = self.package_studio_in(ctx, &mut tx, package, items).await?;
+        tx.commit().await?;
+        Ok(kept)
+    }
+
+    /// The package's standard items of `entity`: (id, label).
+    async fn standard_items(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, package: &str) -> Result<Vec<(Uuid, String)>> {
+        let filters = [Filter::eq("package", package), Filter::eq("is_standard", true)];
+        let mut out = Vec::new();
+        for d in self.find_tx(ctx, tx, entity, &filters, None, 100_000).await? {
+            out.push((crate::store::doc_id(&d)?, d.get("label").and_then(Value::as_str).unwrap_or_default().to_string()));
+        }
+        Ok(out)
+    }
+
+    async fn package_studio_in(&self, ctx: &Ctx, tx: &mut Tx, package: &str, items: &[StudioItem]) -> Result<Vec<String>> {
+        // A chart's report and a report's space name the package's own items by label, like a layout does.
+        const LINKS: [(&str, &str, &str); 2] = [("DashboardChart", "report", "Report"), ("Report", "space", "Space")];
+        let mut keys = HashMap::new();
+        let mut blocks: Vec<(Uuid, Value, String)> = Vec::new();
+        for entity in STUDIO {
+            let ent = ctx.schema.entity(entity).cloned().ok_or_else(|| Error::internal("Studio's entities vanished"))?;
+            for item in items.iter().filter(|i| i.entity == entity) {
+                let what = format!("{package}: {entity} '{}'", item.name);
+                let mut index: StudioIndex = Vec::new();
+                for e in STUDIO {
+                    for (id, label) in self.standard_items(ctx, tx, e, package).await? {
+                        index.push((e.to_string(), id.to_string(), label, true));
+                    }
+                }
+                let existing = match index.iter().find(|(e, _, l, _)| e == entity && l == &item.name) {
+                    Some((_, id, _, _)) => Some(self.get_tx(ctx, tx, entity, id.parse().map_err(Error::internal)?, true).await?),
+                    None => None,
+                };
+                let mut record = item.record.clone();
+                if existing.is_some() {
+                    for k in ["sharing", "roles", "people"] {
+                        record.remove(k);
+                    }
+                }
+                // Grid items get the ids Studio gives them when saved (`w0`, `w1`…), so that an unchanged one compares equal.
+                if let Some(Value::Array(grid)) = record.get_mut("layout") {
+                    let mut used: BTreeSet<String> = grid.iter().filter_map(|i| i.get("i").and_then(Value::as_str).map(str::to_string)).collect();
+                    for (n, it) in grid.iter_mut().enumerate() {
+                        if let Value::Object(m) = it
+                            && !m.contains_key("i")
+                        {
+                            let mut id = format!("w{n}");
+                            while used.contains(&id) {
+                                id.push('_');
+                            }
+                            used.insert(id.clone());
+                            m.insert("i".into(), json!(id));
+                        }
+                    }
+                }
+                if let Some(doc) = &existing {
+                    let mut now = self.portable(ctx, tx, &ent, doc, &mut keys).await?;
+                    if let Some(v) = refs_field(entity).and_then(|f| now.get_mut(f)) {
+                        rewrite_refs(v, |e, id| label_of_id(&index, e, id, &what))?;
+                    }
+                    if record.iter().all(|(k, v)| now.get(k) == Some(v)) {
+                        continue;
+                    }
+                }
+                record.insert("label".into(), json!(item.name));
+                let later = if entity == "Space" { record.remove("blocks") } else { None };
+                if let Some(v) = refs_field(entity).and_then(|f| record.get_mut(f)) {
+                    rewrite_refs(v, |e, label| id_of_label(&index, e, label, &what))?;
+                }
+                let mut linked = Vec::new();
+                for (_, field, to) in LINKS.iter().filter(|(e, _, _)| *e == entity) {
+                    if let Some(Value::String(label)) = record.remove(*field) {
+                        linked.push((field.to_string(), json!(id_of_label(&index, to, &label, &what)?)));
+                    }
+                }
+                let mut doc = self.resolve(ctx, tx, &ent, &record, &what).await?;
+                doc.extend(linked);
+                let id = match &existing {
+                    None => {
+                        doc.insert("is_standard".into(), json!(true));
+                        doc.insert("package".into(), json!(package));
+                        crate::store::doc_id(&self.insert_tx(ctx, tx, entity, doc).await.map_err(|e| about(&what, e))?)?
+                    }
+                    Some(old) => {
+                        let id = crate::store::doc_id(old)?;
+                        self.update_tx(ctx, tx, entity, id, doc, None).await.map_err(|e| about(&what, e))?;
+                        id
+                    }
+                };
+                if let Some(b) = later {
+                    blocks.push((id, b, what));
+                }
+            }
+        }
+        if !blocks.is_empty() {
+            let mut index: StudioIndex = Vec::new();
+            for e in STUDIO {
+                for (id, label) in self.standard_items(ctx, tx, e, package).await? {
+                    index.push((e.to_string(), id.to_string(), label, true));
+                }
+            }
+            for (id, mut b, what) in blocks {
+                rewrite_refs(&mut b, |e, label| id_of_label(&index, e, label, &what))?;
+                let patch = Doc::from_iter([("blocks".to_string(), b)]);
+                self.update_tx(ctx, tx, "Space", id, patch, None).await.map_err(|e| about(&what, e))?;
+            }
+        }
+        // What it no longer ships goes, dashboards before what they show; one a workspace's own still shows stays.
+        let mut kept = Vec::new();
+        for entity in STUDIO.iter().rev() {
+            for (id, label) in self.standard_items(ctx, tx, entity, package).await? {
+                if items.iter().any(|i| i.entity == *entity && i.name == label) {
+                    continue;
+                }
+                sqlx::query("savepoint studio_item").execute(&mut **tx).await?;
+                match self.delete_tx(ctx, tx, entity, id, None).await {
+                    Ok(()) => sqlx::query("release savepoint studio_item").execute(&mut **tx).await.map(|_| ())?,
+                    Err(Error::Conflict(why)) => {
+                        sqlx::raw_sql("rollback to savepoint studio_item; release savepoint studio_item").execute(&mut **tx).await?;
+                        tracing::info!(tenant = %ctx.tenant, package, entity = %entity, label = %label, "kept: {why}");
+                        kept.push(format!("{entity} '{label}': {why}"));
+                    }
+                    Err(e) => return Err(about(&format!("{package}: {entity} '{label}'"), e)),
+                }
+            }
+        }
+        Ok(kept)
     }
 
     /// Reference records, matched by key: created or updated, never deleted.
