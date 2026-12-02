@@ -14,7 +14,7 @@ use yrs::{Any, GetString, Map, Out, ReadTxn, Text, Xml, XmlElementRef, XmlFragme
 /// The header and footer fragments: pages 2 on (or all), and the first page's own.
 pub const REGIONS: [&str; 4] = ["header", "footer", "firstHeader", "firstFooter"];
 /// The newest stored format these exporters know.
-pub const FORMAT: i64 = 2;
+pub const FORMAT: i64 = 3;
 
 /// A value as a node keeps it (node attributes are `Out`s).
 pub(super) fn any(v: Option<Out>) -> Option<Any> {
@@ -358,6 +358,15 @@ pub fn origin(o: Option<&str>) -> Option<&str> {
 
 /// Where a mention of a record opens (`{origin}/open/{entity}/{id}`, which checks the reader's
 /// rights), as the editor's `mention.ts` checks its values; None for a person or without an origin.
+/// A date chip's date (format 3, `dateChip` with `date`), as it is shown and kept: a real calendar day, `YYYY-MM-DD`;
+/// anything else shows nothing.
+pub fn chip_date<T: ReadTxn>(e: &XmlElementRef, txn: &T) -> Option<String> {
+    match any(e.get_attribute(txn, "date"))? {
+        Any::String(s) if s.len() == 10 && chrono::NaiveDate::parse_from_str(&s, "%Y-%m-%d").is_ok() => Some(s.to_string()),
+        _ => None,
+    }
+}
+
 pub fn mention_href<T: ReadTxn>(e: &XmlElementRef, txn: &T, origin: Option<&str>) -> Option<String> {
     let get = |k: &str| match any(e.get_attribute(txn, k)) {
         Some(Any::String(s)) => Some(s.to_string()),
@@ -620,7 +629,7 @@ pub fn grid<T: ReadTxn>(rows: &[Vec<Slot>], txn: &T, cols: usize, text_px: u32) 
 
 // ── what a document uses ──
 
-const NODES: [&str; 23] = [
+const NODES: [&str; 24] = [
     "paragraph",
     "heading",
     "blockquote",
@@ -643,10 +652,25 @@ const NODES: [&str; 23] = [
     "footnote",
     "footnoteRef",
     "pageField",
+    "dateChip",
     "text",
 ];
-const MARKS: [&str; 12] =
-    ["bold", "italic", "underline", "strike", "code", "subscript", "superscript", "textStyle", "highlight", "link", "insertion", "deletion"];
+const MARKS: [&str; 13] = [
+    "bold",
+    "italic",
+    "underline",
+    "strike",
+    "code",
+    "subscript",
+    "superscript",
+    "textStyle",
+    "highlight",
+    "link",
+    "insertion",
+    "deletion",
+    // A suggested change of formatting (format 3): shown as the text it marks.
+    "formatChange",
+];
 
 /// A stored name as it may be shown and sent in a header: ASCII letters, digits, `-` and `_`.
 fn shown(name: &str) -> String {
@@ -1090,7 +1114,7 @@ pub(crate) mod fixtures {
             ("orientation", Any::from("sideways")),
             ("top", Any::from(-5)),
             ("left", Any::from("1in; color:red")),
-            ("format", Any::from(3)),
+            ("format", Any::from(9)),
         ] {
             page.insert(&mut txn, k, v);
         }

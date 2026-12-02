@@ -781,6 +781,7 @@ fn inline_md<T: ReadTxn>(el: &XmlElementRef, txn: &T, cx: &mut Cx) -> String {
                 }
             }
             XmlOut::Element(e) if &**e.tag() == "hardBreak" => out.push_str("\\\n"),
+            XmlOut::Element(e) if &**e.tag() == "dateChip" => out.push_str(&format::chip_date(&e, txn).unwrap_or_default()),
             XmlOut::Element(e) if &**e.tag() == "footnoteRef" => {
                 let n = cx.notes;
                 if !cx.in_note {

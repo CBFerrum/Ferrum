@@ -328,6 +328,10 @@ pub fn plain_text(doc: &Doc) -> String {
                     out.push('\n');
                     return;
                 }
+                if &*tag == "dateChip" {
+                    out.push_str(&format::chip_date(&e, txn).unwrap_or_default());
+                    return;
+                }
                 // An image's description and caption are among the document's words.
                 if &*tag == IMAGE {
                     out.push_str(string(e.get_attribute(txn, "alt")).unwrap_or_default().trim());
@@ -516,6 +520,25 @@ fn not_carried(doc: &Doc, cannot: &[&str], lost: std::collections::BTreeSet<Stri
 mod tests {
     use super::*;
     use yrs::{XmlElementPrelim, XmlTextPrelim};
+
+    #[test]
+    fn a_date_chip_is_in_every_export() {
+        let doc = new_doc();
+        let fragment = doc.get_or_insert_xml_fragment(FRAGMENT);
+        {
+            let mut txn = doc.transact_mut();
+            let p = fragment.push_back(&mut txn, XmlElementPrelim::empty("paragraph"));
+            p.push_back(&mut txn, XmlTextPrelim::new("Due "));
+            let chip = p.push_back(&mut txn, XmlElementPrelim::empty("dateChip"));
+            chip.insert_attribute(&mut txn, "date", "2026-12-24");
+            let bad = p.push_back(&mut txn, XmlElementPrelim::empty("dateChip"));
+            bad.insert_attribute(&mut txn, "date", "2026-02-30\"><script>");
+        }
+        assert_eq!(plain_text(&doc), "Due 2026-12-24");
+        assert!(html(&doc).contains("Due <time datetime=\"2026-12-24\">2026-12-24</time>") && !html(&doc).contains("script"), "{}", html(&doc));
+        assert!(markdown(&doc).contains("Due 2026-12-24"), "{}", markdown(&doc));
+        assert!(!format::features(&doc.transact()).iter().any(|f| f.starts_with("unknown")), "a node the exporters know");
+    }
 
     #[test]
     fn a_replaced_document_is_the_version_it_was_given() {

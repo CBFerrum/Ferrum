@@ -258,6 +258,11 @@ impl<T: ReadTxn> Html<'_, T> {
                 None => self.children(&e, out, in_code),
             },
             IMAGE => self.image(&e, out),
+            "dateChip" => {
+                if let Some(d) = format::chip_date(&e, txn) {
+                    let _ = write!(out, "<time datetime=\"{d}\">{d}</time>");
+                }
+            }
             other => {
                 let html = match other {
                     "listItem" => Some("li"),
@@ -687,7 +692,7 @@ mod tests {
     #[test]
     fn hostile_values_never_reach_the_page() {
         let (page, lost) = html_page_export("</title><script>alert(1)</script>", &hostile(), None, &uri);
-        for l in ["unknown node chart3d", "unknown mark sparkle", "content from a newer version of Docs (format 3)"] {
+        for l in ["unknown node chart3d", "unknown mark sparkle", "content from a newer version of Docs (format 9)"] {
             assert!(lost.iter().any(|x| x == l), "{l} in {lost:?}");
         }
         for bad in [
