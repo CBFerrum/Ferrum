@@ -1163,6 +1163,20 @@ pub struct ActionParam {
 
 /// The types a `list`'s items and a row's fields may have: one value each, never a file, a list or a row.
 pub const ITEM_TYPES: &[&str] = &["data", "text", "select", "int", "decimal", "date", "check", "link"];
+/// Every type an action's or a transition's parameter may have: one value ([`ITEM_TYPES`] and the strings apps declare,
+/// `datetime`, `email`, `currency`, `json`), a `list`, a `row` or `files`. Anything else is refused when a package loads.
+pub const PARAM_TYPES: &[&str] =
+    &["data", "text", "select", "int", "decimal", "date", "check", "link", "datetime", "email", "currency", "json", "list", "row", "files"];
+
+/// Refused unless `p` has a type the platform knows: a parameter of an unknown type would be taken as text with none of
+/// what its author meant (2 Dec: `type: secret` left a private key unmasked; a parameter's secrecy is `secret: true`).
+pub fn param_type_problem(p: &ActionParam) -> Option<String> {
+    if PARAM_TYPES.contains(&p.ptype.as_str()) {
+        return None;
+    }
+    let hint = if p.ptype == "secret" { "; a secret parameter is data or text with secret: true" } else { "" };
+    Some(format!("parameter '{}': unknown type {}{hint} (one of {})", p.name, p.ptype, PARAM_TYPES.join(", ")))
+}
 /// The most items a `list` parameter takes.
 pub const MAX_LIST_ITEMS: u32 = 500;
 
