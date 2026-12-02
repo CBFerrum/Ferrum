@@ -1343,6 +1343,39 @@ and the apps' `shell.search` providers together; a provider answers `GET {endpoi
 `{results: [{title, subtitle?, url, icon?, updated_at?}]}`, each `url` a page of this site the caller
 may open.
 
+## Webhooks a person owns — `/api/webhooks` (S14-1)
+
+What Zapier, Make and n8n subscribe through with a member's key or token ("REST hooks"); the Developers app's Webhooks
+page uses the same routes. Not for an agent's credential, an app's screen, a portal person or a guest.
+
+| Route | In → out | Rules |
+|---|---|---|
+| `GET /api/webhooks/topics` | → `{topics: [{topic, entity, label, subscribable}]}` | each entity the caller reads: `{Entity}.created`, `.updated`, `.deleted`, `.opened` (and `.submitted`, `.cancelled`, `.transitioned` where they apply) and `{Entity}.*`, subscribable; the events packages declare, listed with `subscribable: false` |
+| `POST /api/webhooks` | `{name, url, topics[1..20]}` → `201 {id, secret}` | `https` (plain `http` only where the operator allows private addresses); only subscribable topics (never `*`, `audit.*` or a package's event); 25 active a person, 200 a workspace; the secret is kept in the vault and shown this once |
+| `GET /api/webhooks?all=1` | → `{webhooks: [{id, name, url, topics, is_active, owner, app, created_at, pending, dead}]}` | the caller's own; `all` (administrators) every webhook of the workspace |
+| `DELETE /api/webhooks/{id}` | → `204` | its owner's, or an administrator's; its deliveries and secret go with it |
+| `GET /api/webhooks/{id}/deliveries?status=&limit=` | → `{deliveries: [{id, topic, status, attempts, response_code, last_error, created_at, updated_at}]}` | `status` one of `pending`, `delivered`, `dead`, `skipped`; `limit` at most 200; never a payload |
+| `POST /api/webhooks/{id}/deliveries/{delivery}/replay` | → `204` | a delivered, dead or skipped one, from the first attempt, under the same `X-Ferrum-Delivery`; `409` when its record was erased since or the webhook is off |
+| `GET /api/webhooks/sample?topic=&limit=` | → `{samples: [delivery body]}` | up to 3 of the newest records of the topic's entity the caller reads, each shaped as a delivery; `[]` when none |
+
+**A delivery** is `{entity, id, event, actor, request_id, at, doc}` with the headers every webhook has (`X-Ferrum-Event`,
+`X-Ferrum-Delivery`, `X-Ferrum-Signature`). `doc` is the record **read as the owner when the delivery is sent**, with
+their row scope and field groups; a `deleted` event carries none, and `was` is never sent. The delivery's row keeps
+which record and what happened, never the record. An owner who may not read the record then: the delivery is
+`skipped`, nothing is sent. An owner who can no longer sign in: `dead`. A receiver answering `410` turns the webhook off
+and every delivery waiting for it gives up. `/api/openapi.json` describes each topic under `webhooks`.
+
+## Capabilities — `/api/capabilities` (S14-1)
+
+The gate's catalog over REST in every workspace, Studio or not (docs/logic/capabilities.md), as MCP's
+`list_capabilities`, `describe_capability` and `invoke_capability`. An agent's credential reaches these too.
+
+* `GET /api/capabilities?q=&app=&entity=&effect=&limit=&cursor=` → `{capabilities, next_cursor}`: what the caller may
+  use, sorted by id, at most 100 a page.
+* `GET /api/capabilities/{id}` → the capability with its `input` and `output` JSON Schemas.
+* `POST /api/capabilities/{id}/invoke` `{input, version?}`, with `Idempotency-Key` (required when it changes
+  something) → its receipt; the same key and input again answers `repeated: true`; the gate's refusals otherwise.
+
 ## Connections
 
 (An older framework, connectors written as code or as plugins, has its own routes under `/api/admin/connectors` and

@@ -100,6 +100,7 @@ pub mod upkeep;
 pub mod value;
 pub mod vault;
 pub mod views;
+pub mod webhooks;
 pub mod webpush;
 pub mod window;
 pub mod workspace_move;

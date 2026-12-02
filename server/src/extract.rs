@@ -237,6 +237,9 @@ pub(crate) fn agent_may_call(method: &axum::http::Method, path: &str) -> bool {
         ["api", "v1", _, record] | ["api", "v1", _, record, "approval" | "print" | "audit"] if id(record) => read,
         ["api", "meta", ..] | ["api", "search"] | ["api", "app", "studio", "catalog"] | ["api", "app", "studio", "catalog", _] => read,
         ["api", "app", "studio", "catalog", _, "invoke"] => post,
+        // The gate's catalog over REST (S14-1), as Studio's above.
+        ["api", "capabilities"] | ["api", "capabilities", _] => read,
+        ["api", "capabilities", _, "invoke"] => post,
         ["api", "agent-requests", request] if id(request) => read,
         ["api", "agent-requests", request, "cancel"] if id(request) => post,
         _ => false,
@@ -797,6 +800,9 @@ mod tests {
             (M::GET, "/api/search".into()),
             (M::GET, "/api/app/studio/catalog/selling.quote.submit".into()),
             (M::POST, "/api/app/studio/catalog/selling.quote.submit/invoke".into()),
+            (M::GET, "/api/capabilities".into()),
+            (M::GET, "/api/capabilities/selling.quote.submit".into()),
+            (M::POST, "/api/capabilities/selling.quote.submit/invoke".into()),
             (M::GET, format!("/api/agent-requests/{id}")),
             (M::POST, format!("/api/agent-requests/{id}/cancel")),
         ] {
@@ -829,6 +835,16 @@ mod tests {
             (M::GET, "/api/v1/Customer/x/audit".into()),
             (M::GET, "/api/agent-requests/x".into()),
             (M::POST, "/api/agent-requests/x/cancel".into()),
+            // A person's webhooks are their own standing configuration (S14-1): no agent makes, reads or replays one.
+            (M::GET, "/api/webhooks".into()),
+            (M::POST, "/api/webhooks".into()),
+            (M::GET, "/api/webhooks/topics".into()),
+            (M::GET, "/api/webhooks/sample".into()),
+            (M::DELETE, format!("/api/webhooks/{id}")),
+            (M::GET, format!("/api/webhooks/{id}/deliveries")),
+            (M::POST, format!("/api/webhooks/{id}/deliveries/{id}/replay")),
+            (M::POST, "/api/capabilities".into()),
+            (M::GET, "/api/capabilities/x/invoke".into()),
         ] {
             assert!(!agent_may_call(&m, &p), "{m} {p}");
         }

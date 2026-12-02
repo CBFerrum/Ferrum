@@ -55,6 +55,17 @@ async fn every_controller_mounts_once_and_is_reached() {
         (Method::DELETE, format!("/api/agents/{id}/keys/{{key}}")),
         (Method::GET, format!("/api/agents/{id}/usage")),
         (Method::GET, format!("/api/agents/{id}/activity")),
+        // A person's webhooks and the gate over REST (webhooks.rs, capabilities.rs; S14-1).
+        (Method::GET, "/api/webhooks".to_string()),
+        (Method::POST, "/api/webhooks".to_string()),
+        (Method::GET, "/api/webhooks/topics".to_string()),
+        (Method::GET, "/api/webhooks/sample".to_string()),
+        (Method::DELETE, format!("/api/webhooks/{id}")),
+        (Method::GET, format!("/api/webhooks/{id}/deliveries")),
+        (Method::POST, format!("/api/webhooks/{id}/deliveries/{{delivery}}/replay")),
+        (Method::GET, "/api/capabilities".to_string()),
+        (Method::GET, format!("/api/capabilities/{id}")),
+        (Method::POST, format!("/api/capabilities/{id}/invoke")),
     ] {
         assert_eq!(listed.iter().filter(|(m, p)| *m == method && *p == path).count(), 1, "{method} {path} mounted once");
     }
