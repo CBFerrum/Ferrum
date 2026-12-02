@@ -264,7 +264,16 @@ async fn holds(k: &Kernel, admin: &Ctx, slug: &str, host: &str, ip: &str, id: Uu
     let client = k.oauth_register(Some("it".into()), vec!["http://127.0.0.1:9/cb".into()]).await.unwrap();
     let verifier = "v".repeat(50);
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()));
-    let code = k.oauth_issue_code(&me, &client.id, "http://127.0.0.1:9/cb", &challenge, "S256").await.unwrap();
+    // An OAuth client is the person's agent now (A2-A3 F2), connected at their screen.
+    let entry = Arc::new(ferrum_kernel::zones::Entry {
+        zones: Default::default(),
+        placed: ferrum_kernel::zones::Placed::Nowhere,
+        address: "10.1.2.3".into(),
+        credential: ferrum_kernel::zones::Credential::Cookie,
+    });
+    let screen = k.request_ctx_as(me.tenant, me.user, None, "it".into(), &entry, true).await.unwrap();
+    let choice = ferrum_kernel::agent::Choice::New { name: "it".into(), reach: ferrum_kernel::agent::Reach::All };
+    let code = k.oauth_issue_code_for(&screen, &client.id, "http://127.0.0.1:9/cb", &challenge, "S256", &choice).await.unwrap();
     let req = Request::builder()
         .method(Method::POST)
         .uri("/oauth/token")
@@ -601,8 +610,8 @@ fn a_narrowed_key_is_refused_by_every_consumer_but_the_capability_door() {
             assert!(refused(status), "a narrowed key at {path}: {status} {answer}");
             let (whole, answer) = call(host, ip, method, path, Cred::Bearer(&w.admin.key), body).await;
             let expected = match path {
-                // The setup routes take no key at all; the others answer a whole key as before.
-                "/api/auth/2fa" => refused(whole),
+                // The setup routes take no key at all, and MCP only an agent's (A2-A3 2.10); the others answer a whole key as before.
+                "/api/auth/2fa" | "/mcp" => refused(whole),
                 _ => whole.is_success() || whole == StatusCode::NOT_FOUND,
             };
             assert!(expected, "a whole key at {path}: {whole} {answer}");

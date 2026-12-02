@@ -85,8 +85,10 @@ struct World {
     r: axum::Router,
     admin: Ctx,
     clerk: Ctx,
-    /// The clerk's API key, for an AI client.
+    /// The clerk's API key.
     key: String,
+    /// A key of the clerk's agent, for an AI client: MCP is for agents (A2-A3 2.10).
+    agent: String,
     /// A staff record whose bank account starts with 1.
     asha: Uuid,
 }
@@ -130,7 +132,8 @@ async fn world() -> World {
     let clerk_id = k.create_user(&admin, "clerk@paths.test", "Clerk", Some(PASSWORD), &["LpsClerk".into()], false).await.unwrap();
     let clerk = k.load_ctx(tenant, clerk_id, None, "it".into()).await.unwrap();
     let key = k.create_api_key(&admin, clerk_id, "it", None, None).await.unwrap().1;
-    World { st: st.clone(), k, r, admin, clerk, key, asha: asha["id"].as_str().unwrap().parse().unwrap() }
+    let agent = common::agent_key(&k, &clerk, json!({"entities": {"*": ["read", "write", "create"]}})).await;
+    World { st: st.clone(), k, r, admin, clerk, key, agent, asha: asha["id"].as_str().unwrap().parse().unwrap() }
 }
 
 fn run<F: std::future::Future<Output = ()> + Send + 'static>(f: impl FnOnce() -> F) {
@@ -154,11 +157,11 @@ async fn post(r: &axum::Router, path: &str, key: &str, extra: &[(&str, &str)], b
     (status, String::from_utf8_lossy(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).into_owned())
 }
 
-/// An MCP `invoke_capability` of `lps.lps_staff.list` with `input`, as an AI client holding the clerk's key asks it.
+/// An MCP `invoke_capability` of `lps.lps_staff.list` with `input`, as the clerk's agent asks it.
 async fn invoke_list(w: &World, input: Value) -> Value {
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "invoke_capability", "arguments": {"capability": "lps.lps_staff.list", "input": input}}});
-    let (status, body) = post(&w.r, "/mcp", &w.key, &[("mcp-protocol-version", "2025-11-25"), ("accept", "application/json, text/event-stream")], call).await;
+    let (status, body) = post(&w.r, "/mcp", &w.agent, &[("mcp-protocol-version", "2025-11-25"), ("accept", "application/json, text/event-stream")], call).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let line = body.lines().find(|l| l.trim_start().starts_with('{') || l.starts_with("data:")).unwrap_or(&body);
     serde_json::from_str(line.trim_start_matches("data:").trim()).unwrap_or_else(|_| panic!("{body}"))

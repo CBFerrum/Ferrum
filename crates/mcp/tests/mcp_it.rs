@@ -212,29 +212,41 @@ async fn scenario() {
     let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
     let redirect = "https://claude.ai/api/mcp/auth_callback";
-    assert!(k.oauth_issue_code(&a.ctx, &client.id, "https://claude.ai/other", challenge, "S256").await.is_err(), "unregistered redirect");
-    assert!(k.oauth_issue_code(&a.ctx, &client.id, redirect, challenge, "plain").await.is_err(), "S256 only");
-    let code = k.oauth_issue_code(&a.ctx, &client.id, redirect, challenge, "S256").await.unwrap();
+    // An OAuth client connects as an agent the person chooses at their screen (A2-A3 F2): never as the person.
+    let entry = Arc::new(ferrum_kernel::zones::Entry {
+        zones: Default::default(),
+        placed: ferrum_kernel::zones::Placed::Nowhere,
+        address: "10.1.2.3".into(),
+        credential: ferrum_kernel::zones::Credential::Cookie,
+    });
+    let screen = k.request_ctx_as(a.ctx.tenant, a.ctx.user, None, "mcp-it".into(), &entry, true).await.unwrap();
+    use ferrum_kernel::agent::{Choice, Reach};
+    let new = Choice::New { name: "Claude".into(), reach: Reach::All };
+    assert!(k.oauth_issue_code(&screen, &client.id, redirect, challenge, "S256").await.is_err(), "never as the person");
+    assert!(k.oauth_issue_code_for(&screen, &client.id, "https://claude.ai/other", challenge, "S256", &new).await.is_err(), "unregistered redirect");
+    assert!(k.oauth_issue_code_for(&screen, &client.id, redirect, challenge, "plain", &new).await.is_err(), "S256 only");
+    let code = k.oauth_issue_code_for(&screen, &client.id, redirect, challenge, "S256", &new).await.unwrap();
     assert!(k.oauth_redeem_code(&client.id, &code, redirect, "wrong-verifier-wrong-verifier-wrong-verifier-x").await.is_err(), "PKCE");
     let grant = k.oauth_redeem_code(&client.id, &code, redirect, verifier).await.expect("redeem");
     assert_eq!((grant.tenant, grant.user), (tenant, session.user));
+    let again = Choice::Existing { id: grant.agent.expect("the grant names its agent"), reach: None };
     assert!(k.oauth_redeem_code(&client.id, &code, redirect, verifier).await.is_err(), "codes are single-use");
     // The replay revoked the refresh token it had produced.
     assert!(k.oauth_refresh(&client.id, &grant.refresh_token).await.is_err(), "a replayed code revokes its tokens");
-    let code2 = k.oauth_issue_code(&a.ctx, &client.id, redirect, challenge, "S256").await.unwrap();
+    let code2 = k.oauth_issue_code_for(&screen, &client.id, redirect, challenge, "S256", &again).await.unwrap();
     let g2 = k.oauth_redeem_code(&client.id, &code2, redirect, verifier).await.unwrap();
     let g3 = k.oauth_refresh(&client.id, &g2.refresh_token).await.expect("rotation");
     assert_ne!(g2.refresh_token, g3.refresh_token);
     assert!(k.oauth_refresh(&client.id, &g2.refresh_token).await.is_err(), "rotated tokens cannot be reused");
     assert!(k.oauth_refresh(&client.id, &g3.refresh_token).await.is_err(), "reuse revokes the whole family");
-    let code3 = k.oauth_issue_code(&a.ctx, &client.id, redirect, challenge, "S256").await.unwrap();
+    let code3 = k.oauth_issue_code_for(&screen, &client.id, redirect, challenge, "S256", &again).await.unwrap();
     let g4 = k.oauth_redeem_code(&client.id, &code3, redirect, verifier).await.unwrap();
     k.oauth_revoke(&g4.refresh_token).await.unwrap();
     assert!(k.oauth_refresh(&client.id, &g4.refresh_token).await.is_err(), "revoked");
     assert!(k.oauth_refresh("fc_someone_else", &g4.refresh_token).await.is_err(), "bound to its client");
     // Signing out everywhere ends the agent's access too: its refresh token is refused, and a new
     // consent (under the new token version) works again.
-    let code4 = k.oauth_issue_code(&a.ctx, &client.id, redirect, challenge, "S256").await.unwrap();
+    let code4 = k.oauth_issue_code_for(&screen, &client.id, redirect, challenge, "S256", &again).await.unwrap();
     let g5 = k.oauth_redeem_code(&client.id, &code4, redirect, verifier).await.unwrap();
     // Signing out everywhere is the person's own doing, at a screen (docs/builder/decisions.md BD-85).
     let entry = Arc::new(ferrum_kernel::zones::Entry {
@@ -246,7 +258,8 @@ async fn scenario() {
     k.logout_everywhere(&k.request_ctx_as(a.ctx.tenant, a.ctx.user, None, "mcp-it".into(), &entry, true).await.unwrap()).await.unwrap();
     assert!(k.oauth_refresh(&client.id, &g5.refresh_token).await.is_err(), "issued before signing out everywhere");
     let fresh = k.load_ctx(tenant, session.user, None, "mcp-it".into()).await.unwrap();
-    let code5 = k.oauth_issue_code(&fresh, &client.id, redirect, challenge, "S256").await.unwrap();
+    let fresh_screen = k.request_ctx_as(tenant, session.user, None, "mcp-it".into(), &entry, true).await.unwrap();
+    let code5 = k.oauth_issue_code_for(&fresh_screen, &client.id, redirect, challenge, "S256", &again).await.unwrap();
     let g6 = k.oauth_redeem_code(&client.id, &code5, redirect, verifier).await.unwrap();
     let g7 = k.oauth_refresh(&client.id, &g6.refresh_token).await.expect("a grant after signing out everywhere");
     assert!(g7.token_version > g5.token_version, "{} after {}", g7.token_version, g5.token_version);

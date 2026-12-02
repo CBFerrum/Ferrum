@@ -186,9 +186,9 @@ async fn scenario() {
     assert!(!keys.to_string().contains(&secret[3..]), "never shown again");
     let (_, people) = call(&router, Method::GET, "/api/auth/api_keys", her, None).await;
     assert_eq!(people["keys"].as_array().unwrap().len(), 1, "her own keys only, not her agent's: {people}");
-    // It opens nothing yet (agents sign in from AG-3 on).
-    let (status, _) = call(&router, Method::GET, "/api/auth/me", Cred::Bearer(&secret), None).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // It never opens its owner's account (an agent's routes only, from AG-3 on).
+    let (status, answer) = call(&router, Method::GET, "/api/auth/me", Cred::Bearer(&secret), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
     let key_path = format!("{}/{}", at(&mine["id"], "/keys"), made["id"].as_str().unwrap());
     let (status, _) = call(&router, Method::DELETE, &key_path, her, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -250,5 +250,5 @@ async fn scenario() {
         assert_eq!(status, StatusCode::NOT_FOUND, "{m} {path}: {answer}");
     }
     let (status, _) = call(&router, Method::GET, "/api/v1/Contact", Cred::Bearer(live["key"].as_str().unwrap()), None).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "an agent's key opens nothing");
+    assert_eq!(status, StatusCode::FORBIDDEN, "an agent's key opens nothing");
 }

@@ -595,23 +595,32 @@ impl Kernel {
     /// that decides where such a key may be used: the server's doors, which refuse it but at the capability door.
     /// An agent's key (crate::agent) is never its owner's: it opens nothing here.
     pub async fn api_key_session(&self, raw: &str, address: &str) -> Result<(Session, Option<String>, bool)> {
+        match self.verify_key(raw, address).await? {
+            (_, _, _, Some(_)) => Err(Error::Unauthorized("invalid API key".into())),
+            (session, scope, narrowed, None) => Ok((session, scope, narrowed)),
+        }
+    }
+
+    /// [`Kernel::api_key_session`], an agent's key (crate::agent) included: `.3` names its agent, whose context the caller
+    /// makes ([`Kernel::agent_ctx`]); its session is the agent's owner's. Only the doors agents use take one.
+    pub async fn verify_key(&self, raw: &str, address: &str) -> Result<(Session, Option<String>, bool, Option<Uuid>)> {
         let denied = || Error::Unauthorized("invalid API key".into());
         let rest = raw.strip_prefix("fk_").ok_or_else(denied)?;
         let (prefix, secret) = rest.split_once('_').ok_or_else(denied)?;
         let mut tx = self.db.system_tx().await?;
         #[allow(clippy::type_complexity)]
-        let row: Option<(Uuid, Uuid, String, bool, i32, Option<String>, Option<Vec<String>>, bool)> = sqlx::query_as(
+        let row: Option<(Uuid, Uuid, String, bool, i32, Option<String>, Option<Vec<String>>, bool, Option<Uuid>)> = sqlx::query_as(
             "select k.tenant_id, k.user_id, k.secret_hash, \
-             (k.revoked_at is null and (k.expires_at is null or k.expires_at > now()) and u.is_active and t.status = 'active' and k.agent_id is null), \
+             (k.revoked_at is null and (k.expires_at is null or k.expires_at > now()) and u.is_active and t.status = 'active'), \
              u.token_version, k.scope, k.networks, \
-             (k.apps is not null or k.operations is not null) \
+             (k.apps is not null or k.operations is not null), k.agent_id \
              from api_key k join app_user u on u.tenant_id = k.tenant_id and u.id = k.user_id join tenant t on t.id = k.tenant_id \
              where k.prefix = $1",
         )
         .bind(prefix)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((tenant, user, hash, valid, tv, scope, networks, narrowed)) = row else {
+        let Some((tenant, user, hash, valid, tv, scope, networks, narrowed, agent)) = row else {
             return Err(denied());
         };
         let computed = sha256_hex(secret);
@@ -635,7 +644,7 @@ impl Kernel {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok((Session { tenant, user, token_version: tv }, scope, narrowed))
+        Ok((Session { tenant, user, token_version: tv }, scope, narrowed, agent))
     }
 
     /// Sets the networks a key works from (none: anywhere): its owner's, or anyone's for an

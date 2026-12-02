@@ -382,13 +382,16 @@ async fn scenario() {
     let (status, body) = settings(json!({"record_reads": {"XSecret": "open"}})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let reader = Cred::Cookie(&cookie);
+    // At /mcp, an agent of the member's: MCP is for agents (A2-A3 2.10), and what it reads is recorded as its owner's read.
+    let member_ctx = k.load_ctx(acme, member, None, "it".into()).await.unwrap();
+    let member_agent = common::agent_key(&k, &member_ctx, json!({"entities": {"XSecret": ["read"]}})).await;
     let mcp_get =
         json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_record", "arguments": {"entity": "XSecret", "id": secret_id}}});
     let opens: Vec<(&str, Method, String, Cred, Option<Value>)> = vec![
         ("record", Method::GET, secret_path.clone(), reader, None),
         ("card", Method::GET, format!("/api/cards/XSecret/{secret_id}"), reader, None),
         ("print", Method::GET, format!("{secret_path}/print"), reader, None),
-        ("mcp", Method::POST, "/mcp".into(), kb, Some(mcp_get)),
+        ("mcp", Method::POST, "/mcp".into(), Cred::Bearer(&member_agent), Some(mcp_get)),
     ];
     for (route, m, path, cred, body) in &opens {
         let from = last_audit(&k).await;

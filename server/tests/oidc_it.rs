@@ -448,14 +448,16 @@ async fn scenario() {
     let refused = redeem(&r, ACME, &client.client_id, &secret, "any").await;
     assert_eq!((refused.status, refused.json()["error"].clone()), (StatusCode::UNAUTHORIZED, json!("invalid_client")), "{}", refused.body);
     let api = k.oauth_register(Some("it".into()), vec!["http://127.0.0.1:9/cb".into()]).await.unwrap();
-    let api_code = k.oauth_issue_code(&two_ctx, &api.id, "http://127.0.0.1:9/cb", CHALLENGE, "S256").await.unwrap();
+    // An API client connects as an agent its person chooses at their screen (A2-A3 F2).
+    let choice = ferrum_kernel::agent::Choice::New { name: "it".into(), reach: ferrum_kernel::agent::Reach::Read };
+    let api_code = k.oauth_issue_code_for(&two_ctx, &api.id, "http://127.0.0.1:9/cb", CHALLENGE, "S256", &choice).await.unwrap();
     let form = format!(
         "grant_type=authorization_code&code={api_code}&redirect_uri={}&code_verifier={VERIFIER}&client_id={}",
         urlencode("http://127.0.0.1:9/cb"),
         api.id
     );
     let api_token = call(&r, Method::POST, ACME, "/oauth/token", &[("content-type", "application/x-www-form-urlencoded")], Some(form)).await;
-    assert!(api_token.status == StatusCode::OK && api_token.json()["access_token"].is_string(), "an API client as before: {}", api_token.body);
+    assert!(api_token.status == StatusCode::OK && api_token.json()["access_token"].is_string(), "an API client, as its agent: {}", api_token.body);
     set("true").await;
     assert_eq!(call(&r, Method::GET, ACME, "/.well-known/openid-configuration", &[], None).await.status, StatusCode::OK);
     assert_eq!(call(&r, Method::GET, ACME, "/oauth/userinfo", &[("authorization", &format!("Bearer {held}"))], None).await.status, StatusCode::OK);

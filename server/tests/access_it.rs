@@ -118,12 +118,21 @@ async fn token_endpoint(r: &axum::Router, ip: &str, form: String) -> (StatusCode
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
-/// An OAuth code for `ctx`'s person: (client, code, verifier).
+/// An OAuth code of a client `ctx`'s person connected at their screen, as their agent (A2-A3 F2: an AI assistant's client
+/// is an agent's): (client, code, verifier).
 async fn oauth_code(k: &Kernel, ctx: &ferrum_kernel::Ctx) -> (String, String, String) {
     let client = k.oauth_register(Some("it".into()), vec!["http://127.0.0.1:9/cb".into()]).await.unwrap();
     let verifier = "v".repeat(50);
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()));
-    let code = k.oauth_issue_code(ctx, &client.id, "http://127.0.0.1:9/cb", &challenge, "S256").await.unwrap();
+    let entry = std::sync::Arc::new(ferrum_kernel::zones::Entry {
+        zones: Default::default(),
+        placed: ferrum_kernel::zones::Placed::Nowhere,
+        address: INSIDE.into(),
+        credential: ferrum_kernel::zones::Credential::Cookie,
+    });
+    let screen = k.request_ctx_as(ctx.tenant, ctx.user, None, "it".into(), &entry, true).await.unwrap();
+    let choice = ferrum_kernel::agent::Choice::New { name: format!("it {}", client.id), reach: ferrum_kernel::agent::Reach::Read };
+    let code = k.oauth_issue_code_for(&screen, &client.id, "http://127.0.0.1:9/cb", &challenge, "S256", &choice).await.unwrap();
     (client.id, code, verifier)
 }
 
@@ -161,7 +170,8 @@ struct Holds {
     cookie: String,
     key: String,
     dav: String,
-    oauth: String,
+    /// Their agent's OAuth token: a member's alone (portal people connect no agent).
+    oauth: Option<String>,
 }
 
 async fn scenario() {
@@ -210,15 +220,21 @@ async fn scenario() {
         assert_eq!(status, StatusCode::OK, "{body}");
         let (_, _, cookie) = sign_in(&r, INSIDE, email, PASSWORD, true).await;
         let me = k.load_ctx(acme, id, None, "it".into()).await.unwrap();
-        let (status, oauth) = redeem(&r, INSIDE, &oauth_code(&k, &me).await).await;
-        assert_eq!(status, StatusCode::OK, "{oauth}");
+        let oauth = match email.starts_with("member") {
+            true => {
+                let (status, oauth) = redeem(&r, INSIDE, &oauth_code(&k, &me).await).await;
+                assert_eq!(status, StatusCode::OK, "{oauth}");
+                Some(oauth["access_token"].as_str().unwrap().to_string())
+            }
+            false => None,
+        };
         holds.push(Holds {
             email: email.into(),
             token: body["token"].as_str().unwrap().into(),
             cookie: cookie.unwrap(),
             key: k.create_api_key(&admin, id, "it", None, None).await.unwrap().1,
             dav: k.create_api_key(&admin, id, "dav", None, Some("dav")).await.unwrap().1,
-            oauth: oauth["access_token"].as_str().unwrap().into(),
+            oauth,
         });
     }
     let (_, body, _) = sign_in(&r, INSIDE, "admin@acme.test", PASSWORD, false).await;
@@ -331,10 +347,15 @@ async fn scenario() {
     let before = counted("enforce");
     for h in &holds {
         let staff = h.email.starts_with("member");
-        let creds = [("token", Cred::Bearer(&h.token)), ("cookie", Cred::Cookie(&h.cookie)), ("oauth", Cred::Bearer(&h.oauth))];
+        let mut creds = vec![("token", Cred::Bearer(&h.token)), ("cookie", Cred::Cookie(&h.cookie))];
+        if let Some(oauth) = &h.oauth {
+            creds.push(("oauth", Cred::Bearer(oauth)));
+        }
         for (name, cred) in creds {
+            // An agent's token works on an agent's routes alone (A2-A3 F3), where its networks are asked.
+            let path = if name == "oauth" { "/api/meta" } else { "/api/auth/me" };
             for ip in [OUTSIDE, OUTSIDE_V6] {
-                let (status, answer) = call(&r, Method::GET, "/api/auth/me", ip, cred, None).await;
+                let (status, answer) = call(&r, Method::GET, path, ip, cred, None).await;
                 if staff {
                     assert!(refused_by_network(status, &answer), "{name} from {ip}: {status} {answer}");
                 } else {
@@ -342,7 +363,7 @@ async fn scenario() {
                 }
             }
             for ip in [INSIDE, INSIDE_V6] {
-                assert_eq!(call(&r, Method::GET, "/api/auth/me", ip, cred, None).await.0, StatusCode::OK, "{} {name} from {ip}", h.email);
+                assert_eq!(call(&r, Method::GET, path, ip, cred, None).await.0, StatusCode::OK, "{} {name} from {ip}", h.email);
             }
         }
         // An app password.
