@@ -246,6 +246,159 @@ def platform_routes_are_read_with_their_prefix(d):
     ], found
 
 
+AGENT_ENTITIES = '''
+- name: Mail
+  label: Mail
+  kind: master
+  fields: [{name: status, type: select, options: [Queued, Sending, Sent, Withheld]}, {name: body, type: text}]
+  agent:
+    money: false
+    decides: false
+    sends: {field: status, waiting: [Queued], sending: [Sending], done: [Sent], ended: [Withheld]}
+    external: [create]
+  actions:
+    - {name: resend, label: Resend, contract: {effect: external_effect, returns: {type: object}, completion: "Sent", agent: {money: false, destructive: false, decides: false}}}
+    - {name: purge, label: Purge, hidden: true, contract: {effect: transactional_action, completion: "Gone"}}
+    - {name: tidy, label: Tidy, hidden: true}
+    - {name: peek, label: Peek, read_only: true, contract: {effect: query, completion: "Seen"}}
+    - {name: stamp, label: Stamp, effects: [{type: set_fields, values: {body: "'x'"}}]}
+- name: Note
+  label: Note
+  kind: master
+  fields: [{name: state, type: select, options: [Open, Done]}]
+  agent: {money: false, decides: false, sends: false}
+- name: Loose
+  label: Loose
+  kind: master
+  agent: {money: false, decides: false}
+'''
+
+AGENT_PACKAGE = '''
+package: y
+version: 0.1.0
+plain_tables: [y_kept]
+'''
+
+AGENT_SQL = "create table y_kept (id uuid);\\ncreate table y_stray (id uuid); -- create table y_commented (x int)\\n"
+
+AGENT_RUST = """
+use ferrum_kernel::{Kernel, hooks::EventSink, jobs::JobHandler};
+
+pub struct Sink;
+impl EventSink for Sink {
+    fn name(&self) -> &'static str { "y" }
+    async fn on_event(&self, k: &Kernel, e: &Event) -> Result<()> { Ok(()) }
+}
+
+pub struct Declared;
+impl EventSink for Declared {
+    async fn agent_classes(&self, k: &Kernel, t: Uuid, topic: &str) -> Result<SinkUse> { Ok(SinkUse::Does(vec![])) }
+    async fn on_event(&self, k: &Kernel, e: &Event) -> Result<()> { Ok(()) }
+}
+
+pub struct Job;
+impl JobHandler for Job {
+    fn kind(&self) -> &'static str { "y.job" }
+}
+
+async fn upkeep(k: &Kernel) -> Result<()> {
+    tokio::spawn(async move { send().await });
+    let c = reqwest::Client::new();
+    sqlx::query("update e_mail set status = 'Sent' where id = $1").execute(&k.db.pool).await?;
+    let due = sqlx::query("select id from e_mail where status = 'Queued'").fetch_all(&mut *tx).await?;
+    let free = sqlx::query("select id from e_mail where status = 'Queued' and ferrum_agent_free(agent_stamp)").fetch_all(&mut *tx).await?;
+    sqlx::query("select set_config('ferrum.agent', '', true)").execute(&mut *tx).await?;
+    // tokio::spawn in a comment is no door
+    let s = "tokio::spawn in a string is none either";
+    Ferrum::Trace::spawn(async move { ok().await });
+    let notes = sqlx::query("select id from e_note where state = 'Open'").fetch_all(&mut *tx).await?;
+    outbox::enqueue(&mut tx, notes).await?;
+    Ok(())
+}
+"""
+
+
+def agent_tree(d: Path) -> Path:
+    root = d / "ferrum-app-y"
+    (root / "src").mkdir(parents=True)
+    (root / "src/upkeep.rs").write_text(AGENT_RUST)
+    (root / "packages/y/entities").mkdir(parents=True)
+    (root / "packages/y/sql").mkdir(parents=True)
+    (root / "packages/y/package.yaml").write_text(AGENT_PACKAGE)
+    (root / "packages/y/entities/mail.yaml").write_text(AGENT_ENTITIES)
+    (root / "packages/y/sql/1.sql").write_text(AGENT_SQL)
+    return root
+
+
+def an_unclassified_entity_and_action_are_listed(d):
+    found = set(agent_parity.unclassified("y", agent_tree(d / "u")))
+    assert ("y", "y", "Loose", "record") in found and ("y", "y", "Mail", "record") not in found, found
+    assert ("y", "y", "Note", "record") not in found, "sends: false is a complete block"
+
+
+def hidden_actions_with_a_contract_are_counted(d):
+    found = {a[3] for a in agent_parity.unclassified("y", agent_tree(d / "h"))}
+    assert "purge" in found, "hidden, with a contract: the catalog shows it"
+    assert not {"tidy", "peek", "stamp", "resend"} & found, found
+
+
+def doors_outside_the_kernel_are_listed(d):
+    found = agent_parity.doors("y", agent_tree(d / "d"))
+    kinds = [door for _, _, door in found]
+    for kind in ["plain tokio::spawn", "a client of its own", "Db.pool", "the agents' marks", "EventSink without agent_classes",
+                 "JobHandler without agent_classes", "SQL writing an entity's table: e_mail", "Mail's waiting records selected without ferrum_agent_free",
+                 "a table in neither money_tables nor plain_tables: y_stray", "Mail sends, and no code takes its records through restore_record"]:
+        assert kind in kinds, (kind, kinds)
+    assert kinds.count("plain tokio::spawn") == 1, "a comment, a string and Trace::spawn are none"
+    assert kinds.count("EventSink without agent_classes") == 1, "the sink that says them is none"
+    assert kinds.count("Mail's waiting records selected without ferrum_agent_free") == 1, "the selection asking ferrum_agent_free is none"
+    assert not any("y_kept" in k or "y_commented" in k for k in kinds), kinds
+    assert ("y", "src/upkeep.rs:22", "plain tokio::spawn") in found, found
+    assert kinds.count("the agents' marks") == 1, "the stamp given to ferrum_agent_free is no door"
+
+
+def a_state_read_before_a_door_goes_first_on_the_review_list(d):
+    root = agent_tree(d / "r")
+    (root / "packages/y/entities/other.yaml").write_text(
+        "- {name: Quiet, label: Quiet, kind: master, fields: [{name: phase, type: select, options: [A]}], agent: {money: false, decides: false, sends: false}}\n"
+    )
+    assert agent_parity.review("y", root) == [("y", "y", "Note"), ("y", "y", "Quiet")], agent_parity.review("y", root)
+
+
+def write_never_raises_either_number(d):
+    registry(d, 2, 1)
+    ops = [("y", "y", "Loose", "record"), ("y", "y", "Mail", "purge")]
+    found_doors = [("y", "src/upkeep.rs:22", "plain tokio::spawn")]
+    agent_parity.write_registry(FOUND_ROUTES, FOUND_ACTIONS[:1], agent_parity.read_registry(), ops, found_doors)
+    reg = agent_parity.read_registry()
+    assert (reg["allowed_ops"], reg["allowed_doors"]) == (2, 1), reg
+    assert reg["ops"] == ops and reg["doors"] == found_doors, reg
+    assert agent_parity.problems(FOUND_ROUTES, FOUND_ACTIONS[:1], reg, set(), None, ops, found_doors) == []
+    # A door's line moving is no news; a new one, or more than allowed, is.
+    moved = [("y", "src/upkeep.rs:40", "plain tokio::spawn")]
+    assert agent_parity.problems(FOUND_ROUTES, FOUND_ACTIONS[:1], reg, set(), None, ops, moved) == []
+    more = ops + [("y", "y", "Note", "close")]
+    problems = agent_parity.problems(FOUND_ROUTES, FOUND_ACTIONS[:1], reg, set(), None, more, found_doors)
+    assert "operation not classified for agents, not in the registry: y y Note close" in problems, problems
+    agent_parity.write_registry(FOUND_ROUTES, FOUND_ACTIONS[:1], reg, more, found_doors)
+    reg = agent_parity.read_registry()
+    assert reg["allowed_ops"] == 2, "a --write never raises it"
+    assert "3 operations not classified for agents, 2 allowed: the number only falls" in agent_parity.problems(FOUND_ROUTES, FOUND_ACTIONS[:1], reg, set(), None, more, found_doors)
+    agent_parity.write_registry(FOUND_ROUTES, FOUND_ACTIONS[:1], reg, ops[:1], [])
+    reg = agent_parity.read_registry()
+    assert (reg["allowed_ops"], reg["allowed_doors"]) == (1, 0), "and lowers it"
+
+
+def the_platform_packages_are_read(d):
+    root = d / "p"
+    (root / "packages/core/entities").mkdir(parents=True)
+    (root / "packages/core/package.yaml").write_text("package: core\nversion: 1.0.0\n")
+    (root / "packages/core/entities/c.yaml").write_text("- {name: Company, label: Company, kind: master}\n")
+    where = agent_parity.platform_packages(root)
+    assert where["platform"] == root / "packages" and where["ops"] == root / "crates/ops/packages", where
+    assert agent_parity.unclassified("platform", where["platform"]) == [("platform", "core", "Company", "record")]
+
+
 CASES = [
     a_site_arm_reaching_a_write_two_calls_down_is_found,
     an_arm_that_only_invokes_the_gate_passes,
@@ -263,6 +416,8 @@ with tempfile.TemporaryDirectory() as d:
     for case in CASES:
         case(root)
     for case in (write_never_raises_the_allowed_numbers, write_lowers_them, the_routes_number_is_set_once_every_route_has_a_kind,
-                 platform_routes_are_read_with_their_prefix):
+                 platform_routes_are_read_with_their_prefix, an_unclassified_entity_and_action_are_listed,
+                 hidden_actions_with_a_contract_are_counted, doors_outside_the_kernel_are_listed,
+                 a_state_read_before_a_door_goes_first_on_the_review_list, write_never_raises_either_number, the_platform_packages_are_read):
         case(Path(d))
 print("agent_parity: ok")
