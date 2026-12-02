@@ -1141,6 +1141,8 @@ async fn reply_filed() {
     let (first, latest) = (note(&k, &admin, "First").await, note(&k, &admin, "Latest").await);
     send(&k, &admin, about(first)).await;
     send(&k, &admin, about(latest)).await;
+    // A later send to someone else is not Ann's thread.
+    send(&k, &admin, Message { to: to("+491705550000"), ..about(first) }).await;
     let r = report(&k, channel, json!({"from": ANN, "text": "Yes, Tuesday"})).await.unwrap();
     assert_eq!(r, json!({"reports": 0, "replies": 1, "duplicates": 0}));
     let kept = replies(&k, &admin).await;
@@ -1431,6 +1433,9 @@ async fn received_event() {
     assert_eq!((payload["thread"].clone(), payload["sent_by"].clone(), payload["simulated"].clone()), (json!(s[0].id), json!(admin.user), json!(true)));
     let text = payload.to_string();
     assert!(!text.contains("1701234567") && !text.contains("4711") && !text.contains("words"), "{text}");
+    // A second reply's thread is still the send, never the first reply.
+    report(&k, channel, json!({"from": ANN, "text": "and more"})).await.unwrap();
+    assert_eq!(received(&k, &admin).await[1].2["thread"], json!(s[0].id));
 }
 
 async fn erased_replies() {
