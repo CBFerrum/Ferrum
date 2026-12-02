@@ -1,0 +1,22 @@
+-- S14-2: action tokens (gapclose/design/S14-S15-S16.md A2.2, crates/kernel/src/action_token.rs): one person's single-use
+-- grant to run one capability with input fixed by its issuer. Only the token's SHA-256 is kept. Gone with its person.
+create table action_token (
+  tenant_id uuid not null references tenant(id) on delete cascade,
+  id uuid not null,
+  digest text not null unique,
+  capability text not null,
+  input jsonb not null,
+  open_params text[] not null default '{}',
+  for_user uuid not null,
+  expires_at timestamptz not null,
+  used_at timestamptz,
+  created_by uuid,
+  created_at timestamptz not null default now(),
+  primary key (tenant_id, id),
+  foreign key (tenant_id, for_user) references app_user (tenant_id, id) on delete cascade
+);
+create index action_token_expiry on action_token (expires_at);
+alter table action_token enable row level security;
+alter table action_token force row level security;
+create policy tenant_isolation on action_token using (tenant_id = (select ferrum_tenant()) or (select ferrum_is_system()))
+  with check (tenant_id = (select ferrum_tenant()) or (select ferrum_is_system()));

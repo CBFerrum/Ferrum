@@ -114,6 +114,10 @@ pub enum Verify {
         /// timestamp is `parts.timestamp`'s value, and any `parts.signature` value that verifies passes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parts: Option<Parts>,
+        /// What is signed (S14-2), a template of `{timestamp}` and `{body}` (the raw body, exactly once): Slack's
+        /// `v0:{timestamp}:{body}`. Default `{timestamp}.{body}` with a timestamp, `{body}` without.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
     },
     /// A secret both sides hold, sent as it is in `header`.
     Token { header: String, secret: String },
@@ -141,6 +145,61 @@ pub enum Algorithm {
     #[default]
     Sha256,
     Sha512,
+}
+
+/// An answer from a chat (a button clicked) runs one operation as the person who answered (S14-2): the action token the
+/// button carried names it, the person is whoever signed in to `accounts` with the account the answer names, and the
+/// operation runs with their rights then, through the gate. Nothing is sent back: the record's own events say what came of it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Act {
+    /// A JSON pointer to the action token the answer carries (the button's value).
+    pub token_at: String,
+    /// A JSON pointer to the provider's id of the person who answered.
+    pub who_at: String,
+    /// The name of a connection of this workspace each person signs in to with their own account (`auth.owner: person`):
+    /// its sign-ins say whose an account is. Nothing else maps a chat's people to the workspace's.
+    pub accounts: String,
+    /// What the answer itself gives (a choice), by input name, as JSON pointers: taken only for the inputs the token
+    /// leaves open, never for a fixed one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, String>,
+}
+
+/// What an inbound says besides [`Inbound`]'s fields (S14-2): written on `inbound` in a description, kept apart here (as
+/// an operation's `More` is) so that an app that builds an `Inbound` in code keeps compiling.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboundMore {
+    /// A form field whose value is the JSON payload (Slack's `payload`), read once the call is verified; one that is not
+    /// JSON is refused as an unsigned call is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_in: Option<String>,
+    /// In place of `map` and `handler`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub act: Option<Act>,
+}
+
+/// What a stored answer holds in place of its action token: the token's digest after this.
+const DIGEST: &str = "sha256:";
+
+impl Act {
+    fn problem(&self) -> Option<String> {
+        if let Some(p) = [&self.token_at, &self.who_at]
+            .into_iter()
+            .chain(self.params.values())
+            .find_map(|p| (p.is_empty()).then(|| "an empty pointer".to_string()).or_else(|| super::pointer_problem(p)))
+        {
+            return Some(format!("inbound.act: {p}"));
+        }
+        if !super::is_name(&self.accounts) {
+            return Some("inbound.act.accounts names a connection of this workspace".into());
+        }
+        if self.params.len() > 10 || self.params.keys().any(|n| n.is_empty() || n.len() > 64 || !n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) {
+            return Some("inbound.act.params are up to 10 input names".into());
+        }
+        None
+    }
 }
 
 /// The names of the timestamp and of the signature in a header of `key=value` pairs.
@@ -303,9 +362,15 @@ impl Mapping {
 }
 
 impl Inbound {
-    pub(crate) fn problem(&self, apps: &[String]) -> Option<String> {
+    pub(crate) fn problem(&self, apps: &[String], more: &InboundMore) -> Option<String> {
         let (header, secret) = match &self.verify {
-            Verify::Signature { header, secret, timestamp_header, window_secs, parts, .. } => {
+            Verify::Signature { header, secret, timestamp_header, window_secs, parts, base, .. } => {
+                if let Some(b) = base {
+                    let timed = timestamp_header.is_some() || parts.is_some();
+                    if b.len() > 200 || b.matches("{body}").count() != 1 || (b.contains("{timestamp}") && !timed) {
+                        return Some("inbound.verify.base holds {body} once, and {timestamp} only with a timestamp".into());
+                    }
+                }
                 if let Some(p) = timestamp_header.as_deref().and_then(super::header_problem) {
                     return Some(p);
                 }
@@ -354,11 +419,17 @@ impl Inbound {
         if self.max_bytes.is_some_and(|b| b == 0 || b > MAX_BYTES) {
             return Some(format!("inbound.max_bytes is 1 to {MAX_BYTES}"));
         }
-        match (&self.map, &self.handler) {
-            (Some(_), None) => None,
-            (None, Some(h)) if apps.contains(h) => None,
-            (None, Some(h)) => Some(format!("inbound.handler: {h} is not one of the apps the connection lists")),
-            _ => Some("inbound has a map or a handler, one of them".into()),
+        if let Some(f) = &more.json_in
+            && (f.is_empty() || f.len() > 64)
+        {
+            return Some("inbound.json_in names a form field".into());
+        }
+        match (&self.map, &self.handler, &more.act) {
+            (Some(_), None, None) => None,
+            (None, Some(h), None) if apps.contains(h) => None,
+            (None, Some(h), None) => Some(format!("inbound.handler: {h} is not one of the apps the connection lists")),
+            (None, None, Some(a)) => a.problem(),
+            _ => Some("inbound has a map, a handler or act, one of them".into()),
         }
     }
 }
@@ -396,8 +467,15 @@ fn verified(
     let secret = |name: &str| conn.secrets.get(name).filter(|s| !s.is_empty()).cloned();
     let fresh = |ts: &str, window: &Option<i64>| ts.parse::<i64>().ok().is_some_and(|when| (now - when).abs() <= window.unwrap_or(DEFAULT_WINDOW_SECS));
     let stands_for = match &inbound.verify {
-        Verify::Signature { header: h, secret: s, timestamp_header, encoding, prefix, window_secs, algorithm, parts } => {
+        Verify::Signature { header: h, secret: s, timestamp_header, encoding, prefix, window_secs, algorithm, parts, base } => {
             let secret = secret(s)?;
+            // What was signed: the template with the timestamp put in, the raw body as it came.
+            let signed_text = |ts: Option<&str>| -> Vec<u8> {
+                let template = base.as_deref().unwrap_or(if ts.is_some() { "{timestamp}.{body}" } else { "{body}" });
+                let (before, after) = template.split_once("{body}").unwrap_or((template, ""));
+                let fill = |t: &str| t.replace("{timestamp}", ts.unwrap_or_default());
+                [fill(before).as_bytes(), body, fill(after).as_bytes()].concat()
+            };
             let (what, given) = match (parts, timestamp_header) {
                 // `t=…,v1=…,v1=…`: split on `,`, each piece on its first `=`.
                 (Some(p), _) => {
@@ -408,16 +486,16 @@ fn verified(
                         return None;
                     }
                     let given: Vec<String> = pairs.iter().filter(|(k, _)| *k == p.signature).map(|(_, v)| v.trim().to_string()).collect();
-                    ([ts.as_bytes(), b".", body].concat(), given)
+                    (signed_text(Some(&ts)), given)
                 }
                 (None, Some(th)) => {
                     let ts = header(th)?.trim().to_string();
                     if !fresh(&ts, window_secs) {
                         return None;
                     }
-                    ([ts.as_bytes(), b".", body].concat(), vec![header(h)?])
+                    (signed_text(Some(&ts)), vec![header(h)?])
                 }
-                (None, None) => (body.to_vec(), vec![header(h)?]),
+                (None, None) => (signed_text(None), vec![header(h)?]),
             };
             let ok = given.iter().any(|g| signed(&secret, &[&what], g.strip_prefix(prefix.as_str()).unwrap_or(g), *encoding, *algorithm));
             if !ok {
@@ -494,6 +572,22 @@ impl Kernel {
         } else {
             serde_json::from_slice(body).map_err(|_| Error::invalid("the body is not JSON"))?
         };
+        // A form field holding the JSON payload (Slack's `payload=`), read now that the call is verified (S14-2).
+        let payload = match &conn.desc.inbound_more.json_in {
+            None => payload,
+            Some(field) => match form.then(|| payload.get(field).and_then(Value::as_str).and_then(|t| serde_json::from_str::<Value>(t).ok())).flatten() {
+                Some(inner) => inner,
+                None => return self.refuse_inbound(&conn).await.map(|_| None),
+            },
+        };
+        // An answer's action token is never kept: what is stored stands for it by its digest.
+        let mut payload = payload;
+        if let Some(act) = &conn.desc.inbound_more.act
+            && let Some(slot) = payload.pointer_mut(&act.token_at)
+            && let Some(token) = slot.as_str()
+        {
+            *slot = Value::String(format!("{DIGEST}{}", crate::action_token::digest(token)));
+        }
         let delivery = inbound
             .delivery_header
             .as_deref()
@@ -682,6 +776,10 @@ impl Kernel {
         let Some((Some(payload), query)) = row else { return Ok(json!({"done": "already"})) };
         let query: BTreeMap<String, String> = query.and_then(|q| serde_json::from_value(q).ok()).unwrap_or_default();
         let done = match (&inbound.map, &inbound.handler) {
+            _ if conn.desc.inbound_more.act.is_some() => {
+                let act = conn.desc.inbound_more.act.as_ref().expect("act");
+                self.act_inbound(&mut tx, tenant, act, &payload, &delivery).await
+            }
             (Some(map), _) => self.apply_mapping(&ctx, &mut tx, map, &payload, &conn).await.map(|n| json!({"items": n})),
             (None, Some(app)) if conn.desc.apps.contains(app) => match self.hooks.inbound_handler(app) {
                 Some(h) => h.handle_call(self, &mut tx, &ctx, &conn.name, &payload, &query).await.map(|()| json!({"handled": app})),
@@ -716,6 +814,52 @@ impl Kernel {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// An answer from a chat, run as the person who answered (S14-2, [`Act`]), in `tx`, which marks the call done: the
+    /// token first, used once (nothing else of the call is read before it is claimed); then who answered, by their own
+    /// sign-in to `act.accounts`, who must be the token's person; then its capability as them, with their rights now,
+    /// through the gate under the key `chat:{token}`. Any refusal rolls `tx` back, the use with it.
+    async fn act_inbound(&self, tx: &mut Tx, tenant: Uuid, act: &Act, payload: &Value, delivery: &str) -> Result<Value> {
+        let digest = at(payload, Some(&act.token_at))
+            .and_then(|t| t.strip_prefix(DIGEST).map(str::to_string))
+            .ok_or_else(|| Error::invalid("the answer carries no action token"))?;
+        let token = self.claim_action_token(tx, tenant, &digest).await?.ok_or_else(|| Error::invalid("this answer's token is expired, used or unknown"))?;
+        let who =
+            at(payload, Some(&act.who_at)).filter(|w| !w.is_empty() && w.len() <= 200).ok_or_else(|| Error::invalid("the answer does not say who answered"))?;
+        let person: Option<Uuid> = sqlx::query_scalar(
+            "select t.user_id from conn_token t join conn c on c.tenant_id = t.tenant_id and c.id = t.conn_id \
+             where t.tenant_id = $1 and c.name = $2 and c.enabled and c.description -> 'auth' ->> 'owner' = 'person' \
+               and t.account = $3 and t.status = 'connected' and t.user_id <> '00000000-0000-0000-0000-000000000000'::uuid",
+        )
+        .bind(tenant)
+        .bind(&act.accounts)
+        .bind(&who)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let person = person.ok_or_else(|| Error::invalid("the person who answered has not connected their account"))?;
+        if person != token.for_user {
+            return Err(Error::Forbidden("this answer's token is another person's".into()));
+        }
+        let ctx = self
+            .load_ctx(tenant, person, None, format!("chat:{delivery}"))
+            .await
+            .map_err(|_| Error::Forbidden("the person who answered can no longer sign in".into()))?;
+        let mut input = token.input;
+        for (name, pointer) in &act.params {
+            if !token.open_params.contains(name) || input.contains_key(name) {
+                continue;
+            }
+            if let Some(v) = at(payload, Some(pointer)) {
+                if v.chars().count() > 200 {
+                    return Err(Error::invalid(format!("the answer's {name} is longer than 200 characters")));
+                }
+                input.insert(name.clone(), Value::String(v));
+            }
+        }
+        let inv = crate::capability::Invocation::new(token.capability, Value::Object(input)).key(format!("chat:{}", token.id));
+        let receipt = self.invoke_tx(&ctx, tx, &inv).await?;
+        Ok(json!({"acted": receipt.capability, "by": person}))
     }
 
     /// Accepted calls of a connection, newest first, without their payloads: `{delivery, received_at, state, error}`.

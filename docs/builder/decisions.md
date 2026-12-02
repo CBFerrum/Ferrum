@@ -2290,3 +2290,18 @@ meets has landed (AG-9) the build refuses every agent credential.
 
 **Why.** An agent must be a bounded, accountable actor that a person authorised, not a program holding a person's whole
 reach (A2-A3 2.1). A workspace made stricter later must bind every agent an owner configured earlier.
+
+## BD-TBD. Answers from chat: action tokens
+
+Decided 3 December 2026 (S14-2, `gapclose/design/S14-S15-S16.md` A2.2).
+
+* **What a token is**: one person's single-use grant to run one capability that changes something, on one record (its
+  fixed `input.id`), the answer giving only the inputs left open. Only its SHA-256 is kept; at most 30 days.
+* **Narrower than the design**: `for` is required (the design let "whoever clicks" use one, for ITSM's "Take it" in a
+  shared channel: mint one per person instead), a token is used once (no `uses`), and `$actor` inputs are not offered.
+* **It grants nothing by itself**: the answer's person is whoever signed in to the `accounts` connection with the
+  account the chat names, never what the chat claims of them; they must be the token's person; the capability runs as
+  them with their rights when it is used, through the gate. A refusal gives the use back.
+* **Kept nowhere**: the inbound call is stored with the digest in the token's place; an automation may hand
+  `results[i]` only to an inline call or a secret message value; logs and captures mask the token's shape.
+* `ferrum.approval.decide` (the design's) is not built here: nothing waiting on S14 needs it.

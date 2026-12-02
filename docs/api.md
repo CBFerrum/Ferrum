@@ -1514,6 +1514,28 @@ delivery id named, the same body is taken again once that many seconds have pass
 (the public address + `/api/connections/inbound/{id}`), with `?{param}={secret}` for a `query` connection, masked as
 every secret value is in the call log and captures.
 
+**Answers from chat** (S14-2, [BD-TBD](builder/decisions.md#bd-tbd-answers-from-chat-action-tokens)): a signature may
+say what is signed, `base` (a template of `{timestamp}` and `{body}`, the body exactly once; Slack's
+`"v0:{timestamp}:{body}"`; default `{timestamp}.{body}` with a timestamp, `{body}` without). `inbound.json_in` names a
+form field whose value is the JSON payload (Slack's `payload`), read once the call is verified; one that is not JSON is
+refused as an unsigned call is. `inbound.act` (in place of `map` and `handler`) runs one operation as the person who
+answered: `{token_at, who_at, accounts, params?}`, pointers to the **action token** the answer carries and to the
+provider's id of who answered, the name of a connection each person signs in to with their own account (`auth.owner:
+person`, whose sign-ins say whose an account is), and `{input: pointer}` for what the answer gives. The job that
+processes the call takes the token's one use first; maps who answered through their own sign-in; refuses anyone but
+the token's person; then runs the token's capability as them, with their rights then, through the gate under the key
+`chat:{token}`. Any refusal (used, expired, unknown, not connected, another's, no right) marks the call `failed` with
+why and gives the use back. The token is never kept: the call is stored with its SHA-256 in its place.
+
+**Action tokens** (`crates/kernel/src/action_token.rs`): `fat_` and 43 characters, made by the automation effect
+`{"type": "action_token", "capability": ID, "input": {name: CEL}, "params"?: [names], "for": CEL, "days"?: 1-30}` (or
+`Kernel::issue_action_token` in an app's transaction) → `results[i] = {token, expires_at}`. The capability is one of
+the workspace's that changes something; `input.id` names the one record; `params` are the inputs the answer may give,
+none of them fixed; `for` is the one person (an id or address of the workspace). Used once, at most 30 days (7 unless
+said); kept as a digest, deleted once expired, masked by its shape in connections' logs and captures. Only a later
+inline `call` (its inputs) or a `message` value named `secret` may carry `results[i]`; an automation that would put it
+anywhere else (a record, a queued call's job, a call's key, a notification) is refused when it is saved.
+
 **Pulling**: `"pulls": [{"name": "orders", "operation": "list_orders", "every_minutes": 15, "items_at": "/data",
 "cursor": "token", "next_at": "/next", "cursor_input": "cursor", "max_pages": 5, "map": {…}}]` (`cursor: "time"` gives
 the moment the last run began). `next_at` is a pick (below): `{"header": "x-next-cursor"}`, or `{"link": "next"}`, whose

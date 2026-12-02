@@ -58,6 +58,8 @@ const NOT_COPIED: &[&str] = &[
     "passkey",
     "portal_signup",
     "action_link",
+    // A chat answer's token (crate::action_token): a way in to the live workspace.
+    "action_token",
     "support_grant",
     "support_access",
     "sso_logout_seen",

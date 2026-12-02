@@ -7,6 +7,7 @@
 pub mod access;
 pub mod account;
 pub mod action_link;
+pub mod action_token;
 pub mod actions;
 pub mod agent;
 pub mod approvals;

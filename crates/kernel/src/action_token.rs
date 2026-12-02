@@ -1,0 +1,175 @@
+//! Action tokens (S14-2, gapclose/design/S14-S15-S16.md A2.2): what a chat button carries so that a person's answer runs
+//! one operation as them. A token names ONE capability with its input fixed by whoever issued it (one record's `id`
+//! among it), for ONE person, used once, before it expires (at most [`MAX_DAYS`]). It grants nothing by itself: it runs
+//! as the person a connection maps the answer to, with their rights when it is used, and a person who lost the right
+//! is refused. Only its SHA-256 is stored; the token is `fat_` and 43 characters, and is masked wherever a connection's
+//! log, an error or a capture would show it.
+
+use crate::Kernel;
+use crate::ctx::Ctx;
+use crate::db::Tx;
+use crate::error::{Error, Result};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+pub const PREFIX: &str = "fat_";
+/// The characters after [`PREFIX`]: 32 random bytes, base64url without padding.
+const BODY: usize = 43;
+/// The longest a token lives.
+pub const MAX_DAYS: i64 = 30;
+/// The most inputs a click may give.
+const MAX_OPEN: usize = 10;
+
+/// What [`Kernel::issue_action_token`] issues.
+#[derive(Debug, Clone)]
+pub struct ActionTokenSpec {
+    /// A catalog id (`objectives.key_result.check_in`).
+    pub capability: String,
+    /// The input, fixed: `id` names the one record it acts on.
+    pub input: Map<String, Value>,
+    /// Inputs the answer may give (a choice, a number), none of them fixed ones.
+    pub open_params: Vec<String>,
+    /// The one person who may use it.
+    pub for_user: Uuid,
+    /// 1 to [`MAX_DAYS`].
+    pub days: i64,
+}
+
+/// What a claimed token says to run.
+#[derive(Debug, Clone)]
+pub(crate) struct Claimed {
+    pub id: Uuid,
+    pub capability: String,
+    pub input: Map<String, Value>,
+    pub open_params: Vec<String>,
+    pub for_user: Uuid,
+}
+
+/// The stored form of a token: its SHA-256, hex.
+pub fn digest(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+fn token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+/// Where in `s` a token starts and ends, the first one.
+fn find(s: &str) -> Option<(usize, usize)> {
+    let b = s.as_bytes();
+    let mut from = 0;
+    while let Some(i) = s[from..].find(PREFIX).map(|i| i + from) {
+        let end = i + PREFIX.len() + BODY;
+        if end <= b.len() && b[i + PREFIX.len()..end].iter().all(|c| token_char(*c)) && b.get(end).is_none_or(|c| !token_char(*c)) {
+            return Some((i, end));
+        }
+        from = i + PREFIX.len();
+    }
+    None
+}
+
+/// `s` with every action token written as `fat_••••••`.
+pub fn mask(s: &str) -> String {
+    let mut out = s.to_string();
+    while let Some((a, b)) = find(&out) {
+        out.replace_range(a + PREFIX.len()..b, "••••••");
+    }
+    out
+}
+
+/// Whether any text in `v` holds an action token.
+pub fn holds(v: &Value) -> bool {
+    match v {
+        Value::String(s) => find(s).is_some(),
+        Value::Array(a) => a.iter().any(holds),
+        Value::Object(o) => o.values().any(holds),
+        _ => false,
+    }
+}
+
+impl Kernel {
+    /// Issues a token in `tx` (an automation's run, an app's transaction): `{token, expires_at}`, the token this once.
+    /// The capability must be one of the workspace's that changes something, its input name the record (`id`), and the
+    /// answer may give only `open_params`, none of them fixed. Who issues it does not widen what it may do: it runs as
+    /// `for_user` with their rights when used.
+    pub async fn issue_action_token(&self, tx: &mut Tx, ctx: &Ctx, spec: &ActionTokenSpec) -> Result<(String, chrono::DateTime<chrono::Utc>)> {
+        if !(1..=MAX_DAYS).contains(&spec.days) {
+            return Err(Error::invalid(format!("action_token: days is 1 to {MAX_DAYS}")));
+        }
+        let system = Ctx::system(ctx.tenant, ctx.schema.clone());
+        let cap =
+            self.capability(&system, &spec.capability).map_err(|_| Error::invalid(format!("action_token: {} is not a capability here", spec.capability)))?;
+        if !cap.effect.changes() {
+            return Err(Error::invalid("action_token: the capability changes nothing; a token is for an answer that does"));
+        }
+        if !spec.input.get("id").and_then(Value::as_str).is_some_and(|s| s.parse::<Uuid>().is_ok()) {
+            return Err(Error::invalid("action_token: its input names the one record it acts on (id)"));
+        }
+        if spec.open_params.len() > MAX_OPEN
+            || spec
+                .open_params
+                .iter()
+                .any(|p| p.is_empty() || p.len() > 64 || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || spec.input.contains_key(p))
+        {
+            return Err(Error::invalid(format!("action_token: params are up to {MAX_OPEN} input names, none of them fixed ones (id is always fixed)")));
+        }
+        let token = crate::oauth::random_secret(PREFIX);
+        let expires_at = chrono::Utc::now() + chrono::Duration::days(spec.days);
+        sqlx::query(
+            "insert into action_token (tenant_id, id, digest, capability, input, open_params, for_user, expires_at, created_by) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(ctx.tenant)
+        .bind(Uuid::now_v7())
+        .bind(digest(&token))
+        .bind(&spec.capability)
+        .bind(Value::Object(spec.input.clone()))
+        .bind(&spec.open_params)
+        .bind(spec.for_user)
+        .bind(expires_at)
+        .bind((!ctx.user.is_nil()).then_some(ctx.user))
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(d) if d.is_foreign_key_violation() => Error::invalid("action_token: for is not a person of this workspace"),
+            other => other.into(),
+        })?;
+        Ok((token, expires_at))
+    }
+
+    /// Takes the use of the token whose digest is `digest` in `tx`, its row locked: `None` when it is unknown, used or
+    /// expired. What `tx` does after it commits with the use; rolled back, the use is given back.
+    pub(crate) async fn claim_action_token(&self, tx: &mut Tx, tenant: Uuid, digest: &str) -> Result<Option<Claimed>> {
+        let row: Option<(Uuid, String, Value, Vec<String>, Uuid)> = sqlx::query_as(
+            "update action_token set used_at = now() where tenant_id = $1 and digest = $2 and used_at is null and expires_at > now() \
+             returning id, capability, input, open_params, for_user",
+        )
+        .bind(tenant)
+        .bind(digest)
+        .fetch_optional(&mut **tx)
+        .await?;
+        Ok(row.map(|(id, capability, input, open_params, for_user)| Claimed {
+            id,
+            capability,
+            input: input.as_object().cloned().unwrap_or_default(),
+            open_params,
+            for_user,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_are_found_and_masked() {
+        let t = format!("{PREFIX}{}", "a".repeat(BODY));
+        assert_eq!(mask(&format!("value={t}&x")), "value=fat_••••••&x");
+        assert_eq!(mask(&format!("{t} {t}")), "fat_•••••• fat_••••••");
+        assert_eq!(mask(&format!("{t}b")), format!("{t}b"), "44 characters are not a token");
+        assert_eq!(mask("fat_short"), "fat_short");
+        assert!(holds(&serde_json::json!({"blocks": [{"value": t}]})) && !holds(&serde_json::json!({"v": "fat_"})));
+    }
+}

@@ -1376,6 +1376,8 @@ impl Kernel {
                 // A receipt answers a request sent again for as long as a device's work may wait offline.
                 ("idempotency_key", past("created_at", crate::receipt::RECEIPT_DAYS)),
                 ("event_chain", past("first_at", keep_days)),
+                // An action token past its time is no use to anyone (crate::action_token).
+                ("action_token", "expires_at < now() and not ferrum_workspace_held(tenant_id)".to_string()),
             ])
             .await
     }

@@ -143,7 +143,13 @@ pub struct Description {
     /// What each operation says besides [`Operation`]'s own fields, by operation (written on the operation itself).
     #[serde(skip)]
     pub more: BTreeMap<String, More>,
+    /// What `inbound` says besides [`inbound::Inbound`]'s own fields (written on `inbound` itself, S14-2).
+    #[serde(skip)]
+    pub inbound_more: inbound::InboundMore,
 }
+
+/// The keys of `inbound` that are [`inbound::InboundMore`]'s.
+const INBOUND_MORE: [&str; 2] = ["json_in", "act"];
 
 impl Limit {
     fn problem(&self) -> Option<String> {
@@ -204,8 +210,14 @@ impl<'de> Deserialize<'de> for Description {
                 }
             }
         }
+        let mut inbound_more = inbound::InboundMore::default();
+        if let Some(i) = v.get_mut("inbound").and_then(Value::as_object_mut) {
+            let taken: Map<String, Value> = INBOUND_MORE.iter().filter_map(|k| Some((k.to_string(), i.remove(*k)?))).collect();
+            inbound_more = serde_json::from_value(Value::Object(taken)).map_err(|e| D::Error::custom(format!("inbound: {e}")))?;
+        }
         let mut desc = Description::deserialize(v).map_err(D::Error::custom)?;
         desc.more = more;
+        desc.inbound_more = inbound_more;
         Ok(desc)
     }
 }
@@ -222,6 +234,11 @@ impl Serialize for Description {
             {
                 op.extend(extra);
             }
+        }
+        if let (Some(i), Value::Object(extra)) =
+            (v.get_mut("inbound").and_then(Value::as_object_mut), serde_json::to_value(&self.inbound_more).map_err(S::Error::custom)?)
+        {
+            i.extend(extra);
         }
         v.serialize(s)
     }
@@ -974,8 +991,11 @@ impl Description {
                 return Some(format!("operation {name}: a name is lower case letters, digits and _"));
             }
         }
-        if let Some(p) = self.inbound.as_ref().and_then(|i| i.problem(&self.apps)) {
+        if let Some(p) = self.inbound.as_ref().and_then(|i| i.problem(&self.apps, &self.inbound_more)) {
             return Some(p);
+        }
+        if self.inbound.is_none() && self.inbound_more != inbound::InboundMore::default() {
+            return Some("json_in and act are said on inbound".into());
         }
         let mut names = std::collections::BTreeSet::new();
         for p in &self.pulls {
@@ -1264,7 +1284,10 @@ fn rescheme(headers: &mut [(String, String)], scheme: Option<&str>) {
 pub(crate) fn masked(v: &Value, mask: &[String]) -> Value {
     match v {
         // A file's public address is a secret too (BD-64), wherever it appears.
-        Value::String(s) => Value::String(public::mask_addresses(&mask.iter().filter(|m| m.len() >= 4).fold(s.clone(), |s, m| s.replace(m.as_str(), HIDDEN)))),
+        // An action token too (crate::action_token), by its shape.
+        Value::String(s) => Value::String(crate::action_token::mask(&public::mask_addresses(
+            &mask.iter().filter(|m| m.len() >= 4).fold(s.clone(), |s, m| s.replace(m.as_str(), HIDDEN)),
+        ))),
         Value::Array(a) => Value::Array(a.iter().map(|x| masked(x, mask)).collect()),
         Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), masked(x, mask))).collect()),
         _ => v.clone(),

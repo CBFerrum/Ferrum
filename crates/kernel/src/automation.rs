@@ -186,6 +186,22 @@ pub enum AutomationAction {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         columns: BTreeMap<String, Vec<String>>,
     },
+    /// An action token (S14-2, crate::action_token): what a chat button carries so that the answer of the person `for`
+    /// gives (an expression: their id or address) runs `capability` as them, with their rights then, once, within `days`
+    /// (7 unless said, at most 30). `input` the fixed inputs as expressions (`id`, the one record, among them); `params`
+    /// the inputs the answer may give. Gives `{token, expires_at}`: only a later inline `call` may send
+    /// `results[i].token`, or a `message` naming the value it is in among its `secret` ones, so that it is kept nowhere.
+    ActionToken {
+        capability: String,
+        #[serde(default)]
+        input: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        params: Vec<String>,
+        #[serde(rename = "for")]
+        for_person: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        days: Option<i64>,
+    },
     /// Another app's step through the capability gate, in the run's transaction (BD-13): `capability` a catalog id,
     /// `input` its inputs as CEL expressions, `key` the effect key as an expression. Without `key`, the run's own:
     /// the same run on the same record version does it once. It gives the receipt's result.
@@ -327,6 +343,7 @@ fn sources(a: &AutomationAction) -> Vec<&str> {
         }
         AutomationAction::ReportDocuments { values, params_from, .. } => values.values().chain(params_from.values()).collect(),
         AutomationAction::Invoke { input, key, .. } => input.values().chain(key.iter()).collect(),
+        AutomationAction::ActionToken { input, for_person, .. } => input.values().chain(std::iter::once(for_person)).collect(),
         AutomationAction::Call { inputs, key, .. } => inputs.values().chain(key.iter()).collect(),
         AutomationAction::Link { params, code_to, recipient, until, .. } => {
             params.values().chain(code_to.iter()).chain(recipient.iter()).chain(until.iter()).collect()
@@ -480,6 +497,29 @@ pub fn validate_actions(actions: &Value) -> Result<Vec<Step>> {
             Error::Validation(fs) => Error::Validation(fs.into_iter().map(|f| FieldError::new("actions", f.message).in_row("actions", i)).collect()),
             other => Error::Validation(vec![FieldError::new("actions", other.to_string()).in_row("actions", i)]),
         })?;
+    }
+    // An action token goes only where it is kept nowhere (crate::action_token): an inline call's inputs, or a message's
+    // value named secret. Not a record, a queued call's job, a call's key, a notification or a mail.
+    for (i, a) in list.iter().enumerate().filter(|(_, a)| matches!(a.action, AutomationAction::ActionToken { .. })) {
+        let named = format!("results[{i}]");
+        let free = |src: &str| !src.contains(&named);
+        for (j, later) in list.iter().enumerate().skip(i + 1) {
+            let fine = match &later.action {
+                AutomationAction::Call { queue: false, key, .. } => key.as_deref().is_none_or(free),
+                AutomationAction::Message { to, values, attachments, secret, .. } => {
+                    to.iter().all(|t| free(t)) && attachments.iter().all(|t| free(t)) && values.iter().all(|(n, src)| secret.contains(n) || free(src))
+                }
+                _ => step_sources(later).into_iter().all(free),
+            };
+            if !fine {
+                let m = format!(
+                    "effect {} sends effect {}'s action token where it would be kept: only an inline call or a message naming it secret may",
+                    j + 1,
+                    i + 1
+                );
+                return Err(Error::Validation(vec![FieldError::new("actions", m).in_row("actions", j)]));
+            }
+        }
     }
     Ok(list)
 }
@@ -721,7 +761,11 @@ pub(crate) fn check_targets(schema: &ferrum_meta::Schema, entity: &str, actions:
                 }
                 continue;
             }
-            AutomationAction::Generate { .. } | AutomationAction::Invoke { .. } | AutomationAction::Call { .. } | AutomationAction::ReportDocuments { .. } => {
+            AutomationAction::Generate { .. }
+            | AutomationAction::Invoke { .. }
+            | AutomationAction::ActionToken { .. }
+            | AutomationAction::Call { .. }
+            | AutomationAction::ReportDocuments { .. } => {
                 continue;
             }
             AutomationAction::Link { actions, show, .. } => {
@@ -1435,6 +1479,26 @@ pub(crate) async fn execute(
             };
             let issued = k.issue_link(ctx, tx, entity, id, &spec).await.map_err(|e| crate::pack::about("link", e))?;
             return Ok(serde_json::json!(issued));
+        }
+        AutomationAction::ActionToken { capability, input, params, for_person, days } => {
+            let mut fixed = Map::new();
+            for (name, expr) in input {
+                fixed.insert(name, eval(&expr)?);
+            }
+            // `for`: a person of this workspace, by id or by address.
+            let who = as_text(eval(&for_person)?);
+            let for_user = match who.parse::<Uuid>() {
+                Ok(id) => id,
+                Err(_) => sqlx::query_scalar("select id from app_user where tenant_id = $1 and email = $2::citext")
+                    .bind(ctx.tenant)
+                    .bind(&who)
+                    .fetch_optional(&mut **tx)
+                    .await?
+                    .ok_or_else(|| Error::invalid("action_token: for names no person of this workspace"))?,
+            };
+            let spec = crate::action_token::ActionTokenSpec { capability, input: fixed, open_params: params, for_user, days: days.unwrap_or(7) };
+            let (token, expires_at) = k.issue_action_token(tx, ctx, &spec).await.map_err(|e| crate::pack::about("action_token", e))?;
+            return Ok(serde_json::json!({"token": token, "expires_at": expires_at}));
         }
         AutomationAction::Invoke { capability, input, key: named } => {
             // Checked again as it runs: the capability's app may have gone since, or its action been configured.
