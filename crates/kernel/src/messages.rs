@@ -1834,13 +1834,17 @@ impl Kernel {
         cost: Option<(String, String)>,
     ) -> Result<()> {
         let mut tx = self.db.system_tenant_tx(tenant).await?;
-        // A provider's charge replaces the estimate, whatever the state (a report may have moved it on meanwhile).
-        sqlx::query(
+        // A provider's charge replaces the estimate, whatever the state (a report may have moved it on meanwhile); a send
+        // that ends failed without one cost nothing, so its estimate goes (S2 review M4).
+        let ends_failed = "(case when state in ('queued', 'held') then $3 else state end) = 'failed' and cost_source = 'estimate'";
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "update message_send set state = case when state in ('queued', 'held') then $3 else state end, provider_id = coalesce(provider_id, $4), \
              error = case when state in ('queued', 'held') then $5 else error end, content = coalesce($6, content), pending = null, \
-             simulated = simulated or $7, cost = coalesce($8::numeric, cost), cost_currency = coalesce($9, cost_currency), \
-             cost_source = case when $8::text is null then cost_source else 'provider' end, updated_at = now() where tenant_id = $1 and id = $2",
-        )
+             simulated = simulated or $7, cost = case when $8::text is not null then $8::numeric when {ends_failed} then null else cost end, \
+             cost_currency = case when $8::text is not null then $9 when {ends_failed} then null else cost_currency end, \
+             cost_source = case when $8::text is not null then 'provider' when {ends_failed} then null else cost_source end, updated_at = now() \
+             where tenant_id = $1 and id = $2",
+        )))
         .bind(tenant)
         .bind(id)
         .bind(state)
@@ -2230,8 +2234,11 @@ impl Kernel {
                    from message_send where tenant_id = $1 and channel_id = $2 and direction = 'out' and (id = $3 or ($3::uuid is null and provider_id = $6)) for update) \
                  update message_send s set state = case when o.forward then $4 else s.state end, \
                    error = case when o.forward then coalesce($5, s.error) else s.error end, provider_id = coalesce(s.provider_id, $6), \
-                   simulated = s.simulated or $7, cost = coalesce($8::numeric, s.cost), cost_currency = coalesce($9, s.cost_currency), \
-                   cost_source = case when $8::text is null then s.cost_source else 'provider' end, updated_at = now() \
+                   simulated = s.simulated or $7, \
+                   cost = case when $8::text is not null then $8::numeric when o.forward and $4 = 'failed' and s.cost_source = 'estimate' then null else s.cost end, \
+                   cost_currency = case when $8::text is not null then $9 when o.forward and $4 = 'failed' and s.cost_source = 'estimate' then null else s.cost_currency end, \
+                   cost_source = case when $8::text is not null then 'provider' when o.forward and $4 = 'failed' and s.cost_source = 'estimate' then null \
+                     else s.cost_source end, updated_at = now() \
                  from o where s.tenant_id = $1 and s.id = o.id",
             )
             .bind(tenant)
@@ -2382,7 +2389,9 @@ impl Kernel {
     }
 
     /// What text and chat-app messages cost from `from` to `to` (dates, `to` included), administrators only:
-    /// `{rows: [{channel, currency, source, sends, units, cost}]}`, a row per channel, currency and source.
+    /// `{rows: [{channel, currency, source, sends, units, cost}]}`, a row per channel, currency and source. Only sends that
+    /// reached the provider count: `sent`, `delivered`, and `failed` with the provider's charge (a failure drops its
+    /// estimate; queued, held and skipped ones count nothing).
     pub async fn message_costs(&self, ctx: &Ctx, from: chrono::NaiveDate, to: chrono::NaiveDate) -> Result<Value> {
         admin_only(ctx)?;
         if to < from || (to - from).num_days() > 366 {
@@ -2392,7 +2401,7 @@ impl Kernel {
         let rows: Vec<Value> = sqlx::query_scalar(
             "select jsonb_build_object('channel', channel, 'currency', cost_currency, 'source', cost_source, 'sends', count(*), \
                'units', coalesce(sum(units), 0), 'cost', sum(cost)::text) \
-             from message_send where tenant_id = $1 and direction = 'out' and cost is not null \
+             from message_send where tenant_id = $1 and direction = 'out' and cost is not null and state in ('sent', 'delivered', 'failed') \
                and created_at >= $2::date and created_at < $3::date + 1 \
              group by channel, cost_currency, cost_source order by channel, cost_currency, cost_source",
         )

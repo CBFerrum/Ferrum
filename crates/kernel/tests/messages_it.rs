@@ -1315,7 +1315,11 @@ async fn cost(k: &Kernel, id: uuid::Uuid) -> (Option<String>, Option<String>, Op
 async fn costs() {
     let inbound = json!({"id_at": "/id", "status_at": "/status", "statuses": {"delivered": "delivered"}, "cost_at": "/price"});
     let extra = json!({"price": {"each": "0.05", "currency": "EUR"}, "cost_at": "/price", "currency_at": "/currency"});
-    let answers = vec![(200, r#"{"id": "c1", "price": "-0.0075", "currency": "usd"}"#.into()), (200, r#"{"id": "c2"}"#.into())];
+    let answers = vec![
+        (200, r#"{"id": "c1", "price": "-0.0075", "currency": "usd"}"#.into()),
+        (200, r#"{"id": "c2"}"#.into()),
+        (400, r#"{"error": "bad credentials"}"#.into()),
+    ];
     let (k, admin, channel, _) = channel_with(inbound, extra, answers).await;
     let n = note(&k, &admin, "Ann").await;
     let estimate = (Some("0.050000".to_string()), Some("EUR".to_string()), Some("estimate".to_string()), Some(1));
@@ -1332,6 +1336,12 @@ async fn costs() {
         (Some("0.011000".into()), Some("EUR".into()), Some("provider".into()), Some(1)),
         "a report's charge, in the price's currency"
     );
+    // A send that failed without a charge costs nothing; one not yet gone counts nothing (M4).
+    let c = send(&k, &admin, about(n)).await[0].id;
+    run_jobs(&k).await;
+    assert_eq!((row(&k, &admin, c).await["state"].clone(), cost(&k, c).await.0), (json!("failed"), None));
+    let waiting = send(&k, &admin, about(n)).await[0].id;
+    assert_eq!(cost(&k, waiting).await.2.as_deref(), Some("estimate"));
     let today = chrono::Utc::now().date_naive();
     let rows = k.message_costs(&admin, today, today).await.unwrap()["rows"].clone();
     let mut sums: Vec<(String, String)> =
