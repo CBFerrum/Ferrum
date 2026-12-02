@@ -1762,6 +1762,10 @@ impl ChannelDesc {
             if let Some(p) = i.handshake.as_ref().and_then(|h| h.problem()) {
                 return Some(format!("inbound.{p}"));
             }
+            // Only the provider's id tells a captured reply sent again from a person saying it again (S2 review M3).
+            if (!i.stop.is_empty() || !i.start.is_empty()) && i.reply_id_at.is_none() {
+                return Some("a channel that takes consent by reply must give each reply's id (inbound.reply_id_at)".into());
+            }
         }
         if let Some(p) = &self.price
             && (amount(&p.each).is_none_or(|_| p.each.trim().starts_with('-')) || !currency(&p.currency))
@@ -2337,39 +2341,45 @@ impl Kernel {
             .await?;
             handled[i] = true;
         }
+        // The sender's number of each reply as the platform writes numbers; one that is not a number is not a reply.
+        let numbers: Vec<Option<String>> = replies
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let raw = at(item, inbound.from_at.as_deref()).filter(|_| !(same && handled[i]))?;
+                let raw = inbound.from_prefix.as_deref().and_then(|p| raw.trim().strip_prefix(p)).unwrap_or(raw.trim()).to_string();
+                if inbound.from_plus {
+                    let digits = raw.trim_start_matches('+');
+                    ((7..=15).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) && !digits.starts_with('0')).then(|| format!("+{digits}"))
+                } else {
+                    international(&raw, &cfg).ok()
+                }
+            })
+            .collect();
+        // One number's replies are taken one call at a time; the locks in sorted order, so two calls never wait on each
+        // other in a ring (S2 review Lc).
+        let mut locked: Vec<&String> = numbers.iter().flatten().collect();
+        locked.sort();
+        locked.dedup();
+        for number in locked {
+            sqlx::query("select pg_advisory_xact_lock(hashtextextended('ferrum.message.reply ' || $1::text || ' ' || $2::text || ' ' || $3, 0))")
+                .bind(tenant)
+                .bind(channel)
+                .bind(number)
+                .execute(&mut *tx)
+                .await?;
+        }
         let (mut taken, mut duplicates) = (0, 0);
-        for (i, item) in replies.iter().enumerate() {
-            if same && handled[i] {
-                continue;
-            }
-            let Some(raw) = at(item, inbound.from_at.as_deref()) else { continue };
-            let raw = inbound.from_prefix.as_deref().and_then(|p| raw.trim().strip_prefix(p)).unwrap_or(raw.trim());
-            // The sender's number as the platform writes numbers; one that is not a number is not a reply.
-            let number = if inbound.from_plus {
-                let digits = raw.trim_start_matches('+');
-                match (7..=15).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) && !digits.starts_with('0') {
-                    true => format!("+{digits}"),
-                    false => continue,
-                }
-            } else {
-                match international(raw, &cfg) {
-                    Ok(n) => n,
-                    Err(_) => continue,
-                }
-            };
-            let provider_id = match at(item, inbound.reply_id_at.as_deref()).filter(|p| !p.is_empty()) {
+        for (item, number) in replies.iter().zip(&numbers) {
+            let Some(number) = number.clone() else { continue };
+            let given = at(item, inbound.reply_id_at.as_deref()).filter(|p| !p.is_empty());
+            let provider_id = match &given {
                 Some(p) => p.chars().take(200).collect::<String>(),
                 // Without the provider's id a repeat is known only by its words, which a person may say again: the same
                 // item is the provider's retry only when it is this number's latest reply on the channel and came within
-                // REPEAT_MINUTES; once another reply came between them (a START between two STOPs) it is new (S2 review M3).
+                // REPEAT_MINUTES. Such a reply never records a consent (M3: a channel taking consent by reply gives ids).
                 None => {
                     let digest = format!("sha256:{}:", hex::encode(Sha256::digest(item.to_string())));
-                    sqlx::query("select pg_advisory_xact_lock(hashtextextended('ferrum.message.reply ' || $1::text || ' ' || $2::text || ' ' || $3, 0))")
-                        .bind(tenant)
-                        .bind(channel)
-                        .bind(&number)
-                        .execute(&mut *tx)
-                        .await?;
                     let latest: Option<String> = sqlx::query_scalar(
                         "select provider_id from message_send where tenant_id = $1 and channel_id = $2 and direction = 'in' and recipient = $3 \
                            and created_at > now() - make_interval(mins => $4) order by created_at desc, id desc limit 1",
@@ -2426,7 +2436,8 @@ impl Kernel {
                 continue;
             };
             taken += 1;
-            let word = text.as_deref().unwrap_or_default().trim().to_uppercase();
+            // A consent word counts only with the provider's id, in the order the replies arrive (M3).
+            let word = if given.is_some() { text.as_deref().unwrap_or_default().trim().to_uppercase() } else { String::new() };
             let said_word = |words: &[String]| words.iter().any(|w| w.to_uppercase() == word);
             let choice = if said_word(&inbound.stop) {
                 Some(false)

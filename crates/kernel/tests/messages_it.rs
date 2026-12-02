@@ -343,7 +343,7 @@ async fn provider_channel(answers: Vec<(u16, String)>, gate: Option<Arc<tokio::s
             "simulated_at": "/simulated",
             "inbound": {"auth": "token", "header": "x-token", "secret": "hook", "send_at": "/send", "id_at": "/id", "status_at": "/state",
                         "statuses": {"Sent": "sent", "Delivered": "delivered", "Undelivered": "failed"}, "error_at": "/error",
-                        "simulated_at": "/simulated", "from_at": "/from", "text_at": "/text", "stop": ["STOP"], "start": ["START"]}
+                        "simulated_at": "/simulated", "from_at": "/from", "text_at": "/text", "reply_id_at": "/id", "stop": ["STOP"], "start": ["START"]}
         },
         "secrets": {"hook": "h00k-h00k"}
     }))
@@ -457,8 +457,8 @@ async fn simulated_marks() {
 
 async fn simulated_stop() {
     let (k, admin, channel, _) = provider_channel(vec![], None).await;
-    report(&k, channel, json!({"from": "+491701234567", "text": "STOP", "simulated": true})).await.unwrap();
-    report(&k, channel, json!({"from": "+491709999999", "text": "STOP"})).await.unwrap();
+    report(&k, channel, json!({"id": "s1", "from": "+491701234567", "text": "STOP", "simulated": true})).await.unwrap();
+    report(&k, channel, json!({"id": "s2", "from": "+491709999999", "text": "STOP"})).await.unwrap();
     let mut tx = k.db.tenant_tx(admin.tenant).await.unwrap();
     let sources: Vec<(String, String)> = sqlx::query_as("select email::text, source from contact_consent where tenant_id = $1 order by email")
         .bind(admin.tenant)
@@ -1219,16 +1219,29 @@ async fn replayed_stop() {
 }
 
 async fn stop_start_stop() {
-    // Without the provider's id, words are told apart only by what came between: the second STOP is the person's (M3).
+    // Consent words by the provider's id, in the order they arrive (M3): STOP, its retry, START, STOP ends opted out, and
+    // the START sent again with its id changes nothing.
     let (k, admin, channel, _) = provider_channel(vec![], None).await;
-    let stop = json!({"from": ANN, "text": "STOP"});
-    assert_eq!(report(&k, channel, stop.clone()).await.unwrap()["replies"], json!(1));
-    assert_eq!(report(&k, channel, stop.clone()).await.unwrap()["duplicates"], json!(1), "the provider's retry");
-    report(&k, channel, json!({"from": ANN, "text": "START"})).await.unwrap();
-    assert_eq!(report(&k, channel, stop).await.unwrap()["replies"], json!(1), "a stop after a start is new");
+    let say = |id: &str, word: &str| json!({"id": id, "from": ANN, "text": word});
+    assert_eq!(report(&k, channel, say("w1", "STOP")).await.unwrap()["replies"], json!(1));
+    assert_eq!(report(&k, channel, say("w1", "STOP")).await.unwrap()["duplicates"], json!(1), "the provider's retry");
+    report(&k, channel, say("w2", "START")).await.unwrap();
+    assert_eq!(report(&k, channel, say("w3", "STOP")).await.unwrap()["replies"], json!(1), "a stop after a start is new");
+    assert_eq!(report(&k, channel, say("w2", "START")).await.unwrap()["duplicates"], json!(1), "a replayed start");
     let mut tx = k.db.tenant_tx(admin.tenant).await.unwrap();
     assert!(k.opted_out(&mut tx, admin.tenant, "text", ANN).await.unwrap(), "the last word stands");
     tx.commit().await.unwrap();
+    // Without the provider's id, a consent word is not taken.
+    report(&k, channel, json!({"from": ANN, "text": "START"})).await.unwrap();
+    let mut tx = k.db.tenant_tx(admin.tenant).await.unwrap();
+    assert!(k.opted_out(&mut tx, admin.tenant, "text", ANN).await.unwrap(), "no id, no consent");
+    tx.commit().await.unwrap();
+    // A channel that takes consent by reply must say where each reply's id is.
+    let wrong: ChannelInput = serde_json::from_value(json!({"kind": "chat", "name": "No ids", "enabled": false, "description": {"test": true,
+        "inbound": {"auth": "token", "secret": "hook", "from_at": "/from", "text_at": "/text", "stop": ["STOP"]}}}))
+    .unwrap();
+    let e = k.save_message_channel(&admin, None, &wrong).await.unwrap_err();
+    assert!(e.to_string().contains("each reply's id"), "{e}");
 }
 
 /// A text channel described by `inbound` (with the provider answering `answers`), its token `h00k-h00k` in `x-token`.
@@ -1685,7 +1698,7 @@ async fn cap_reply_after_stop() {
     let (k, admin, channel, _) = provider_channel(vec![], None).await;
     let writer = person(&k, &admin, "wri@msg.test", "Writer").await;
     let n = note(&k, &writer, "Ann").await;
-    report(&k, channel, json!({"from": ANN, "text": "STOP"})).await.unwrap();
+    report(&k, channel, json!({"id": "x1", "from": ANN, "text": "STOP"})).await.unwrap();
     let reply = json!({"template": "core.reply", "entity": "Note", "record": n, "to": [ANN], "values": {"text": "Are you sure?"}});
     let r = k.invoke(&writer, message(reply, "s-1")).await.unwrap();
     assert_eq!((r.result["sends"][0]["state"].clone(), r.result["sends"][0]["reason"].clone()), (json!("skipped"), json!("opted out")));
