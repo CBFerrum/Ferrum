@@ -831,6 +831,20 @@ fn an_owner_never_clears_or_widens_an_administrators_networks_or_expiry() {
 }
 
 #[test]
+fn an_owner_gives_no_networks_where_an_administrator_gave_none() {
+    run(async {
+        let (kit, ws, admin) = workspace("narrow-nets").await;
+        let k = &kit.k;
+        let mia = at_screen(k, &ws.user("mia@narrow-nets.test", &["North Approver"]).await).await;
+        settings(k, &admin, json!({"members_may_create": false})).await;
+        let id = make(k, &admin, json!({"name": "Given", "owner": mia.user})).await;
+        // None is the staff networks, which networks of its own would replace (AG-3-review 6).
+        refused(k.update_agent(&mia, id, &json!({"revision": 1, "networks": ["0.0.0.0/0"]})).await, "forbidden", "an administrator chose this");
+        k.update_agent(&mia, id, &json!({"revision": 1, "networks": []})).await.expect("none stays none");
+    });
+}
+
+#[test]
 fn an_owner_never_raises_an_administrators_limits() {
     run(async {
         let (kit, mia, id, _) = given("narrow-limits").await;
@@ -852,6 +866,30 @@ fn a_persons_key_routes_never_touch_an_agents_keys() {
         refused(k.revoke_api_key(&asha, key).await, "not found", "API key");
         let untouched: i64 = scalar(k, "select count(*) from api_key where id = $1 and revoked_at is null and networks is null", key).await;
         assert_eq!(untouched, 1);
+    });
+}
+
+#[test]
+fn a_person_at_a_screen_alone_mints_changes_or_revokes_a_credential() {
+    run(async {
+        let (kit, ws, _admin) = workspace("screenkeys").await;
+        let k = &kit.k;
+        let asha = ws.user("asha@screenkeys.test", &["Clerk"]).await;
+        let (screen, key) = (at_screen(k, &asha).await, request(k, &asha, "10.1.2.3").await);
+        let (id, _) = k.create_api_key_on(&screen, asha.user, "laptop", None, None, &[]).await.unwrap();
+        let page = k.oauth_ensure_client("app:board:screenkeys", "Board", &[REDIRECT.into()]).await.unwrap();
+        // A2-A3 §2.9.2: neither her key nor a job's context mints, narrows or revokes a key, or approves an app's page.
+        for ctx in [&asha, &key] {
+            refused(k.create_api_key_on(ctx, asha.user, "script", None, None, &[]).await, "at screen", "by a person at a screen");
+            refused(k.set_api_key_networks(ctx, id, &["10.0.0.0/8".to_string()]).await, "at screen", "by a person at a screen");
+            refused(k.revoke_api_key(ctx, id).await, "at screen", "by a person at a screen");
+            refused(k.oauth_issue_code(ctx, &page.id, REDIRECT, CHALLENGE, "S256").await, "at screen", "by a person at a screen");
+        }
+        k.oauth_issue_code(&screen, &page.id, REDIRECT, CHALLENGE, "S256").await.expect("at her screen");
+        k.set_api_key_networks(&screen, id, &["10.0.0.0/8".to_string()]).await.unwrap();
+        k.revoke_api_key(&screen, id).await.unwrap();
+        // The kernel's own and an app's keys (support, a service, an LTI tool's) keep their form.
+        k.create_api_key(&asha, asha.user, "service", None, None).await.expect("an app's key");
     });
 }
 
@@ -1080,6 +1118,10 @@ fn a_revoked_agents_refresh_revokes_the_family() {
         // An expired agent is not offered again.
         let Offer::Open { agents, .. } = k.consent_offer(&asha, &client.id).await.unwrap() else { panic!("agents are open") };
         assert!(agents.is_empty(), "{agents:?}");
+        // Nor does it keep the client from a new one: it gives way, revoked (AG-3-review 4).
+        consent(k, &asha, &client.id, new("One again", Reach::Read)).await.unwrap();
+        let state: String = scalar(k, "select state from agent where id = $1", one).await;
+        assert_eq!(state, "revoked", "the expired one gave way");
         // Revoked before its code is redeemed: no token.
         let client = k.oauth_register(Some("Second".into()), vec![REDIRECT.into()]).await.unwrap();
         let code = consent(k, &asha, &client.id, new("Two", Reach::Read)).await.unwrap();

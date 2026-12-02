@@ -403,7 +403,7 @@ async fn a_restored_database_does_not_act_on_its_past() {
     drain(&k).await;
     assert_eq!(sent.count.load(Ordering::SeqCst), 2);
     // Nor does it know that the key was stolen and revoked since, and the session signed out.
-    k.revoke_api_key(&admin, key_id).await.unwrap();
+    k.revoke_api_key(&ferrum_testkit::at_screen(&k, &admin).await, key_id).await.unwrap();
     k.revoke_session(&ferrum_testkit::at_screen(&k, &admin).await, browser).await.unwrap();
     assert!(k.verify_api_key(&key).await.is_err() && k.check_session(admin.tenant, admin.user, browser).await.is_err());
 
