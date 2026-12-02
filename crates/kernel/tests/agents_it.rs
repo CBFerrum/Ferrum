@@ -1149,3 +1149,63 @@ fn every_transaction_of_an_agents_request_names_it() {
         assert_eq!(named(k).await, None, "nothing outside the request");
     });
 }
+
+// ── AG-6, part a: the agent travels with its request ──
+
+/// `work` run as agent `agent`'s request: its `Trace` names the agent, as the server's door marks it.
+async fn in_agents_request<F: std::future::Future>(agent: Uuid, work: F) -> F::Output {
+    ferrum_kernel::Trace::default()
+        .scope(async move {
+            ferrum_kernel::Trace::mark_agent(agent);
+            work.await
+        })
+        .await
+}
+
+#[test]
+fn person_only_refuses_inside_an_agents_call_whatever_the_context() {
+    run(async {
+        let (kit, _ws, admin) = workspace("origin-screen").await;
+        let k = &kit.k;
+        let id = make(k, &admin, json!({"name": "Inside"})).await;
+        assert!(admin.person_only("deciding").is_ok(), "a person at a screen, outside any agent's request");
+        let system = Ctx::system(admin.tenant, admin.schema.clone());
+        let (person, sys) = in_agents_request(id, async { (admin.person_only("deciding"), system.person_only("deciding")) }).await;
+        refused(person, "at screen", "deciding");
+        refused(sys, "at screen", "deciding");
+        refused(in_agents_request(id, k.set_agent_state(&admin, id, "pause")).await, "at screen", "pausing");
+        assert_eq!(k.agent(&admin, id).await.unwrap()["state"], "active", "nothing paused it from inside");
+    });
+}
+
+#[test]
+fn audit_lines_name_the_agent_and_verify() {
+    run(async {
+        let (kit, _ws, admin) = workspace("origin-audit").await;
+        let k = kit.k.clone();
+        let id = make(&k, &admin, json!({"name": "Writes"})).await;
+        let quote = uid(&in_agents_request(id, k.insert(&admin, "Quote", obj(json!({"title": "Q1"})))).await.unwrap());
+        let named: Option<Uuid> = scalar(&k, "select agent_id from audit_event where record_id = $1 order by id limit 1", quote).await;
+        assert_eq!(named, Some(id), "the line names the agent whose request it was");
+        let mut tx = k.db.system_tx().await.unwrap();
+        assert_eq!(ferrum_kernel::audit::verify_record(&mut tx, admin.tenant, "Quote", quote).await.unwrap(), None, "its chain verifies with the agent in it");
+        let rewritten =
+            sqlx::query("update audit_event set agent_id = null, redacted = '[\"title\"]' where record_id = $1").bind(quote).execute(&mut *tx).await;
+        assert!(rewritten.is_err(), "a redaction never changes whose request a line was");
+    });
+}
+
+#[test]
+fn queued_work_names_its_agent() {
+    run(async {
+        let (kit, _ws, admin) = workspace("origin-queued").await;
+        let k = kit.k.clone();
+        let id = make(&k, &admin, json!({"name": "Queues"})).await;
+        let quote = uid(&in_agents_request(id, k.insert(&admin, "Quote", obj(json!({"title": "Q2"})))).await.unwrap());
+        let event: Option<Uuid> = scalar(&k, "select agent_id from outbox where record_id = $1 order by id limit 1", quote).await;
+        assert_eq!(event, Some(id), "an event its request queued names it, by the column's default");
+        let own = uid(&k.insert(&admin, "Quote", obj(json!({"title": "Q3"}))).await.unwrap());
+        let none: Option<Uuid> = scalar(&k, "select agent_id from outbox where record_id = $1 order by id limit 1", own).await;
+        assert_eq!(none, None, "a person's names none");
+    });
+}
