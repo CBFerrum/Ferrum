@@ -630,6 +630,7 @@ impl Kernel {
         step("starting backfills", self.start_backfills().await.map(|n| n as u64));
         step("telling administrators of narrowed field groups", self.tell_of_narrowed_groups().await);
         step("the vault's upkeep", vault::upkeep(self).await.map(|_| 0));
+        step("queueing rescans of stored files", self.queue_rescans().await);
         let purged = step("purging events", self.purge_old_events(self.settings.event_retention_days).await)
             + step("purging operation receipts", self.purge_receipts().await)
             + step("blanking the assistant's old tool results", self.purge_tool_results().await)

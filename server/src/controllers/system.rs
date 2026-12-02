@@ -397,7 +397,7 @@ async fn download_public(State(app): State<AppContext>, Path(id): Path<Uuid>, he
     let mut tx = st.kernel.db.system_tx().await?;
     let row: Option<(String, String, String)> = sqlx::query_as(
         "select f.file_name, f.content_type, f.storage_key from file_object f join tenant t on t.id = f.tenant_id \
-                        where f.id = $1 and f.is_public and t.status = 'active'",
+                        where f.id = $1 and f.is_public and t.status = 'active' and f.scan_status <> 'infected'",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
@@ -542,16 +542,22 @@ async fn complete_upload(Auth(ctx): Auth, State(app): State<AppContext>, Path(id
 async fn download(Auth(ctx): Auth, State(app): State<AppContext>, Path(id): Path<Uuid>, headers: HeaderMap) -> ApiResult<Response> {
     let st = app_state(&app)?;
     let mut tx = st.kernel.db.tenant_tx(ctx.tenant).await?;
-    let row: Option<(String, String, String, Option<String>, Option<Uuid>, Option<Uuid>, bool)> =
-        sqlx::query_as("select file_name, content_type, storage_key, entity, record_id, created_by, shared from file_object where tenant_id = $1 and id = $2")
-            .bind(ctx.tenant)
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(Error::from)?;
+    type Row = (String, String, String, Option<String>, Option<Uuid>, Option<Uuid>, bool, String, Option<String>);
+    let row: Option<Row> = sqlx::query_as(
+        "select file_name, content_type, storage_key, entity, record_id, created_by, shared, scan_status, scan_finding from file_object \
+         where tenant_id = $1 and id = $2",
+    )
+    .bind(ctx.tenant)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(Error::from)?;
     tx.commit().await.map_err(Error::from)?;
-    let (name, ctype, key, entity, record, by, shared) = row.ok_or_else(|| ApiError(Error::NotFound("file".into())))?;
+    let (name, ctype, key, entity, record, by, shared, status, finding) = row.ok_or_else(|| ApiError(Error::NotFound("file".into())))?;
     st.kernel.may_download_file(&ctx, id, entity.as_deref(), record, by, shared).await?;
+    if status == "infected" {
+        return Err(ferrum_kernel::scan::quarantined(&name, finding.as_deref()).into());
+    }
     if let Some(link) = direct_link(&st, &ctx, &key, &ctype, &name, entity.as_deref()).await? {
         return Ok(link);
     }

@@ -1043,7 +1043,9 @@ async fn inline(k: &Kernel, tx: &mut Tx, ctx: &Ctx, wants: Vec<Want>) -> Result<
             continue;
         }
         let row: Option<(Option<String>, Option<Uuid>, Option<Uuid>, i64, String, bool)> =
-            sqlx::query_as("select entity, record_id, created_by, size_bytes, storage_key, shared from file_object where tenant_id = $1 and id = $2")
+            sqlx::query_as(
+                "select entity, record_id, created_by, size_bytes, storage_key, shared from file_object where tenant_id = $1 and id = $2 and scan_status <> 'infected'",
+            )
                 .bind(ctx.tenant)
                 .bind(id)
                 .fetch_optional(&mut **tx)

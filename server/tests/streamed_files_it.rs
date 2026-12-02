@@ -115,6 +115,13 @@ async fn scenario() {
         assert!(matches!(named_file(&k, &objects, tenants[0], site, &mut theirs, None).await, Err(Error::NotFound(_))), "{site}'s site");
     }
 
+    // A file a rescan held back goes out from no site (S7-P1).
+    let mut tx = k.db.system_tx().await.unwrap();
+    sqlx::query("update file_object set scan_status = 'infected', scan_finding = 'Test.Sig' where id = $1").bind(id).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut held = SiteResponse::file(200, "application/octet-stream", vec![], id);
+    assert!(matches!(named_file(&k, &objects, tenants[0], "contacts", &mut held, None).await, Err(Error::NotFound(_))), "held back");
+
     // An answer that names no file is sent as it is.
     let mut plain = SiteResponse::json(200, &json!({"ok": true}));
     assert!(named_file(&k, &objects, tenants[0], "contacts", &mut plain, None).await.unwrap().is_none());

@@ -1723,14 +1723,16 @@ impl Kernel {
     pub async fn read_task_evidence(&self, ctx: &Ctx, task: Uuid, file: Uuid) -> Result<(String, String, Vec<u8>)> {
         self.logic_task(ctx, task).await?;
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
-        let row: Option<(String, String, String)> =
-            sqlx::query_as("select file_name, content_type, storage_key from file_object where tenant_id = $1 and id = $2 and entity = $3 and record_id = $4")
-                .bind(ctx.tenant)
-                .bind(file)
-                .bind(TASK_EVIDENCE)
-                .bind(task)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let row: Option<(String, String, String)> = sqlx::query_as(
+            "select file_name, content_type, storage_key from file_object where tenant_id = $1 and id = $2 and entity = $3 and record_id = $4 \
+                   and scan_status <> 'infected'",
+        )
+        .bind(ctx.tenant)
+        .bind(file)
+        .bind(TASK_EVIDENCE)
+        .bind(task)
+        .fetch_optional(&mut *tx)
+        .await?;
         tx.commit().await?;
         let Some((name, content_type, key)) = row else { return Err(Error::NotFound("evidence".into())) };
         Ok((name, content_type, self.file_store()?.get(&key).await?))

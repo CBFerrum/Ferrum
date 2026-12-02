@@ -256,17 +256,21 @@ impl Kernel {
             return Ok(vec![]);
         }
         let mut tx = self.db.system_tx().await?;
-        let rows: Vec<(Uuid, String, String, String)> =
-            sqlx::query_as("select id, file_name, content_type, storage_key from file_object where tenant_id = $1 and id = any($2)")
-                .bind(tenant)
-                .bind(&ids)
-                .fetch_all(&mut *tx)
-                .await?;
+        let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+            "select id, file_name, content_type, storage_key from file_object where tenant_id = $1 and id = any($2) and scan_status <> 'infected'",
+        )
+        .bind(tenant)
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await?;
         tx.commit().await?;
         let store = self.files.get().ok_or_else(|| Error::Unavailable("no file storage is configured".into()))?;
         let mut out = Vec::with_capacity(ids.len());
         for id in &ids {
-            let (_, name, ctype, key) = rows.iter().find(|r| r.0 == *id).ok_or_else(|| Error::Invalid(format!("attachment {id} was deleted")))?;
+            let (_, name, ctype, key) = rows
+                .iter()
+                .find(|r| r.0 == *id)
+                .ok_or_else(|| Error::Invalid(format!("attachment {id} was deleted or is held back by the malware scanner")))?;
             out.push(crate::MailAttachment { file_name: name.clone(), content_type: ctype.clone(), data: store.get(key).await? });
         }
         Ok(out)

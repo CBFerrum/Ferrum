@@ -362,6 +362,20 @@ async fn scenario() {
     let (status, _, body) = get(&r, ACME, "/api/admin/packages", Some(&key)).await;
     assert!(status == StatusCode::OK && body.contains("\"doors\""), "an administrator: {status}");
 
+    // ── a_quarantined_file_is_held_back_at_the_download (S7-P1): its reader is told, anyone else finds nothing ──
+    let held = k.store_file(&admin, None, "held.txt", "text/plain", b"looks fine").await.unwrap()["id"].as_str().unwrap().to_string();
+    let mut tx = k.db.system_tx().await.unwrap();
+    sqlx::query("update file_object set scan_status = 'infected', scan_finding = 'Test.Sig' where id = $1::uuid").bind(&held).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let (status, _, body) = get(&r, ACME, &format!("/files/{held}"), Some(&key)).await;
+    assert!(status == StatusCode::FORBIDDEN && body.contains("quarantined") && body.contains("Test.Sig"), "its reader: {status} {body}");
+    let (status, _, body) = get(&r, ACME, &format!("/files/{held}"), Some(&member_key)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "anyone else: {body}");
+    let (status, _, body) = get(&r, ACME, "/api/admin/files/quarantined", Some(&key)).await;
+    assert!(status == StatusCode::OK && body.contains(&held), "listed for an administrator: {body}");
+    let (status, ..) = get(&r, ACME, "/api/admin/files/quarantined", Some(&member_key)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "not for a member");
+
     // ── a_hook_sees_the_records_doors_key (TP-K): with `Idempotency-Key` that key; without it none ──
     let write = |method: Method, path: String, key: Option<&str>, body: Value| {
         let mut req = Request::builder().method(method).uri(path).header(header::HOST, ACME).header("x-forwarded-for", "203.0.113.7");
