@@ -1037,6 +1037,12 @@ plain_tables: [agt_note]
     }
 
     #[test]
+    fn agent_stamp_is_the_platforms() {
+        let named = ENTITIES.replacen("{name: title, type: data}", "{name: agent_stamp, type: data}", 1);
+        assert!(loaded(MANIFEST, &named).unwrap_err().contains("agent_stamp"), "a field may not take the kernel's mark's name");
+    }
+
+    #[test]
     fn decides_and_unclassified_cannot_be_allowed() {
         let mut lax: Table = Class::ALL.into_iter().map(|c| (c, Decision::Allowed)).collect();
         assert_eq!(decide(&lax, &set(&[T, M, E, X])), Decision::Allowed);
