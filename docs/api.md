@@ -1833,7 +1833,7 @@ it delivers into the log only. Two worked examples, with placeholder addresses:
    "headers": {"Authorization": "Bearer {{ secret.key }}"}, "from": "Acme", "id_at": "/message_id", "error_at": "/error",
    "inbound": {"auth": "token", "secret": "hook", "id_at": "/message_id", "status_at": "/status",
      "statuses": {"DELIVRD": "delivered", "UNDELIV": "failed", "REJECTD": "failed"}, "from_at": "/from", "text_at": "/text",
-     "stop": ["STOP", "UNSUBSCRIBE"], "start": ["START"]}}}
+     "reply_id_at": "/message_id", "stop": ["STOP", "UNSUBSCRIBE"], "start": ["START"]}}}
 ```
 
 ```json
@@ -1844,7 +1844,7 @@ it delivers into the log only. Two worked examples, with placeholder addresses:
    "id_at": "/messages/0/id", "error_at": "/error/message",
    "inbound": {"auth": "hmac", "header": "X-Signature", "secret": "hook", "id_at": "/status/id", "status_at": "/status/state",
      "statuses": {"sent": "sent", "delivered": "delivered", "read": "delivered", "failed": "failed"},
-     "from_at": "/message/from", "text_at": "/message/text", "stop": ["STOP"], "start": ["START"]}}}
+     "from_at": "/message/from", "text_at": "/message/text", "reply_id_at": "/message/id", "stop": ["STOP"], "start": ["START"]}}}
 ```
 
 **Delivery reports and replies**: `POST /api/messages/inbound/{channel}` (no session; the address the channel listing
@@ -1858,9 +1858,11 @@ send by `send_at` is applied even before the provider's answer is recorded, and 
 its sender's number in international form (`from_prefix` taken off; `from_plus` for a provider writing it without the
 `+`), its words (none for a picture), filed on the record of the latest send to that number on that channel kind in
 the last 30 days (else unfiled). It is kept once by the provider's id at `reply_id_at` (a retry, or a call captured
-and sent again, is a duplicate and changes nothing); without one, the same item is a repeat only of the number's latest
-reply on the channel within 60 minutes, so STOP, START, STOP ends opted out. A STOP skips the promotional sends and
-replies still waiting for that number, and delivery asks the opt-out and required consent again. A `stop` or `start` word records the
+and sent again, is a duplicate and changes nothing), and its consent word applied in the order replies arrive; a
+channel with `stop` or `start` words must give `reply_id_at` (refused when saved otherwise), and a reply without an id
+records no consent. Without an id, the same item is a repeat only of the number's latest reply within 60 minutes. A
+STOP skips the promotional sends and replies still waiting for that number (not one a delivery has claimed, whose
+provider call may be in flight), and delivery asks the opt-out and required consent again. A `stop` or `start` word records the
 number's choice for that channel (source "a reply to a message", or "a simulated reply"). Each reply kept commits the
 event `ferrum.message.received` (`entity`, `record_id` when filed; payload `{send, channel, thread, sent_by,
 simulated}`, never a number or words); an app's sink reads it with `Kernel::received_message` and files an unfiled one
@@ -1891,8 +1893,9 @@ number or {email, phone, user, language, time_zone}] (1-50), channels?, all?, va
 `{sends: [{id, channel, state, reason?}]}`. With a record: someone who reads it and may change it (no one outside),
 sending a template about that record's entity or `core.reply` (a template about no record is an administrator's);
 without: an administrator. Template `core.reply` (`values.text`, a person's own words) needs a record and goes only to
-a number that wrote in on it or is one of its phone fields, and not after that number's stop. One sender reaches at
-most 100 recipients an hour this way (429). Each send
+a number that wrote in on it or is one of its phone fields, and not after that number's stop. One sender sends at
+most 100 messages an hour this way (429; with `all`, one per channel tried); a caller who is no person, the system, is
+not counted (apps cannot declare `ferrum.*` in `uses`, so none calls it through `call_tx`). Each send
 records `sent_by`, the caller.
 
 ## Documents
