@@ -199,6 +199,64 @@ fn nobody_refreshes_an_owned_sign_in() {
     });
 }
 
+/// The app's connection signing in with a session: its login is the stand-in's `pay`.
+fn with_session(mut d: Value) -> Value {
+    d["auth"] = json!({"type": "session", "login": "pay", "token_at": "/token", "expires_at": "/expires"});
+    d
+}
+
+#[test]
+fn a_refresh_queued_for_it_runs_nothing() {
+    run(async {
+        let w = world().await;
+        w.k.save_connection_def(&w.shop, Some(w.id), &input(with_session(w.desc()), None)).await.expect("the app signs in with a session");
+        connections::call(&w.k, &w.shop, Some("shop"), &look()).await.expect("the app's own call signs it in");
+        // A refresh queued for it anyway (before it was owned, or by hand): its sign-in falls due, the job runs.
+        let mut tx = w.k.db.system_tx().await.unwrap();
+        sqlx::query("update conn_token set expires_at = now() where conn_id = $1").bind(w.id).execute(&mut *tx).await.unwrap();
+        let job = ferrum_kernel::jobs::NewJob::new("platform.connection.refresh", json!({"connection": w.id, "user": Uuid::nil()}));
+        ferrum_kernel::jobs::enqueue(&mut tx, w.admin.tenant, None, job).await.unwrap();
+        tx.commit().await.unwrap();
+        let before = w.sent();
+        while w.k.run_jobs_once(4).await.unwrap() > 0 {}
+        assert_eq!(w.sent(), before, "no sign-in sent for a job nobody started");
+    });
+}
+
+#[test]
+fn an_administrator_neither_signs_it_in_nor_out() {
+    run(async {
+        let w = world().await;
+        w.k.save_connection_def(&w.shop, Some(w.id), &input(with_session(w.desc()), None)).await.expect("the app signs in with a session");
+        refused(w.k.connect_remove(&w.admin, w.id).await, "its session ended");
+        let mut oauth = w.desc();
+        oauth["auth"] = json!({"type": "oauth", "provider": {"authorize_url": "https://id.example.test/authorize",
+            "token_url": format!("{}/token", w.base), "client_id": "shop-client"}});
+        w.k.save_connection_def(&w.shop, Some(w.id), &input(oauth, None)).await.expect("the app signs in with OAuth");
+        refused(w.k.connect_start(&w.admin, w.id, Uuid::now_v7()).await, "a sign-in started");
+        refused(w.k.connect_remove(&w.admin, w.id).await, "its account disconnected");
+        assert_eq!(w.sent(), 0, "nothing sent");
+    });
+}
+
+#[test]
+fn an_app_owns_only_the_connections_it_makes() {
+    run(async {
+        let w = world().await;
+        let mut plain = w.desc();
+        plain["exclusive"] = json!(false);
+        let mut theirs = input(plain, Some(json!({"api_key": "sk_admins"})));
+        theirs.name = "plain".into();
+        let id = w.k.save_connection_def(&w.admin, None, &theirs).await.expect("an administrator's connection");
+        w.k.debug_connection(&w.admin, id, 10).await.expect("an administrator watches it");
+        // The app would inherit the capture and whatever account was signed in on it.
+        let mut taken = input(w.desc(), None);
+        taken.name = "plain".into();
+        refused(w.k.save_connection_def(&w.shop, Some(id), &taken).await, "taken over by the app");
+        assert_eq!(w.sent(), 0);
+    });
+}
+
 #[test]
 fn a_pack_brings_no_owned_connection() {
     run(async {

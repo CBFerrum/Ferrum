@@ -2512,7 +2512,17 @@ impl Kernel {
             .await?;
         // An owned connection, as it is and as it would be, is its app's to save (conn-owned).
         if let Some((_, d)) = &before {
-            as_owner(ctx, &serde_json::from_value(d.clone()).map_err(Error::internal)?, &input.name)?;
+            let was: Description = serde_json::from_value(d.clone()).map_err(Error::internal)?;
+            as_owner(ctx, &was, &input.name)?;
+            // An app makes the connections it owns: it never takes over one that was not, with what others left on it
+            // (an account signed in, a capture running).
+            if input.description.exclusive && !was.exclusive {
+                return Err(Error::Forbidden(format!(
+                    "{} was not made by {}: an app owns only the connections it makes",
+                    input.name,
+                    input.description.apps.join(", ")
+                )));
+            }
         }
         as_owner(ctx, &input.description, &input.name)?;
         if let Some(s) = &input.secrets {
