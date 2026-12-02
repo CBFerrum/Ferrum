@@ -168,6 +168,11 @@ impl Kernel {
         }
     }
 
+    /// [`Kernel::scan_stream`] for bytes held whole (an upload through the server's own route).
+    pub async fn scan_bytes(&self, ctx: &Ctx, file_name: &str, data: &[u8]) -> Result<&'static str> {
+        self.scan_stream(ctx, file_name, data.len() as u64, futures::stream::iter([Ok::<_, Error>(data)])).await
+    }
+
     /// Whether the scanner is there, if one is configured (`ferrum task doctor`).
     pub async fn scanner_ok(&self) -> Option<Result<()>> {
         let live = self.live();

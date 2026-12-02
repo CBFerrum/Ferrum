@@ -361,7 +361,7 @@ async fn upload(Auth(ctx): Auth, State(app): State<AppContext>, mut mp: Multipar
     }
     // Counted and scanned as every other upload is (S7 review M1): found is refused, an outage refuses too.
     st.kernel.check_storage_quota(ctx.tenant, data.len() as u64).await?;
-    let scanned = st.kernel.scan_stream(&ctx, &name, data.len() as u64, futures::stream::iter([Ok::<_, Error>(&data[..])])).await?;
+    let scanned = st.kernel.scan_bytes(&ctx, &name, &data).await?;
     let id = Uuid::now_v7();
     let key = format!("tenants/{}/{}", ctx.tenant, id);
     app.storage.upload(std::path::Path::new(&key), &data).await.map_err(|e| ApiError(Error::Unavailable(format!("storage: {e}"))))?;
