@@ -201,7 +201,7 @@ async fn scenario() {
             "body twice",
         ),
         (
-            json!({"verify": {"type": "signature", "header": "x", "secret": "signing", "delivery_header": "d", "base": "{timestamp}{body}"}, "act": act}),
+            json!({"verify": {"type": "signature", "header": "x", "secret": "signing", "base": "{timestamp}{body}"}, "delivery_header": "d", "act": act}),
             "a timestamp without one",
         ),
         (json!({"verify": verify, "act": act, "map": {"entity": "Task", "by": {"title": "/t"}}}), "act and a map"),

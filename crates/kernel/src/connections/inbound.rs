@@ -969,7 +969,9 @@ mod tests {
 
     #[test]
     fn inbound_descriptions_are_checked() {
-        let p = |v: Value| serde_json::from_value::<Inbound>(v).map(|i| i.problem(&["app".into()])).unwrap_or_else(|e| Some(e.to_string()));
+        let p = |v: Value| {
+            serde_json::from_value::<Inbound>(v).map(|i| i.problem(&["app".into()], &InboundMore::default())).unwrap_or_else(|e| Some(e.to_string()))
+        };
         let token = json!({"type": "token", "header": "x-token", "secret": "hook"});
         assert_eq!(p(json!({"verify": token, "handler": "app"})), None);
         assert!(p(json!({"verify": token, "handler": "other"})).is_some(), "an app the connection does not list");

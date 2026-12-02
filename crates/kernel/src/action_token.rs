@@ -103,7 +103,7 @@ impl Kernel {
         if !cap.effect.changes() {
             return Err(Error::invalid("action_token: the capability changes nothing; a token is for an answer that does"));
         }
-        if !spec.input.get("id").and_then(Value::as_str).is_some_and(|s| s.parse::<Uuid>().is_ok()) {
+        if spec.input.get("id").and_then(Value::as_str).is_none_or(|s| s.parse::<Uuid>().is_err()) {
             return Err(Error::invalid("action_token: its input names the one record it acts on (id)"));
         }
         if spec.open_params.len() > MAX_OPEN

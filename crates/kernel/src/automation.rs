@@ -500,7 +500,7 @@ pub fn validate_actions(actions: &Value) -> Result<Vec<Step>> {
     }
     // An action token goes only where it is kept nowhere (crate::action_token): an inline call's inputs, or a message's
     // value named secret. Not a record, a queued call's job, a call's key, a notification or a mail.
-    for (i, a) in list.iter().enumerate().filter(|(_, a)| matches!(a.action, AutomationAction::ActionToken { .. })) {
+    for (i, _) in list.iter().enumerate().filter(|(_, a)| matches!(a.action, AutomationAction::ActionToken { .. })) {
         let named = format!("results[{i}]");
         let free = |src: &str| !src.contains(&named);
         for (j, later) in list.iter().enumerate().skip(i + 1) {
