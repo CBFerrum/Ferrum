@@ -537,9 +537,15 @@ def lowered(allowed, found: int) -> int:
 
 
 def write_registry(routes: list, acts: list, reg: dict, ops: list = None, found_doors: list = None) -> None:
-    """The registry from the code; the agents' two tables kept as they are when not given."""
+    """The registry from the code; the agents' two tables kept as they are when not given. The agents' debt is taken whole
+    by the first --write after AG-4 lands (its numbers unset till then); after that no --write adds a row to either
+    table but a door an app cannot close yet (PENDING): a new one fails by name until the app classifies or closes it."""
     ops = sorted(reg["ops"] if ops is None else ops)
     found_doors = sorted(reg["doors"] if found_doors is None else found_doors)
+    if reg["allowed_ops"] is not None:
+        ops = kept(ops, [tuple(o) for o in reg["ops"]])
+    if reg["allowed_doors"] is not None:
+        found_doors = sorted([d for d in found_doors if pending(d)] + kept([d for d in found_doors if not pending(d)], reg["doors"], door_key))
     kinds = {}
     for r in reg["routes"]:
         kinds.setdefault(r[:4], []).append(r[4])
@@ -557,7 +563,8 @@ def write_registry(routes: list, acts: list, reg: dict, ops: list = None, found_
     if REGISTRY.exists():
         head = re.split(r"^(?:Routes in debt allowed:|Actions without a contract allowed:|## Routes)", REGISTRY.read_text(), maxsplit=1, flags=re.M)[0]
     text = head + f"Routes in debt allowed: {unset if allowed_routes is None else allowed_routes}\nActions without a contract allowed: {allowed_actions}\n"
-    text += f"Unclassified operations allowed: {lowered(reg['allowed_ops'], len(ops))}\nDoors outside the kernel allowed: {lowered(reg['allowed_doors'], len(found_doors))}\n\n## Routes\n\n"
+    closable = sum(not pending(d) for d in found_doors)
+    text += f"Unclassified operations allowed: {lowered(reg['allowed_ops'], len(ops))}\nDoors outside the kernel allowed: {lowered(reg['allowed_doors'], closable)}\n\n## Routes\n\n"
     text += "| Where | Method | Route | Handler | Kind |\n|---|---|---|---|---|\n"
     text += "".join(f"| `{w}` | {m} | `{esc(p)}` | `{h}` | {k} |\n" for w, m, p, h, k in rows)
     text += "\n## Actions without a contract\n\n| App | Package | Entity | Action |\n|---|---|---|---|\n"
@@ -610,24 +617,56 @@ def door_key(d: tuple) -> tuple:
     return d[0], d[1].split(":")[0], d[2]
 
 
-def agents_problems(reg: dict, ops: list, found_doors: list, app: str = None) -> list:
-    """The agents' two tables against the code: a row the registry lacks, a row the code no longer has (not for one
-    app), and more of either than allowed."""
-    listed_ops = [tuple(o) for o in reg["ops"] if not app or o[0] == app]
-    listed_doors = [door_key(d) for d in reg["doors"] if not app or d[0] == app]
+# Doors an app cannot close until the platform gives it the way (AG-6 c and d: a sink's or job's `agent_classes`,
+# `ferrum_agent_free`, `restore_record`): listed, never failing, outside the allowed number.
+PENDING = ("without agent_classes", "without ferrum_agent_free", "through restore_record")
+
+
+def pending(door: tuple) -> bool:
+    return any(p in door[2] for p in PENDING)
+
+
+def kept(found: list, listed: list, key=lambda x: tuple(x)) -> list:
+    """`found` less what `listed` lacks: each finding kept only as many times as the registry lists it."""
+    left = Counter(map(key, listed))
     out = []
-    have, known = Counter(map(tuple, ops)), Counter(listed_ops)
-    out += [f"operation not classified for agents, not in the registry: {' '.join(map(str, k))}" for k in sorted(have - known)]
-    if not app:
-        out += [f"in the registry, classified now or gone: {' '.join(map(str, k))}" for k in sorted(known - have)]
-    have, known = Counter(map(door_key, found_doors)), Counter(listed_doors)
-    out += [f"door outside the kernel, not in the registry: {' '.join(k)}" for k in sorted(have - known)]
-    if not app:
-        out += [f"in the registry, no longer a door: {' '.join(k)}" for k in sorted(known - have)]
-        if len(listed_ops) > (reg["allowed_ops"] or 0):
-            out.append(f"{len(listed_ops)} operations not classified for agents, {reg['allowed_ops'] or 0} allowed: the number only falls")
-        if len(listed_doors) > (reg["allowed_doors"] or 0):
-            out.append(f"{len(listed_doors)} doors outside the kernel, {reg['allowed_doors'] or 0} allowed: the number only falls")
+    for f in found:
+        if left[key(f)] > 0:
+            left[key(f)] -= 1
+            out.append(f)
+    return out
+
+
+def fix(op: tuple) -> str:
+    """What an app adds for an operation agents cannot classify (A2-A3 2.2, crates/meta/src/agents.rs)."""
+    entity, name = op[2], op[3]
+    if name == "record":
+        return f"give entity {entity} `agent: {{money: false, decides: false, sends: false}}` (or what it moves, decides and sends)"
+    return f"give action {name} of {entity} `contract: {{agent: {{money: false, destructive: false, decides: false}}}}` (or what it moves, destroys and decides)"
+
+
+def agents_problems(reg: dict, ops: list, found_doors: list, app: str = None) -> list:
+    """The agents' two tables against the code. Nothing fails before their debt is taken (the numbers unset: the first
+    --write after AG-4 lands takes it whole). After that: an operation or a door the registry lacks (no --write adds
+    one, so an app that added nothing new never fails and one that did is named), a row the code no longer has (not for
+    one app), and more of either than allowed. A door an app cannot close yet (PENDING) never fails."""
+    out = []
+    if reg["allowed_ops"] is not None:
+        listed_ops = [tuple(o) for o in reg["ops"] if not app or o[0] == app]
+        have, known = Counter(map(tuple, ops)), Counter(listed_ops)
+        out += [f"new operation without an agent block: {' '.join(map(str, k))}: {fix(k)}" for k in sorted(have - known)]
+        if not app:
+            out += [f"in the registry, classified now or gone: {' '.join(map(str, k))}" for k in sorted(known - have)]
+            if len(listed_ops) > reg["allowed_ops"]:
+                out.append(f"{len(listed_ops)} operations not classified for agents, {reg['allowed_ops']} allowed: the number only falls")
+    if reg["allowed_doors"] is not None:
+        listed_doors = [door_key(d) for d in reg["doors"] if (not app or d[0] == app) and not pending(d)]
+        have, known = Counter(door_key(d) for d in found_doors if not pending(d)), Counter(listed_doors)
+        out += [f"new door outside the kernel: {' '.join(k)}: go through the kernel (A2-A3 2.3)" for k in sorted(have - known)]
+        if not app:
+            out += [f"in the registry, no longer a door: {' '.join(k)}" for k in sorted(known - have)]
+            if len(listed_doors) > reg["allowed_doors"]:
+                out.append(f"{len(listed_doors)} doors outside the kernel, {reg['allowed_doors']} allowed: the number only falls")
     return out
 
 

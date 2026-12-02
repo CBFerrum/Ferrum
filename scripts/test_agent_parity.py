@@ -396,19 +396,49 @@ def write_never_raises_either_number(d):
     assert (reg["allowed_ops"], reg["allowed_doors"]) == (2, 1), reg
     assert reg["ops"] == ops and reg["doors"] == found_doors, reg
     assert agent_parity.problems(FOUND_ROUTES, FOUND_ACTIONS[:1], reg, set(), None, ops, found_doors) == []
-    # A door's line moving is no news; a new one, or more than allowed, is.
+    # A door's line moving is no news; a new one is, and no --write takes it in.
     moved = [("y", "src/upkeep.rs:40", "plain tokio::spawn")]
     assert agent_parity.problems(FOUND_ROUTES, FOUND_ACTIONS[:1], reg, set(), None, ops, moved) == []
     more = ops + [("y", "y", "Note", "close")]
     problems = agent_parity.problems(FOUND_ROUTES, FOUND_ACTIONS[:1], reg, set(), None, more, found_doors)
-    assert "operation not classified for agents, not in the registry: y y Note close" in problems, problems
-    agent_parity.write_registry(FOUND_ROUTES, FOUND_ACTIONS[:1], reg, more, found_doors)
+    assert any(p.startswith("new operation without an agent block: y y Note close: give action close of Note") for p in problems), problems
+    agent_parity.write_registry(FOUND_ROUTES, FOUND_ACTIONS[:1], reg, more, found_doors + [("y", "src/upkeep.rs:50", "Db.pool")])
     reg = agent_parity.read_registry()
-    assert reg["allowed_ops"] == 2, "a --write never raises it"
-    assert "3 operations not classified for agents, 2 allowed: the number only falls" in agent_parity.problems(FOUND_ROUTES, FOUND_ACTIONS[:1], reg, set(), None, more, found_doors)
+    assert (reg["allowed_ops"], reg["ops"], reg["doors"]) == (2, ops, found_doors), "a --write never takes a new one in"
     agent_parity.write_registry(FOUND_ROUTES, FOUND_ACTIONS[:1], reg, ops[:1], [])
     reg = agent_parity.read_registry()
     assert (reg["allowed_ops"], reg["allowed_doors"]) == (1, 0), "and lowers it"
+
+
+def todays_debt_is_taken_once_and_a_new_one_fails_by_name(d):
+    registry(d, 2, 1)
+    reg = agent_parity.read_registry()
+    assert (reg["allowed_ops"], reg["allowed_doors"]) == (None, None)
+    debt = [("y", "y", "Loose", "record")]
+    # Before the first --write after AG-4 lands, nothing of the agents' fails: what apps have is today's debt.
+    assert agent_parity.agents_problems(reg, debt, [("y", "src/a.rs:1", "Db.pool")]) == []
+    assert agent_parity.agents_problems(reg, debt, [("y", "src/a.rs:1", "Db.pool")], "y") == []
+    agent_parity.write_registry(FOUND_ROUTES, FOUND_ACTIONS[:1], reg, debt, [("y", "src/a.rs:1", "Db.pool")])
+    reg = agent_parity.read_registry()
+    assert (reg["allowed_ops"], reg["allowed_doors"]) == (1, 1), reg
+    # After it an app that added nothing new passes; one that did is told what to add.
+    assert agent_parity.agents_problems(reg, debt, [("y", "src/a.rs:9", "Db.pool")], "y") == []
+    fresh = agent_parity.agents_problems(reg, debt + [("y", "y", "Fresh", "record"), ("y", "y", "Fresh", "close")], [], "y")
+    assert fresh == [
+        "new operation without an agent block: y y Fresh close: give action close of Fresh "
+        "`contract: {agent: {money: false, destructive: false, decides: false}}` (or what it moves, destroys and decides)",
+        "new operation without an agent block: y y Fresh record: give entity Fresh "
+        "`agent: {money: false, decides: false, sends: false}` (or what it moves, decides and sends)",
+    ], fresh
+    # A door an app cannot close yet never fails, and stays outside the number; one it can close does fail.
+    job = ("y", "src/a.rs:3", "JobHandler without agent_classes")
+    assert agent_parity.agents_problems(reg, debt, [("y", "src/a.rs:1", "Db.pool"), job], "y") == []
+    agent_parity.write_registry(FOUND_ROUTES, FOUND_ACTIONS[:1], reg, debt, [("y", "src/a.rs:1", "Db.pool"), job])
+    reg = agent_parity.read_registry()
+    assert reg["allowed_doors"] == 1 and job in reg["doors"], reg
+    assert agent_parity.agents_problems(reg, debt, [("y", "src/b.rs:2", "plain tokio::spawn")], "y") == [
+        "new door outside the kernel: y src/b.rs plain tokio::spawn: go through the kernel (A2-A3 2.3)"
+    ]
 
 
 def the_platform_packages_are_read(d):
@@ -441,6 +471,7 @@ with tempfile.TemporaryDirectory() as d:
                  platform_routes_are_read_with_their_prefix, an_unclassified_entity_and_action_are_listed,
                  hidden_actions_with_a_contract_are_counted, doors_outside_the_kernel_are_listed,
                  a_state_read_before_a_door_goes_first_on_the_review_list, write_never_raises_either_number, the_platform_packages_are_read,
+                 todays_debt_is_taken_once_and_a_new_one_fails_by_name,
                  a_route_guarded_by_a_tuple_compared_with_a_method_is_found):
         case(Path(d))
 print("agent_parity: ok")

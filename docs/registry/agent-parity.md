@@ -40,13 +40,17 @@ waits for a person. "Doors outside the kernel" lists an app's code that reaches 
 entity's table, a plain `tokio::spawn`, a client of its own (HTTP, socket, SMTP, IMAP), `Db.pool`, the agents' marks, a
 sink or job kind without `agent_classes`, a `sends` entity whose records no code takes through `restore_record` or that
 is selected without `ferrum_agent_free`, and a table its SQL makes that neither `money_tables` nor `plain_tables` names (a
-door is known by its app, file and kind: a line that moves is no news). Their numbers only fall, as the two above do;
+door is known by its app, file and kind: a line that moves is no news). Their rows are today's debt, taken whole by the
+first `--write` after AG-4 lands (nothing of them fails before it); from then no `--write` adds a row and their numbers
+only fall, so an app that added nothing new passes and a new entity, action or door fails by name, saying what to add.
+A door an app cannot close yet (a sink or job without `agent_classes`, `ferrum_agent_free`, `restore_record`: AG-6) is
+listed and never fails, outside the number;
 `--app` also lists the app's `sends: false` entities for review, first those its code selects by a state beside a door.
 
 Routes in debt allowed: 148
 Actions without a contract allowed: 594
-Unclassified operations allowed: 1120
-Doors outside the kernel allowed: 332
+Unclassified operations allowed: (unset: the first --write after AG-4 lands takes today's debt; from then it only falls)
+Doors outside the kernel allowed: (unset: the first --write after AG-4 lands takes today's debt; from then it only falls)
 
 ## Routes
 
