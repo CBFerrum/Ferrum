@@ -130,6 +130,24 @@ def test_code_and_comments_are_left_out(root):
     assert sorted(routes(root)) == ['["things", t]', '["things"]', 'if req.method == "DELETE" { return gone(k).await; }'], routes(root)
 
 
+def a_route_guarded_by_a_tuple_compared_with_a_method_is_found(d):
+    root = d / "ferrum-app-z"
+    (root / "src").mkdir(parents=True)
+    (root / "src/site.rs").write_text('''
+impl Site for ZSite {
+    async fn handle(&self, k: &Kernel, req: SiteRequest) -> Result<SiteResponse> {
+        if (req.method.as_str(), req.path.trim_matches('/')) != ("POST", "discovery") {
+            return Err(Error::NotFound("z".into()));
+        }
+        k.insert(&ctx, doc).await?;
+        Ok(SiteResponse::json(200, &json!({})))
+    }
+}
+''')
+    found = agent_parity.site_routes("z", root)
+    assert [(r[1], r[3]) for r in found] == [("POST", "?")], found
+
+
 def a_method_test_outside_an_arm_is_found_for_a_person_to_read(root):
     r = routes(root)['if req.method == "DELETE" { return gone(k).await; }']
     assert r[1:] == ("DELETE", r[2], "?"), r
@@ -422,6 +440,7 @@ with tempfile.TemporaryDirectory() as d:
     for case in (write_never_raises_the_allowed_numbers, write_lowers_them, the_routes_number_is_set_once_every_route_has_a_kind,
                  platform_routes_are_read_with_their_prefix, an_unclassified_entity_and_action_are_listed,
                  hidden_actions_with_a_contract_are_counted, doors_outside_the_kernel_are_listed,
-                 a_state_read_before_a_door_goes_first_on_the_review_list, write_never_raises_either_number, the_platform_packages_are_read):
+                 a_state_read_before_a_door_goes_first_on_the_review_list, write_never_raises_either_number, the_platform_packages_are_read,
+                 a_route_guarded_by_a_tuple_compared_with_a_method_is_found):
         case(Path(d))
 print("agent_parity: ok")
