@@ -468,11 +468,6 @@ impl Writer<'_> {
                         text_run(if shown.is_empty() { " " } else { &shown }, if bold { "<w:b/>" } else { "" }, "w:t", out);
                         out.push_str("</w:fldSimple>");
                     }
-                    "dateChip" => {
-                        if let Some(d) = format::chip_date(&c, txn) {
-                            text_run(&d, if bold { "<w:b/>" } else { "" }, "w:t", out);
-                        }
-                    }
                     // A mention of a record links to it.
                     "mention" => match format::mention_href(&c, txn, self.origin) {
                         Some(href) => {

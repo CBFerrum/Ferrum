@@ -73,7 +73,7 @@ where
 
 /// The scanner's signature database version (ClamAV's daily number, the middle of `ClamAV 1.4.1/27450/…`), asked at
 /// most once a minute; none when it cannot say.
-static SIGNATURES: Mutex<Option<(Instant, Option<i32>)>> = Mutex::new(None);
+static SIGNATURES: Mutex<Option<(String, Instant, Option<i32>)>> = Mutex::new(None);
 
 fn version_of(answer: &str) -> Option<i32> {
     answer.trim_end_matches(['\0', '\n']).split('/').nth(1)?.trim().parse().ok()
@@ -92,20 +92,21 @@ async fn ask_signatures(addr: &str) -> Option<i32> {
 
 /// The signature version the scanner has now (cached a minute).
 async fn signatures(addr: &str) -> Option<i32> {
-    if let Some((at, v)) = *SIGNATURES.lock().unwrap_or_else(|e| e.into_inner())
+    if let Some((was, at, v)) = &*SIGNATURES.lock().unwrap_or_else(|e| e.into_inner())
+        && was == addr
         && at.elapsed() < Duration::from_secs(60)
     {
-        return v;
+        return *v;
     }
     let v = ask_signatures(addr).await;
-    *SIGNATURES.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), v));
+    *SIGNATURES.lock().unwrap_or_else(|e| e.into_inner()) = Some((addr.to_string(), Instant::now(), v));
     v
 }
 
 /// The signature version the last scan was made with, as far as this process knows (what a file scanned clean now
 /// records).
 pub(crate) fn last_signatures() -> Option<i32> {
-    SIGNATURES.lock().unwrap_or_else(|e| e.into_inner()).and_then(|(_, v)| v)
+    SIGNATURES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|(_, _, v)| *v)
 }
 
 /// The refusal of a quarantined file, to someone who may read its record.
@@ -225,7 +226,7 @@ impl Kernel {
         let Some(addr) = live.clamd.clone() else { return Ok(json!({"scanned": 0, "why": "no scanner"})) };
         // Asked afresh: a new signature version is what sends recent files round again.
         let current = ask_signatures(&addr).await;
-        *SIGNATURES.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), current));
+        *SIGNATURES.lock().unwrap_or_else(|e| e.into_inner()) = Some((addr.clone(), Instant::now(), current));
         let mut tx = self.db.system_tenant_tx(tenant).await?;
         type Row = (uuid::Uuid, String, i64, String, Option<String>, Option<uuid::Uuid>);
         let rows: Vec<Row> = sqlx::query_as(
