@@ -264,7 +264,15 @@ async fn enable_refused() {
     let (k, admin) = boot(Arc::new(Captured)).await;
     k.save_message_channel(&admin, None, &named_channel("Carrier", json!({}))).await.unwrap();
     let e = k.save_message_channel(&admin, None, &named_channel("Simulator", json!({}))).await.expect_err("another is enabled");
-    assert!(matches!(&e, ferrum_kernel::Error::Conflict(m) if m.contains("Carrier")), "a 409 naming the enabled channel: {e:?}");
+    // A 409 naming the enabled channel, in words and as data (channel-conflict-field).
+    let carrier = k.message_channels(&admin).await.unwrap()[0]["id"].clone();
+    match &e {
+        ferrum_kernel::Error::Refused { code: "conflict", status: 409, message, pointer: Some(p) } => {
+            assert!(message.contains("Carrier"), "{message}");
+            assert_eq!(serde_json::from_str::<serde_json::Value>(p).unwrap(), json!({"id": carrier, "name": "Carrier"}));
+        }
+        other => panic!("a 409 naming the enabled channel: {other:?}"),
+    }
     assert_eq!(channels(&k, &admin).await, vec![("Carrier".to_string(), true)], "nothing saved, nothing turned off");
     // Re-saving the enabled one is no conflict with itself.
     let id = k.message_channels(&admin).await.unwrap()[0]["id"].as_str().unwrap().parse().unwrap();
@@ -308,7 +316,7 @@ async fn enable_at_once() {
         (Err(e), Ok(_)) => ("Simulator", "Carrier", e),
         _ => panic!("exactly one is enabled: {a:?} {b:?}"),
     };
-    assert!(matches!(refused, ferrum_kernel::Error::Conflict(m) if m.contains(won)), "{refused:?}");
+    assert!(matches!(refused, ferrum_kernel::Error::Refused { code: "conflict", status: 409, message, .. } if message.contains(won)), "{refused:?}");
     assert_eq!(channels(&k, &admin).await, vec![(won.to_string(), true)], "{lost} was not saved");
 }
 
