@@ -64,7 +64,7 @@ async fn person(st: &AppState, headers: &HeaderMap) -> ApiResult<Option<Ctx>> {
 
 /// 401 with the challenge apps answer with the person's email and app password.
 fn challenge() -> Response {
-    let mut r = (StatusCode::UNAUTHORIZED, "Sign in with your email and an app password for calendar and contacts apps.\n").into_response();
+    let mut r = (StatusCode::UNAUTHORIZED, "Sign in with your email and an app password.\n").into_response();
     r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"Ferrum\", charset=\"UTF-8\""));
     r
 }

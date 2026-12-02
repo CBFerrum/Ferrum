@@ -1842,8 +1842,17 @@ to the bucket. What it finds is refused, is not stored, and goes on the audit tr
 | The scanner is down | Uploads fail with `503` until it is back: an outage must not be a way in. A direct upload, or one in parts, can be completed again; its bytes wait. |
 | A file past its limit | Stored, marked `unscanned`, and logged. `FERRUM_CLAMAV_MAX_MB` (default 25) must match ClamAV's `StreamMaxLength`: raise both to `FERRUM_DIRECT_UPLOAD_MAX_BYTES` if every file must be scanned. Set above the scanner's real limit, a file between the two fails as if the scanner were down. |
 
-`file_object.scan_status` says which files were scanned. Files stored before a scanner was configured
-stay `unscanned`, and signatures added later do not reach files already stored.
+`file_object.scan_status` says which files were scanned (`scanned_at`, and `scan_signatures`: ClamAV's daily
+signature version). **Rescans** (hourly, one job per workspace with work, at most 500 files or 2 GiB a run): files stored
+unscanned under the scanner's limit (before a scanner was set, or before its limit was raised), then files of the last
+seven days against each new signature version, once. A scanner that is down makes the rescan wait, costing nothing.
+What a rescan finds is **held back** (`infected`): refused on every read (downloads, sites, pulls, copies, mail
+attachments, print images, the workspace's export, which lists it under `files_left_out`), audited `malware_found`,
+announced as the event `ferrum.file.quarantined`, and told to every administrator. Someone who may read its record is
+told it is held back (403 `quarantined`); anyone else finds nothing. An administrator lists them
+(`GET /api/admin/files/quarantined`) and deletes one, or releases a false positive with a reason
+(`POST /api/admin/files/{id}/release`, audited `malware_released`; a released file is not rescanned). The doctor counts
+both. An upload the scanner refuses answers 422 `malware_found`.
 
 ## Checking a deployment
 

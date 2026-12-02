@@ -1251,6 +1251,11 @@ files_deleted, audit_events_redacted, account_erased, not_searched}`. Legal hold
 `/api/admin/legal-holds` (GET → `{holds}`; POST `{email, reason}` or `{entity, record_id, reason}` →
 `{id}`), `POST /api/admin/legal-holds/{id}/release`. Erasure and deletion answer 409 under one.
 
+Files held back by the malware scanner ([operations](operations.md), *Malware scanning*): `GET
+/api/admin/files/quarantined` → `{files: [{id, file_name, entity, record_id, size, scan_finding, scanned_at}]}`; `POST
+/api/admin/files/{id}/release` `{reason}` → 204 (404 unless held back). Reading one answers 403 `quarantined` to whoever
+may read its record, 404 to anyone else; an upload the scanner refuses answers 422 `malware_found`.
+
 Failed events ([events](events.md)): `GET /api/admin/events/dead?limit=` → `{events: [{id, topic,
 entity, record_id, attempts, last_error, created_at, correlation_id}]}`; `POST
 /api/admin/events/{id}/replay`; `GET /api/admin/webhook-deliveries/dead?limit=` → `{deliveries: [{id,

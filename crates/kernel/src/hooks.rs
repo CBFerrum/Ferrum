@@ -269,6 +269,8 @@ pub struct HookRegistry {
     app: Option<String>,
     /// Kinds of file apps keep for their own work ([`HookRegistry::file_kind`]): the app that declared each.
     file_kinds: HashMap<String, String>,
+    /// Parsers run in a confined process of their own ([`HookRegistry::add_helper`], crate::helper), by name.
+    helpers: HashMap<String, crate::helper::HelperFn>,
     /// The programs beside the server whose files their owners render ([`HookRegistry::add_companion`]), by name:
     /// their owner (an app's id, or `platform`) and what renders them.
     companions: std::collections::BTreeMap<String, (String, Arc<dyn crate::companion::Companion>)>,
@@ -475,6 +477,27 @@ impl HookRegistry {
             self.problems.push(format!("the kind of file {kind} is declared twice"));
         }
         crate::files::FileKind::new(kind, &app, if named { mint } else { 0 })
+    }
+
+    /// Declares a helper of the app registering (`<app id>.<what>`): a function that reads untrusted bytes (a PDF, an
+    /// Office file, a picture) and is only ever run in a confined process of its own ([`crate::Kernel::run_helper`]).
+    /// Once per name, inside the app's registration: otherwise the server does not start.
+    pub fn add_helper(&mut self, name: &str, run: crate::helper::HelperFn) {
+        let Some(app) = self.app.clone() else {
+            self.problems.push(format!("a helper ({name}) was declared outside an app's registration"));
+            return;
+        };
+        let what = name.strip_prefix(&format!("{app}.")).unwrap_or_default();
+        if what.is_empty() || what.len() > 40 || !what.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+            self.problems.push(format!("{name:?} is not a helper's name of {app} ({app}.<lowercase letters, digits and _>)"));
+        } else if self.helpers.insert(name.to_string(), run).is_some() {
+            self.problems.push(format!("the helper {name} is declared twice"));
+        }
+    }
+
+    /// The helper named `name` ([`HookRegistry::add_helper`]).
+    pub fn helper(&self, name: &str) -> Option<crate::helper::HelperFn> {
+        self.helpers.get(name).copied()
     }
 
     /// The app that declared the kind of file `kind` ([`HookRegistry::file_kind`]).

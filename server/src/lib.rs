@@ -42,6 +42,22 @@ const THREAD_STACK: usize = 16 << 20;
 /// The `ferrum` command: this server ([`app::start`]) and Loco's commands, its tasks among them. A binary built elsewhere
 /// calls [`extensions::extend`] first.
 pub fn run() -> loco_rs::Result<()> {
+    // A confined helper's process (ferrum_kernel::helper): the apps registered as boot registers them, no database, no
+    // runtime, then the helper alone runs and the process ends.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(name) = ferrum_kernel::helper::asked(&args) {
+        let mut hooks = ferrum_kernel::HookRegistry::default();
+        let _ = hooks.platform_vault();
+        ferrum_domain::register(&mut hooks);
+        if let Err(e) = packages::register(&mut hooks) {
+            eprintln!("apps: {e}");
+            std::process::exit(2);
+        }
+        if let Some(extra) = app::EXTRA_APPS.get() {
+            extra(&mut hooks);
+        }
+        ferrum_kernel::helper::serve(&hooks, name);
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(THREAD_STACK)

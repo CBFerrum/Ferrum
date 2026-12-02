@@ -174,7 +174,32 @@ With `FERRUM_CLAMAV_ADDR` set, every upload passes through ClamAV before it is s
 `FileKind::keep` included. What it finds is refused, not stored, and audited as `malware_refused`; with the scanner down
 an upload fails `503` until it is back; a file past the scanner's limit is stored marked `unscanned`
 ([docs/operations.md](../operations.md), *Malware scanning*). An app shows the refusal to the person as it comes; it does
-not retry it on its own.
+not retry it on its own. The refusal is `Error::Refused { code: "malware_found" }`: tell it from an unreadable input (so that a
+mail with one infected attachment can keep the rest).
+
+Rescans may later hold a stored file back (`infected`): every read of it (`read_file`, `file_info`, `copy_file`,
+`read_file_to`, `FileKind::info` and `read`, a site's `SiteResponse::file`) answers `Error::Refused { code: "quarantined"
+}` to whoever may read its record, and not found to anyone else. An app shows it as it comes; an administrator deletes or
+releases the file.
+
+## Large files, office files and untrusted parsers
+
+- `Kernel::read_file_to(ctx, id, &mut writer)` writes a stored file out in 8 MiB pieces (access and quarantine as
+  `file_info`); `Kernel::keep_file_from(ctx, attach_to, name, type, path, derived_from)` keeps a file of any size from a
+  path in pieces while hashing it, counted against the quota. `derived_from`: the source's scan state for a file the app
+  made from a stored one (not scanned again); `None` scans it as an upload.
+- `Kernel::convert_to_pdf(name, bytes)`: an office file as a PDF through the renderer (`FERRUM_PDF_URL`,
+  `/forms/libreoffice/convert`), up to a minute, never inside a transaction; `Unavailable` without a renderer, `Invalid`
+  for a file it cannot convert.
+- A parser of untrusted bytes runs as a **helper**: declared in the app's registration
+  (`hooks.add_helper("<app>.<what>", f)`, `f(input, args) -> Result<Vec<u8>, String>`) and run with
+  `Kernel::run_helper(name, args, input, Limits { memory_mb, cpu_secs, wall_secs, max_output })` in a process of its own
+  (the server's program, `__helper <name>`, no environment, memory, CPU, open-file and no-write limits, killed at its wall
+  time; at most `FERRUM_HELPERS`, default 2, at once per replica). A refusal, a crash or a limit passed is `Invalid`, never
+  a crash of the server. Never inside a transaction.
+- `Kernel::shared()` gives the kernel owned (`Arc`), for what must be `'static` (a WebDAV file system).
+- `ferrum_record_held(tenant, entity, record)` (SQL, stable): whether a legal hold is in force on a record, for an app's
+  own `where` clauses (purges and pruning keep what is held).
 
 ## What never to do
 
@@ -190,8 +215,7 @@ not retry it on its own.
 
 ## Not built yet
 
-From [docs/plan/stateless.md](../plan/stateless.md), *D6, other programs' stores*: the seam has no streamed write for
-apps (`store_file` and `keep` take the whole file), and nothing adopts an object another program wrote into the store as
+From [docs/plan/stateless.md](../plan/stateless.md), *D6, other programs' stores*: nothing adopts an object another program wrote into the store as
 a file (meeting recordings by LiveKit Egress need it; Comms keeps a location string until then). The store's lifecycle
 rule taking effect, IRSA and workload identity in a real cloud were not proved here.
 
