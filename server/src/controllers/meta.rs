@@ -51,6 +51,8 @@ async fn index(Auth(ctx): Auth, State(app): State<AppContext>) -> ApiResult<Resp
         "modules": modules,
         "entities": entities,
         "warnings": if ctx.is_admin { json!(ctx.schema.warnings) } else { json!([]) },
+        // Whether AI assistants connect here as agents (A2-A3): what the Account page offers them by.
+        "agents": {"open": st.kernel.agents_open(ctx.tenant).await?},
     }))
     .into_response())
 }

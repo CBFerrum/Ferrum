@@ -169,7 +169,16 @@ async fn oauth_code(k: &Kernel, ctx: &ferrum_kernel::Ctx) -> (String, String, St
     let client = k.oauth_register(Some("it".into()), vec!["http://127.0.0.1:9/cb".into()]).await.unwrap();
     let verifier = "v".repeat(50);
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()));
-    let code = k.oauth_issue_code(ctx, &client.id, "http://127.0.0.1:9/cb", &challenge, "S256").await.unwrap();
+    // An OAuth client is a member's agent now (A2-A3 F2), connected at their screen.
+    let entry = Arc::new(ferrum_kernel::zones::Entry {
+        zones: Default::default(),
+        placed: ferrum_kernel::zones::Placed::Nowhere,
+        address: "10.1.2.3".into(),
+        credential: ferrum_kernel::zones::Credential::Cookie,
+    });
+    let screen = k.request_ctx_as(ctx.tenant, ctx.user, None, "it".into(), &entry, true).await.unwrap();
+    let choice = ferrum_kernel::agent::Choice::New { name: format!("it {}", client.id), reach: ferrum_kernel::agent::Reach::All };
+    let code = k.oauth_issue_code_for(&screen, &client.id, "http://127.0.0.1:9/cb", &challenge, "S256", &choice).await.unwrap();
     (client.id, code, verifier)
 }
 
@@ -300,7 +309,8 @@ async fn scenario() {
         if kind == "admin" {
             h.scim = Some(k.create_api_key(&admin, id, "scim", None, Some("scim")).await.unwrap().1);
         }
-        if kind != "service" {
+        // An OAuth client is a member's agent: portal people and guests connect none.
+        if kind == "member" || kind == "admin" {
             let (status, token) = redeem(&open, STAFF_HOST, "203.0.113.99", &oauth_code(&k, &me).await).await;
             assert_eq!(status, StatusCode::OK, "{kind}: an OAuth token without zones: {token}");
             h.oauth = token["access_token"].as_str().map(str::to_string);
@@ -358,7 +368,9 @@ async fn scenario() {
                     if path == "/mcp" && name == "cookie" {
                         assert_eq!(status, StatusCode::UNAUTHORIZED, "{how}: {kind}'s cookie is never taken at /mcp: {answer}");
                     } else if staff {
-                        assert!(refused_by_zone(status, &answer), "{how}: {kind}'s {name} on {path}: {status} {answer}");
+                        // The OAuth credential is the member's agent's (A2-A3 F3): off its routes it is refused before the zone is asked.
+                        let agents_only = name == "oauth" && status == StatusCode::FORBIDDEN && answer.contains("an agent's credential works only");
+                        assert!(refused_by_zone(status, &answer) || agents_only, "{how}: {kind}'s {name} on {path}: {status} {answer}");
                     } else {
                         assert_eq!(
                             status,
@@ -478,8 +490,20 @@ async fn scenario() {
     assert_eq!(refresh(&walled, host, ip, &code.0, &staff_refresh).await, unknown, "again: no reuse detection, nothing revoked");
     let (status, rotated) = refresh(&open, STAFF_HOST, "10.1.2.3", &code.0, &staff_refresh).await;
     assert_eq!(status, StatusCode::OK, "it still works where staff are admitted: {rotated}");
+    // An outside person connects no AI assistant at all: an agent is a member's (A2-A3).
     let portal_ctx = k.load_ctx(acme, people[1].2, None, "it".into()).await.unwrap();
-    assert_eq!(redeem(&walled, host, ip, &oauth_code(&k, &portal_ctx).await).await.0, StatusCode::OK);
+    let portal_screen = {
+        let entry = Arc::new(ferrum_kernel::zones::Entry {
+            zones: Default::default(),
+            placed: ferrum_kernel::zones::Placed::Nowhere,
+            address: "10.1.2.3".into(),
+            credential: ferrum_kernel::zones::Credential::Cookie,
+        });
+        k.request_ctx_as(portal_ctx.tenant, portal_ctx.user, None, "it".into(), &entry, true).await.unwrap()
+    };
+    let client = k.oauth_register(Some("it".into()), vec!["http://127.0.0.1:9/cb".into()]).await.unwrap();
+    let choice = ferrum_kernel::agent::Choice::New { name: "theirs".into(), reach: ferrum_kernel::agent::Reach::Read };
+    assert!(k.oauth_issue_code_for(&portal_screen, &client.id, "http://127.0.0.1:9/cb", &"c".repeat(43), "S256", &choice).await.is_err());
     // The sign-in page for staff is the plain page, the portal's is not.
     assert!(plain_page(
         call(&walled, Method::GET, host, "/login", ip, Cred::None, None).await.0,

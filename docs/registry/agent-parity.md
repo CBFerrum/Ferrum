@@ -220,6 +220,7 @@ Actions without a contract allowed: 595
 | `intelligence:src/site.rs` | POST | `"ask"` | `ask` | debt |
 | `intelligence:src/site.rs` | POST | `"feedback"` | `body` | operation: *.create |
 | `intelligence:src/site.rs` | POST | `path` | `trim_start_matches` | operation: *.accept |
+| `itsm:src/discovery.rs` | POST | `if (req.method.as_str(), req.path.trim_matches('/')) != ("POST", "discovery") {` | `?` | protocol: ITSM discovery, scanners and inventories reporting with a key |
 | `live:src/site.rs` | POST | `["broadcasts", id, rest @ ..]` | `session::watch` | debt |
 | `lms:src/lti.rs` | POST | `["scores"]` | `record_score` | protocol: LTI |
 | `lms:src/site.rs` | POST | `["lti", "token"]` | `lti::token` | protocol: LTI |

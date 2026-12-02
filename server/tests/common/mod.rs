@@ -25,3 +25,20 @@ pub async fn open_vault(db: &ferrum_kernel::Db, url: &str) {
     };
     ferrum_kernel::vault::open(db, opener, false).await.expect("the vault opens");
 }
+
+/// An agent of `owner`'s holding `grants` (`{"entities": {"*": ["read"]}}`), made at their screen, and a key of it: MCP
+/// and the agents' routes take only an agent's credential (A2-A3 2.10).
+#[allow(dead_code)]
+pub async fn agent_key(k: &ferrum_kernel::Kernel, owner: &ferrum_kernel::Ctx, grants: serde_json::Value) -> String {
+    let entry = std::sync::Arc::new(ferrum_kernel::zones::Entry {
+        zones: Default::default(),
+        placed: ferrum_kernel::zones::Placed::Nowhere,
+        address: "10.1.2.3".into(),
+        credential: ferrum_kernel::zones::Credential::Cookie,
+    });
+    let screen = k.request_ctx_as(owner.tenant, owner.user, None, "it".into(), &entry, true).await.expect("the owner at a screen");
+    let name = format!("Agent {}", &uuid::Uuid::now_v7().simple().to_string()[20..]);
+    let made = k.create_agent(&screen, &serde_json::json!({"name": name, "grants": grants})).await.expect("an agent");
+    let agent: uuid::Uuid = made["id"].as_str().and_then(|s| s.parse().ok()).expect("its id");
+    k.create_agent_key(&screen, agent, "test", None).await.expect("its key").1
+}

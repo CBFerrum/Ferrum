@@ -8,6 +8,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::Rng;
 use sha2::{Digest, Sha256};
+use sqlx::AssertSqlSafe;
 use uuid::Uuid;
 
 pub const SCOPE: &str = "ferrum";
@@ -31,7 +32,14 @@ pub struct Grant {
     pub token_version: i32,
     pub scope: String,
     pub refresh_token: String,
+    /// The agent a third-party client's grant is bound to (A2-A3 F2); none for an app's own page.
+    pub agent: Option<Uuid>,
 }
+
+/// Whether a grant's agent (none: an app's own page) still stands: not revoked, not past its expiry. Asked in the same
+/// statement that reads the code or the token.
+const AGENT_STANDS: &str = "(x.agent_id is null or exists (select 1 from agent a where a.tenant_id = x.tenant_id and a.id = x.agent_id \
+     and a.state <> 'revoked' and (a.expires_at is null or a.expires_at > now())))";
 
 pub(crate) fn random_secret(prefix: &str) -> String {
     let mut bytes = [0u8; 32];
@@ -90,6 +98,27 @@ pub fn redirect_matches(registered: &[String], given: &str) -> bool {
     })
 }
 
+/// A one-time code for `client_id` in `tx`, `agent` the agent it is bound to (a third-party client's).
+async fn insert_code(tx: &mut crate::Tx, ctx: &Ctx, client_id: &str, redirect_uri: &str, challenge: &str, agent: Option<Uuid>) -> Result<String> {
+    let code = random_secret("");
+    sqlx::query(
+        "insert into oauth_code (code_hash, client_id, tenant_id, user_id, redirect_uri, code_challenge, scope, expires_at, agent_id) \
+         values ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8), $9)",
+    )
+    .bind(hash(&code))
+    .bind(client_id)
+    .bind(ctx.tenant)
+    .bind(ctx.user)
+    .bind(redirect_uri)
+    .bind(challenge)
+    .bind(SCOPE)
+    .bind(CODE_TTL_SECS as f64)
+    .bind(agent)
+    .execute(&mut **tx)
+    .await?;
+    Ok(code)
+}
+
 impl Kernel {
     pub async fn oauth_register(&self, name: Option<String>, redirect_uris: Vec<String>) -> Result<OAuthClient> {
         if redirect_uris.is_empty() || redirect_uris.len() > 10 {
@@ -142,8 +171,46 @@ impl Kernel {
         Ok(OAuthClient { id, name, redirect_uris })
     }
 
-    /// The signed-in user approved `client_id`: a one-time code for the token endpoint.
+    /// The signed-in user approved app page `client_id` (`app:{app}:{workspace}`): a one-time code for the token
+    /// endpoint. Any other client is an AI assistant's, which connects as an agent ([`Kernel::oauth_issue_code_for`]).
     pub async fn oauth_issue_code(&self, ctx: &Ctx, client_id: &str, redirect_uri: &str, challenge: &str, method: &str) -> Result<String> {
+        if !client_id.starts_with("app:") {
+            return Err(Error::invalid("an AI assistant connects through the consent page, as an agent"));
+        }
+        let client = self.code_client(client_id, redirect_uri, challenge, method).await?;
+        let mut tx = self.db.system_tx().await?;
+        let code = insert_code(&mut tx, ctx, &client.id, redirect_uri, challenge, None).await?;
+        tx.commit().await?;
+        Ok(code)
+    }
+
+    /// The consent page's answer for third-party client `client_id` (A2-A3 F2), by the person at their screen: in one
+    /// transaction, the agent they chose made or brought up to date ([`crate::agent::Choice`]) and a one-time code bound
+    /// to it. Refused while the build refuses agents.
+    pub async fn oauth_issue_code_for(
+        &self,
+        ctx: &Ctx,
+        client_id: &str,
+        redirect_uri: &str,
+        challenge: &str,
+        method: &str,
+        choice: &crate::agent::Choice,
+    ) -> Result<String> {
+        self.agents_admitted()?;
+        ctx.person_only("connecting an AI assistant")?;
+        if client_id.starts_with("app:") {
+            return Err(Error::invalid("an app's own page is no agent"));
+        }
+        let client = self.code_client(client_id, redirect_uri, challenge, method).await?;
+        let mut tx = self.db.system_tenant_tx(ctx.tenant).await?;
+        let agent = self.connect(&mut tx, ctx, &client, redirect_uri, choice).await?;
+        let code = insert_code(&mut tx, ctx, &client.id, redirect_uri, challenge, Some(agent)).await?;
+        tx.commit().await?;
+        Ok(code)
+    }
+
+    /// Client `client_id`, when a code may be issued for it to `redirect_uri` with this challenge.
+    async fn code_client(&self, client_id: &str, redirect_uri: &str, challenge: &str, method: &str) -> Result<OAuthClient> {
         if method != "S256" {
             return Err(Error::invalid("code_challenge_method must be S256"));
         }
@@ -154,24 +221,7 @@ impl Kernel {
         if !redirect_matches(&client.redirect_uris, redirect_uri) {
             return Err(Error::invalid("redirect_uri is not registered for this client"));
         }
-        let code = random_secret("");
-        let mut tx = self.db.system_tx().await?;
-        sqlx::query(
-            "insert into oauth_code (code_hash, client_id, tenant_id, user_id, redirect_uri, code_challenge, scope, expires_at) \
-             values ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8))",
-        )
-        .bind(hash(&code))
-        .bind(client_id)
-        .bind(ctx.tenant)
-        .bind(ctx.user)
-        .bind(redirect_uri)
-        .bind(challenge)
-        .bind(SCOPE)
-        .bind(CODE_TTL_SECS as f64)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(code)
+        Ok(client)
     }
 
     /// Exchanges a code (once) for a grant, checking client, redirect URI, expiry and PKCE.
@@ -191,10 +241,12 @@ impl Kernel {
     ) -> Result<Grant> {
         let from = from.into();
         let mut tx = self.db.system_tx().await?;
-        let row: Option<(String, Uuid, Uuid, String, String, String, bool, bool, Option<String>)> = sqlx::query_as(
-            "select c.client_id, c.tenant_id, c.user_id, c.redirect_uri, c.code_challenge, c.scope, c.expires_at < now(), c.used_at is not null, u.kind \
-             from oauth_code c left join app_user u on u.tenant_id = c.tenant_id and u.id = c.user_id where c.code_hash = $1 for update of c",
-        )
+        #[allow(clippy::type_complexity)]
+        let row: Option<(String, Uuid, Uuid, String, String, String, bool, bool, Option<String>, Option<Uuid>, bool)> = sqlx::query_as(AssertSqlSafe(format!(
+            "select x.client_id, x.tenant_id, x.user_id, x.redirect_uri, x.code_challenge, x.scope, x.expires_at < now(), x.used_at is not null, u.kind, \
+                    x.agent_id, {AGENT_STANDS} \
+             from oauth_code x left join app_user u on u.tenant_id = x.tenant_id and u.id = x.user_id where x.code_hash = $1 for update of x"
+        )))
         .bind(hash(code))
         .fetch_optional(&mut *tx)
         .await?;
@@ -205,7 +257,7 @@ impl Kernel {
             None => false,
         };
         let row = row.filter(|_| !refused);
-        let (cid, tenant, user, redirect, challenge, scope, expired, used, _) = row.ok_or_else(invalid)?;
+        let (cid, tenant, user, redirect, challenge, scope, expired, used, _, agent, stands) = row.ok_or_else(invalid)?;
         if used {
             // A replayed code means it leaked: revoke what it produced.
             sqlx::query("update oauth_refresh set revoked_at = now() where client_id = $1 and tenant_id = $2 and user_id = $3 and revoked_at is null")
@@ -217,11 +269,12 @@ impl Kernel {
             tx.commit().await?;
             return Err(invalid());
         }
-        if cid != client_id || redirect != redirect_uri || expired || !pkce_matches(verifier, &challenge) {
+        // An agent revoked or expired since the consent: no token (a paused one gets its tokens, every use refused).
+        if cid != client_id || redirect != redirect_uri || expired || !stands || !pkce_matches(verifier, &challenge) {
             return Err(invalid());
         }
         sqlx::query("update oauth_code set used_at = now() where code_hash = $1").bind(hash(code)).execute(&mut *tx).await?;
-        let grant = self.new_refresh(&mut tx, client_id, tenant, user, &scope).await?;
+        let grant = self.new_refresh(&mut tx, client_id, tenant, user, &scope, agent).await?;
         tx.commit().await?;
         Ok(grant)
     }
@@ -238,12 +291,13 @@ impl Kernel {
     pub async fn oauth_refresh_at(&self, client_id: &str, refresh_token: &str, from: impl Into<crate::gate::Arrival>) -> Result<Grant> {
         let from = from.into();
         let mut tx = self.db.system_tx().await?;
-        let row: Option<(String, Uuid, Uuid, String, bool, bool, bool, Option<String>)> = sqlx::query_as(
-            "select r.client_id, r.tenant_id, r.user_id, r.scope, r.expires_at < now(), r.revoked_at is not null, \
-                    u.token_version is distinct from r.token_version, u.kind \
-               from oauth_refresh r left join app_user u on u.tenant_id = r.tenant_id and u.id = r.user_id \
-              where r.token_hash = $1 for update of r",
-        )
+        #[allow(clippy::type_complexity)]
+        let row: Option<(String, Uuid, Uuid, String, bool, bool, bool, Option<String>, Option<Uuid>, bool)> = sqlx::query_as(AssertSqlSafe(format!(
+            "select x.client_id, x.tenant_id, x.user_id, x.scope, x.expires_at < now(), x.revoked_at is not null, \
+                    u.token_version is distinct from x.token_version, u.kind, x.agent_id, {AGENT_STANDS} \
+               from oauth_refresh x left join app_user u on u.tenant_id = x.tenant_id and u.id = x.user_id \
+              where x.token_hash = $1 for update of x"
+        )))
         .bind(hash(refresh_token))
         .fetch_optional(&mut *tx)
         .await?;
@@ -253,11 +307,12 @@ impl Kernel {
             None => false,
         };
         let row = row.filter(|_| !refused);
-        let (cid, tenant, user, scope, expired, revoked, ended, _) = row.ok_or_else(invalid)?;
+        let (cid, tenant, user, scope, expired, revoked, ended, _, agent, stands) = row.ok_or_else(invalid)?;
         if cid != client_id {
             return Err(invalid());
         }
-        if revoked || ended {
+        // Its agent revoked or expired: the whole family goes, as for a reused token.
+        if revoked || ended || !stands {
             sqlx::query("update oauth_refresh set revoked_at = now() where client_id = $1 and tenant_id = $2 and user_id = $3 and revoked_at is null")
                 .bind(&cid)
                 .bind(tenant)
@@ -271,12 +326,12 @@ impl Kernel {
             return Err(invalid());
         }
         sqlx::query("update oauth_refresh set revoked_at = now() where token_hash = $1").bind(hash(refresh_token)).execute(&mut *tx).await?;
-        let grant = self.new_refresh(&mut tx, client_id, tenant, user, &scope).await?;
+        let grant = self.new_refresh(&mut tx, client_id, tenant, user, &scope, agent).await?;
         tx.commit().await?;
         Ok(grant)
     }
 
-    async fn new_refresh(&self, tx: &mut crate::Tx, client_id: &str, tenant: Uuid, user: Uuid, scope: &str) -> Result<Grant> {
+    async fn new_refresh(&self, tx: &mut crate::Tx, client_id: &str, tenant: Uuid, user: Uuid, scope: &str, agent: Option<Uuid>) -> Result<Grant> {
         let token_version: Option<i32> = sqlx::query_scalar(
             "select u.token_version from app_user u join tenant t on t.id = u.tenant_id \
              where u.tenant_id = $1 and u.id = $2 and u.is_active and t.status = 'active'",
@@ -288,8 +343,8 @@ impl Kernel {
         let token_version = token_version.ok_or_else(|| Error::Invalid("invalid_grant".into()))?;
         let refresh_token = random_secret("fr_");
         sqlx::query(
-            "insert into oauth_refresh (token_hash, client_id, tenant_id, user_id, scope, expires_at, token_version) \
-             values ($1, $2, $3, $4, $5, now() + make_interval(days => $6), $7)",
+            "insert into oauth_refresh (token_hash, client_id, tenant_id, user_id, scope, expires_at, token_version, agent_id) \
+             values ($1, $2, $3, $4, $5, now() + make_interval(days => $6), $7, $8)",
         )
         .bind(hash(&refresh_token))
         .bind(client_id)
@@ -298,10 +353,11 @@ impl Kernel {
         .bind(scope)
         .bind(REFRESH_TTL_DAYS as i32)
         .bind(token_version)
+        .bind(agent)
         .execute(&mut **tx)
         .await?;
         sqlx::query("update oauth_client set last_used_at = now() where id = $1").bind(client_id).execute(&mut **tx).await?;
-        Ok(Grant { tenant, user, token_version, scope: scope.to_string(), refresh_token })
+        Ok(Grant { tenant, user, token_version, scope: scope.to_string(), refresh_token, agent })
     }
 
     /// RFC 7009: revoking an unknown token is not an error.

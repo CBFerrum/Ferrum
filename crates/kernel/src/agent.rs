@@ -489,6 +489,53 @@ fn taken(e: Error, name: &str) -> Error {
     }
 }
 
+/// The two reaches the consent page offers (F2): reading, or reading and changing (never exporting, importing or a field
+/// group, which only the console grants).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    Read,
+    All,
+}
+
+impl Reach {
+    pub fn parse(s: &str) -> Option<Reach> {
+        match s {
+            "read" => Some(Reach::Read),
+            "all" => Some(Reach::All),
+            _ => None,
+        }
+    }
+
+    fn grants(self) -> Grants {
+        let verbs: &[&str] = match self {
+            Reach::Read => &["read"],
+            Reach::All => &["read", "write", "create", "delete", "submit", "cancel"],
+        };
+        Grants { entities: BTreeMap::from([("*".into(), verbs.iter().map(|v| v.to_string()).collect())]), operations: vec![] }
+    }
+}
+
+/// What a person chose on the consent page (F2).
+#[derive(Debug, Clone)]
+pub enum Choice {
+    /// A new agent of theirs, so named, with this reach.
+    New { name: String, reach: Reach },
+    /// One of their live agents bound to the client: its grants kept (`None`) or replaced by a reach.
+    Existing { id: Uuid, reach: Option<Reach> },
+}
+
+/// What the consent page may offer (F2).
+#[derive(Debug, Clone)]
+pub enum Offer {
+    /// The build refuses agents: connecting is not available yet, and nothing is offered.
+    Closed,
+    /// The workspace has agents off.
+    Off,
+    /// The person's live agents bound to the client (id, name, grants, the return address it was connected with), and
+    /// whether they may make a new one.
+    Open { agents: Vec<(Uuid, String, Value, Option<String>)>, may_make: bool },
+}
+
 impl Kernel {
     /// Whether this kernel lets agents in at all: refused (403 `agents_closed`) in a build without `agents-preview`
     /// (until AG-9), or once [`Kernel::close_agents`] shut them out. Nobody makes an agent or a key, and no agent's
@@ -509,6 +556,22 @@ impl Kernel {
         self.agents_admitted()?;
         ctx.person_only("making an agent")?;
         let n: New = serde_json::from_value(input.clone()).map_err(|e| Error::invalid(e.to_string()))?;
+        admins_only(ctx, n.data_policy.is_some(), "an agent's data policy")?;
+        admins_only(ctx, n.approver_role.is_some(), "an agent's approver")?;
+        admins_only(ctx, n.oauth_client.is_some(), "binding an OAuth client")?;
+        if let Some(client) = &n.oauth_client {
+            client_known(self, client).await?;
+        }
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let (id, ws) = self.make(&mut tx, ctx, n, None).await?;
+        let out = detail(self, &mut tx, ctx, &ws, id).await?;
+        tx.commit().await?;
+        Ok(out)
+    }
+
+    /// An agent made in `tx` from `n` as `ctx` may make it (F1; the fields only an administrator sets are checked by the
+    /// caller), `redirect` the return address it is connected with: its id, and the workspace's setting it was made under.
+    async fn make(&self, tx: &mut Tx, ctx: &Ctx, n: New, redirect: Option<&str>) -> Result<(Uuid, Settings)> {
         let owner = n.owner.unwrap_or(ctx.user);
         if owner != ctx.user && !ctx.is_admin {
             return Err(Error::Forbidden("you make agents for yourself only".into()));
@@ -517,13 +580,9 @@ impl Kernel {
         let grants = n.grants.unwrap_or_default();
         check_grants(ctx, &grants)?;
         let limits = n.limits.unwrap_or_default();
-        admins_only(ctx, n.data_policy.is_some(), "an agent's data policy")?;
-        admins_only(ctx, n.approver_role.is_some(), "an agent's approver")?;
-        admins_only(ctx, n.oauth_client.is_some(), "binding an OAuth client")?;
         let networks = crate::auth::key_networks(&n.networks.unwrap_or_default())?;
         let expires_at = future(n.expires_at)?;
-        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
-        let ws = settings(&mut tx, ctx.tenant).await?;
+        let ws = settings(tx, ctx.tenant).await?;
         if !ws.enabled {
             return Err(refused("agents_off", 403, "agents are turned off in this workspace"));
         }
@@ -534,25 +593,22 @@ impl Kernel {
         let classes = n.classes.unwrap_or_default();
         let admin_classes = check_classes(ctx, &ws.classes, &classes, &BTreeMap::new(), &BTreeSet::new())?;
         if let Some(role) = &n.approver_role {
-            role_exists(&mut tx, ctx.tenant, role, "approver_role").await?;
-        }
-        if let Some(client) = &n.oauth_client {
-            client_known(self, client).await?;
+            role_exists(tx, ctx.tenant, role, "approver_role").await?;
         }
         let member: Option<(String, bool)> = sqlx::query_as("select kind, is_active from app_user where tenant_id = $1 and id = $2")
             .bind(ctx.tenant)
             .bind(owner)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?;
         if member != Some(("member".into(), true)) {
             return Err(Error::field("owner", "an agent's owner is an active member of this workspace"));
         }
         // One owner's agents are counted one at a time: the count and the insert hold this lock to the commit.
-        sqlx::query("select pg_advisory_xact_lock(hashtext('ferrum.agent'), hashtext($1::text))").bind(owner).execute(&mut *tx).await?;
+        sqlx::query("select pg_advisory_xact_lock(hashtext('ferrum.agent'), hashtext($1::text))").bind(owner).execute(&mut **tx).await?;
         let live: i64 = sqlx::query_scalar("select count(*) from agent where tenant_id = $1 and owner_id = $2 and state <> 'revoked'")
             .bind(ctx.tenant)
             .bind(owner)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
         if live >= MAX_AGENTS {
             return Err(Error::Conflict(format!("a person has at most {MAX_AGENTS} agents: revoke one first")));
@@ -561,7 +617,7 @@ impl Kernel {
         let admin_classes: Vec<&str> = admin_classes.iter().map(|c| c.as_str()).collect();
         sqlx::query(
             "insert into agent (tenant_id, id, owner_id, name, grants, classes, admin_classes, limits, data_policy, approver_role, networks, \
-             expires_at, oauth_client, created_by) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+             expires_at, oauth_client, oauth_redirect, created_by) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(ctx.tenant)
         .bind(id)
@@ -576,16 +632,118 @@ impl Kernel {
         .bind(&networks)
         .bind(expires_at)
         .bind(&n.oauth_client)
+        .bind(redirect)
         .bind(ctx.user)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(|e| taken(e.into(), &name))?;
         let made = json!({"name": name, "owner": owner, "grants": grants, "classes": classes, "limits": limits, "networks": networks,
                           "expires_at": expires_at, "approver_role": n.approver_role, "oauth_client": n.oauth_client});
-        crate::audit::record_admin(&mut tx, ctx, "Agent", id, "create", Some(1), made).await?;
-        let out = detail(self, &mut tx, ctx, &ws, id).await?;
+        crate::audit::record_admin(tx, ctx, "Agent", id, "create", Some(1), made).await?;
+        Ok((id, ws))
+    }
+
+    /// The consent page's answer for OAuth client `client` returning to `redirect` (F2), in `tx`: a new agent of the
+    /// person's bound to the client, or one of their live agents bound to it, its grants kept or replaced by the reach
+    /// they chose there and its return address updated. Never from anything but the page's form; never while the build
+    /// is closed or agents are off. The agent the code is bound to.
+    pub(crate) async fn connect(&self, tx: &mut Tx, ctx: &Ctx, client: &crate::oauth::OAuthClient, redirect: &str, choice: &Choice) -> Result<Uuid> {
+        self.agents_admitted()?;
+        ctx.person_only("connecting an AI assistant")?;
+        // The agent, and the grants a reach chosen for one already made replaced (its line says so).
+        let (id, grants) = match choice {
+            Choice::New { name, reach } => {
+                let n = New {
+                    name: name.clone(),
+                    owner: None,
+                    grants: Some(reach.grants()),
+                    classes: None,
+                    limits: None,
+                    data_policy: None,
+                    networks: None,
+                    expires_at: None,
+                    approver_role: None,
+                    oauth_client: Some(client.id.clone()),
+                };
+                (self.make(tx, ctx, n, Some(redirect)).await?.0, None)
+            }
+            Choice::Existing { id, reach } => {
+                let row = locked(tx, ctx, *id).await?;
+                let live = row.state != "revoked" && row.expires_at.is_none_or(|at| at > Utc::now());
+                let theirs = row.owner_id == ctx.user && live && row.oauth_client.as_deref() == Some(client.id.as_str());
+                if !theirs {
+                    return Err(Error::Forbidden("that agent is not one of yours connected to this client: choose again".into()));
+                }
+                let ws = settings(tx, ctx.tenant).await?;
+                if !ws.enabled {
+                    return Err(refused("agents_off", 403, "agents are turned off in this workspace"));
+                }
+                // The page narrows an administrator's agent as the console does, never widens it (AG-1-2-fix 1).
+                if let Some(r) = reach
+                    && admins_choice(ctx, &row, &ws)
+                    && !narrower(&r.grants(), &row.grants()?)
+                {
+                    return Err(Error::Forbidden(ADMINS_CHOICE.into()));
+                }
+                let grants = reach.map(|r| json!(r.grants()));
+                sqlx::query(
+                    "update agent set grants = coalesce($3, grants), revision = revision + case when $3 is null then 0 else 1 end, oauth_redirect = $4, \
+                     updated_at = now() where tenant_id = $1 and id = $2",
+                )
+                .bind(ctx.tenant)
+                .bind(id)
+                .bind(&grants)
+                .bind(redirect)
+                .execute(&mut **tx)
+                .await?;
+                (*id, grants)
+            }
+        };
+        crate::audit::record_admin(tx, ctx, "Agent", id, "connect", None, json!({"client": client.id, "redirect": redirect, "grants": grants})).await?;
+        Ok(id)
+    }
+
+    /// What the consent page offers `ctx` for OAuth client `client` (F2): nothing while the build is closed or agents are
+    /// off; their live agents bound to the client, each with its grants and the return address it was connected with;
+    /// and whether they may make a new one.
+    pub async fn consent_offer(&self, ctx: &Ctx, client: &str) -> Result<Offer> {
+        if self.agents_admitted().is_err() {
+            return Ok(Offer::Closed);
+        }
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let ws = settings(&mut tx, ctx.tenant).await?;
+        let bound: Vec<(Uuid, String, Value, Option<String>)> = sqlx::query_as(
+            "select id, name, grants, oauth_redirect from agent where tenant_id = $1 and owner_id = $2 and oauth_client = $3 and state <> 'revoked' \
+               and (expires_at is null or expires_at > now()) order by created_at",
+        )
+        .bind(ctx.tenant)
+        .bind(ctx.user)
+        .bind(client)
+        .fetch_all(&mut *tx)
+        .await?;
+        let member: Option<(String, bool)> = sqlx::query_as("select kind, is_active from app_user where tenant_id = $1 and id = $2")
+            .bind(ctx.tenant)
+            .bind(ctx.user)
+            .fetch_optional(&mut *tx)
+            .await?;
         tx.commit().await?;
-        Ok(out)
+        if !ws.enabled {
+            return Ok(Offer::Off);
+        }
+        let may_make = member == Some(("member".into(), true)) && (ctx.is_admin || ws.members_may_create);
+        Ok(Offer::Open { agents: bound, may_make })
+    }
+
+    /// Whether agents may connect here now (the meta index's `agents.open`): the build lets them in, and the workspace
+    /// has them on.
+    pub async fn agents_open(&self, tenant: Uuid) -> Result<bool> {
+        if self.agents_admitted().is_err() {
+            return Ok(false);
+        }
+        let mut tx = self.db.tenant_tx(tenant).await?;
+        let on = settings(&mut tx, tenant).await?.enabled;
+        tx.commit().await?;
+        Ok(on)
     }
 
     /// Changes an agent (§2.5), at a screen, by its owner or an administrator, each only what §2.2's table lets them,
@@ -602,9 +760,7 @@ impl Kernel {
             return Err(Error::Conflict("this agent changed since it was read: read it again".into()));
         }
         let ws = settings(&mut tx, ctx.tenant).await?;
-        // Where members do not make their own, an agent an administrator made for one is the administrator's choice: its
-        // owner may narrow it, never widen it (AG-1-2-fix 1).
-        let narrow_only = !ctx.is_admin && row.created_by != row.owner_id && !ws.members_may_create;
+        let narrow_only = admins_choice(ctx, &row, &ws);
         admins_only(ctx, c.data_policy.is_some(), "an agent's data policy")?;
         admins_only(ctx, c.approver_role.is_some(), "an agent's approver")?;
         admins_only(ctx, c.oauth_client.is_some(), "binding an OAuth client")?;
@@ -720,7 +876,8 @@ impl Kernel {
             "revoke" => "revoked",
             other => return Err(Error::invalid(format!("{other}: pause, resume or revoke"))),
         };
-        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        // The system's too: an agent's refresh tokens are kept where no workspace reads them.
+        let mut tx = self.db.system_tenant_tx(ctx.tenant).await?;
         let now: Option<String> = sqlx::query_scalar("select state from agent where tenant_id = $1 and id = $2 and (owner_id = $3 or $4)")
             .bind(ctx.tenant)
             .bind(id)
@@ -760,6 +917,11 @@ impl Kernel {
         if changed > 0 {
             if state == "revoked" {
                 sqlx::query("update api_key set revoked_at = now() where tenant_id = $1 and agent_id = $2 and revoked_at is null")
+                    .bind(ctx.tenant)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("update oauth_refresh set revoked_at = now() where tenant_id = $1 and agent_id = $2 and revoked_at is null")
                     .bind(ctx.tenant)
                     .bind(id)
                     .execute(&mut *tx)
@@ -1014,7 +1176,10 @@ impl Kernel {
         if over {
             return Err(Error::TooManyRequests("this agent, or its owner's agents together, made too many calls this minute".into()));
         }
-        as_agent(ctx, &a, &ws)
+        let agent = as_agent(ctx, &a, &ws)?;
+        // Every transaction of this request names the agent, whatever context the code in it acts as (A2-A3 2.4).
+        crate::db::Trace::mark_agent(a.id);
+        Ok(agent)
     }
 
     /// Agents' days past 400, in maintenance; a workspace held or moving keeps them.
@@ -1030,6 +1195,12 @@ impl Kernel {
 
 /// What an owner is told when they try to widen what an administrator chose for their agent.
 const ADMINS_CHOICE: &str = "an administrator chose this for your agent: you may narrow it, pause it or revoke it, never widen it";
+
+/// Whether `ctx` may only narrow agent `row`: where members do not make their own, an agent an administrator made for one
+/// is the administrator's choice (AG-1-2-fix 1), in the console and on the consent page alike.
+fn admins_choice(ctx: &Ctx, row: &Row, ws: &Settings) -> bool {
+    !ctx.is_admin && row.created_by != row.owner_id && !ws.members_may_create
+}
 
 /// The console is a person's: an agent reads none of it (AG-1-2-fix 8).
 fn no_agent(ctx: &Ctx) -> Result<()> {

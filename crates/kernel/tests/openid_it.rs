@@ -564,7 +564,9 @@ async fn scenario() {
     // ── API clients' refresh tokens, as they were: one device signing out leaves them; signing out everywhere ends them ──
     let api = a.oauth_register(Some("it".into()), vec!["http://127.0.0.1:9/cb".into()]).await.unwrap();
     let (api_ctx, api_sid) = signed_in(&a, "acme", "dev@acme.test").await;
-    let c = a.oauth_issue_code(&api_ctx, &api.id, "http://127.0.0.1:9/cb", CHALLENGE, "S256").await.unwrap();
+    // An API client connects as an agent its person chooses at their screen (A2-A3 F2).
+    let choice = ferrum_kernel::agent::Choice::New { name: "it".into(), reach: ferrum_kernel::agent::Reach::Read };
+    let c = a.oauth_issue_code_for(&ferrum_testkit::at_screen(&a, &api_ctx).await, &api.id, "http://127.0.0.1:9/cb", CHALLENGE, "S256", &choice).await.unwrap();
     let g = a.oauth_redeem_code(&api.id, &c, "http://127.0.0.1:9/cb", VERIFIER).await.unwrap();
     a.end_session(acme, api_sid).await.unwrap();
     let g = a.oauth_refresh(&api.id, &g.refresh_token).await.expect("an API client's grant is not the device's session");

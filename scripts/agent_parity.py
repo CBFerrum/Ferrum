@@ -46,8 +46,10 @@ ARM = re.compile(
     r'\(\s*(?P<pre>[^(),"\n]*,\s*)?(?P<m>(?:[a-z_]+\s*@\s*)?\(?\s*"[A-Z]+"(?:\s*\|\s*"[A-Z]+")*\s*\)?)\s*,\s*'
     r"(?P<pat>[^\n]*?)\)\s*(?:if\b[^\n]*?)?=>"
 )
-# Any other test of a write method: `== "POST"`, `"PUT" =>`, `"PUT" |`, `["POST", ...].contains`.
-METHOD_TEST = re.compile(r'==\s*"(?:POST|PUT|PATCH|DELETE)"|"(?:POST|PUT|PATCH|DELETE)"(?:\s*\|\s*"[A-Z]+")*\s*(?:=>|\|)|\[\s*"[A-Z]+"[^\]\n]*\]\s*\.\s*contains')
+# Any other test of a write method: `== "POST"`, `"PUT" =>`, `"PUT" |`, `["POST", ...].contains`, and a tuple compared
+# with one (`!= ("POST", "discovery")`, ITSM's: what follows the test is the route).
+METHOD_TEST = re.compile(r'==\s*"(?:POST|PUT|PATCH|DELETE)"|"(?:POST|PUT|PATCH|DELETE)"(?:\s*\|\s*"[A-Z]+")*\s*(?:=>|\|)|\[\s*"[A-Z]+"[^\]\n]*\]\s*\.\s*contains'
+                         r'|[!=]=\s*\(\s*"(?:POST|PUT|PATCH|DELETE)"')
 CALL = re.compile(r"\b([a-z_][a-z0-9_]*(?:\s*::\s*[a-z_][a-z0-9_]*)*)\s*\(")
 FN = re.compile(r"\bfn\s+([a-z_][a-z0-9_]*)")
 SITE = re.compile(r"\bimpl\s*(?:<[^>]*>\s*)?(?:[\w:]+::)?Site\s+for\s+\w+")

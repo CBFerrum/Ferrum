@@ -352,6 +352,20 @@ pub async fn at_screen(k: &Kernel, ctx: &Ctx) -> Ctx {
         .unwrap_or_else(|e| panic!("{} at a screen: {}", ctx.email, describe(&e)))
 }
 
+/// An agent of `owner`'s holding `grants` (the console's form, `{"entities": {"*": ["read"]}}`), made at their screen, and a
+/// key of it: `(agent, key)`. A test build lets agents in (crates/kernel/src/agent.rs); an agent's request is the agent's
+/// own, never its owner's (A2-A3), so MCP and the agents' routes take only this.
+pub async fn agent_key(k: &Kernel, owner: &Ctx, grants: Value) -> (Uuid, String) {
+    let screen = at_screen(k, owner).await;
+    let made = k
+        .create_agent(&screen, &serde_json::json!({"name": format!("Agent {}", &Uuid::now_v7().simple().to_string()[20..]), "grants": grants}))
+        .await
+        .unwrap_or_else(|e| panic!("{}'s agent: {}", owner.email, describe(&e)));
+    let agent = uid(&made);
+    let (_, key) = k.create_agent_key(&screen, agent, "test", None).await.unwrap_or_else(|e| panic!("{}'s agent's key: {}", owner.email, describe(&e)));
+    (agent, key)
+}
+
 async fn sign_in(k: &Kernel, tenant: Uuid, slug: &str, email: &str) -> Ctx {
     let s = k.login(slug, email, PASSWORD).await.unwrap_or_else(|e| panic!("{email} signs in: {}", describe(&e)));
     k.load_ctx(tenant, s.user, Some(s.token_version), "it".into()).await.unwrap_or_else(|e| panic!("{email}'s context: {}", describe(&e)))

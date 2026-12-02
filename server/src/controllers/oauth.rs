@@ -170,6 +170,15 @@ struct ConsentReq {
     /// The person's answer (the page's form): `allow`, else denied.
     #[serde(default)]
     decision: String,
+    /// The agent an AI assistant connects as (the page's form only, A2-A3 F2): `new`, or one of the person's own.
+    #[serde(default)]
+    agent: String,
+    /// A new agent's name.
+    #[serde(default)]
+    name: String,
+    /// What it may do: `read`, `all`, or `keep` for an agent of theirs.
+    #[serde(default)]
+    reach: String,
 }
 
 impl ConsentReq {
@@ -247,6 +256,119 @@ async fn app_client(st: &crate::state::AppState, ctx: &ferrum_kernel::Ctx, heade
     Ok(Ok(()))
 }
 
+/// The request's own fields, carried by the consent form: never an agent, a name or a reach the address asked for.
+fn hidden_fields(req: &ConsentReq) -> String {
+    [
+        ("client_id", &req.client_id),
+        ("redirect_uri", &req.redirect_uri),
+        ("code_challenge", &req.code_challenge),
+        ("code_challenge_method", &req.code_challenge_method),
+        ("state", &req.state),
+    ]
+    .iter()
+    .map(|(k, v)| format!(r#"<input type="hidden" name="{k}" value="{}">"#, crate::shell::esc(v)))
+    .collect()
+}
+
+/// The agent the consent form chose (F2): from its fields alone.
+fn chosen(req: &ConsentReq) -> Result<ferrum_kernel::agent::Choice, &'static str> {
+    use ferrum_kernel::agent::{Choice, Reach};
+    match req.agent.as_str() {
+        "new" => Ok(Choice::New { name: req.name.clone(), reach: Reach::parse(&req.reach).ok_or("Choose what it may do.")? }),
+        "" => Err("Choose the agent it connects as."),
+        id => Ok(Choice::Existing {
+            id: id.parse().map_err(|_| "Choose the agent it connects as.")?,
+            reach: match req.reach.as_str() {
+                "keep" => None,
+                r => Some(Reach::parse(r).ok_or("Choose what it may do.")?),
+            },
+        }),
+    }
+}
+
+/// The consent page's body for an AI assistant (A2-A3 F2), and its status: nothing to choose while agents are closed
+/// or off, or when the person may not make one and has none for this client; else their agents bound to it and a new
+/// one, each with what it may do. The host shown is the address it returns to, never the name the client gave itself.
+#[allow(clippy::too_many_arguments)]
+fn agent_consent(
+    lang: &str,
+    offer: &ferrum_kernel::agent::Offer,
+    client: &ferrum_kernel::oauth::OAuthClient,
+    person: &str,
+    workspace: &str,
+    host: &str,
+    hidden: &str,
+    problem: Option<&str>,
+) -> (StatusCode, String) {
+    use ferrum_kernel::agent::Offer;
+    let esc = crate::shell::esc;
+    let tr = |s: &str| esc(&crate::shell_words::tr(lang, s));
+    let said = |s: &str| (StatusCode::FORBIDDEN, format!(r#"<p class="ferrum-error" role="alert">{}</p>"#, tr(s)));
+    let (agents, may_make) = match offer {
+        Offer::Closed => return said("Connecting AI assistants is not available yet."),
+        Offer::Off => return said("Agents are turned off in this workspace."),
+        Offer::Open { agents, may_make } => (agents, *may_make),
+    };
+    if agents.is_empty() && !may_make {
+        return said("Your workspace's administrators connect agents.");
+    }
+    let strong = |v: &str| format!("<strong>{}</strong>", esc(v));
+    let intro = crate::shell_words::tr_with(
+        lang,
+        "An AI assistant returning to {host} asks to act for {person} in the {workspace} workspace, as an agent you choose.",
+        &[("host", &strong(host)), ("person", &strong(person)), ("workspace", &strong(workspace))],
+        true,
+    );
+    let mut choices = String::new();
+    for (i, (id, name, grants, redirect)) in agents.iter().enumerate() {
+        let reach: Vec<String> = grants["entities"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .map(|(e, v)| {
+                        format!("{e}: {}", v.as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let back = redirect.as_deref().unwrap_or_default();
+        choices.push_str(&format!(
+            r#"<label><input type="radio" name="agent" value="{id}"{}> {} <span class="ferrum-hint">{}</span></label>"#,
+            if i == 0 { " checked" } else { "" },
+            esc(name),
+            esc(&format!("{} · {back}", reach.join("; ")))
+        ));
+    }
+    if may_make {
+        choices.push_str(&format!(
+            r#"<label><input type="radio" name="agent" value="new"{}> {} <input name="name" value="{}" maxlength="100" aria-label="{}"></label>"#,
+            if agents.is_empty() { " checked" } else { "" },
+            tr("A new agent named"),
+            esc(&client.name),
+            tr("Name")
+        ));
+    }
+    let mut reaches = String::new();
+    if !agents.is_empty() {
+        reaches.push_str(&format!(r#"<label><input type="radio" name="reach" value="keep" checked> {}</label>"#, tr("What it may do now")));
+    }
+    for (value, words) in [("read", "Read what you can read"), ("all", "Read and change what you can change")] {
+        let checked = if agents.is_empty() && value == "read" { " checked" } else { "" };
+        reaches.push_str(&format!(r#"<label><input type="radio" name="reach" value="{value}"{checked}> {}</label>"#, tr(words)));
+    }
+    let problem = problem.map(|p| format!(r#"<p class="ferrum-error" role="alert">{}</p>"#, esc(p))).unwrap_or_default();
+    let body = format!(
+        r#"{problem}<p>{intro}</p><form method="post" action="/oauth/authorize" class="ferrum-consent">{hidden}<fieldset><legend>{}</legend>{choices}</fieldset><fieldset><legend>{}</legend>{reaches}</fieldset><p class="ferrum-hint">{}</p><p class="ferrum-hint">{}</p><button class="ferrum-button ferrum-button-quiet" type="submit" name="decision" value="deny">{}</button><button class="ferrum-button" type="submit" name="decision" value="allow">{}</button></form>"#,
+        tr("Connect it as"),
+        tr("It may"),
+        tr("It never does more than you can and is never an administrator. Pause or revoke it from your account at any time."),
+        crate::shell_words::tr_with(lang, "It will return to {host}.", &[("host", &esc(host))], true),
+        tr("Deny"),
+        tr("Allow"),
+    );
+    (if problem.is_empty() { StatusCode::OK } else { StatusCode::BAD_REQUEST }, body)
+}
+
 /// The consent page: the theme and the sign-in page's look, no scripts, never in a frame.
 fn consent_page(status: StatusCode, body: &str, lang: &str) -> Response {
     use crate::shell::{page_response, theme_hash};
@@ -306,16 +428,7 @@ async fn consent(State(app): State<AppContext>, headers: HeaderMap, uri: Uri, Qu
     let esc = crate::shell::esc;
     let workspace = st.shell.workspace(ctx.tenant).await?;
     let host = req.redirect_uri.split_once("://").map_or(req.redirect_uri.as_str(), |(_, rest)| rest.split(['/', '?']).next().unwrap_or(rest));
-    let hidden: String = [
-        ("client_id", &req.client_id),
-        ("redirect_uri", &req.redirect_uri),
-        ("code_challenge", &req.code_challenge),
-        ("code_challenge_method", &req.code_challenge_method),
-        ("state", &req.state),
-    ]
-    .iter()
-    .map(|(k, v)| format!(r#"<input type="hidden" name="{k}" value="{}">"#, esc(v)))
-    .collect();
+    let hidden = hidden_fields(&req);
     // An installed app's own page asks for no more than the workspace allowed it.
     // The person's language: the page's words in it.
     let lang = st.kernel.language_of(ctx.tenant, Some(ctx.user)).await?.unwrap_or_else(|| "en".to_string());
@@ -337,6 +450,12 @@ async fn consent(State(app): State<AppContext>, headers: HeaderMap, uri: Uri, Qu
     .map(|s| format!("<li>{}</li>", tr(s)))
     .collect();
     let strong = |v: &str| format!("<strong>{}</strong>", esc(v));
+    // An AI assistant connects as an agent the person chooses here, never as them (A2-A3 F2).
+    if !req.client_id.starts_with("app:") {
+        let offer = st.kernel.consent_offer(&ctx, &client.id).await?;
+        let (status, body) = agent_consent(&lang, &offer, &client, &ctx.email, &workspace.name, host, &hidden, None);
+        return Ok(consent_page(status, &body, &lang));
+    }
     let body = format!(
         r#"<p>{}</p><ul>{reach}</ul><p class="ferrum-hint">{}</p><form method="post" action="/oauth/authorize" class="ferrum-consent">{hidden}<button class="ferrum-button ferrum-button-quiet" type="submit" name="decision" value="deny">{}</button><button class="ferrum-button" type="submit" name="decision" value="allow">{}</button></form>"#,
         crate::shell_words::tr_with(
@@ -366,7 +485,26 @@ async fn consent_answer(State(app): State<AppContext>, headers: HeaderMap, Form(
         Ok(c) => c,
         Err(problem) => return Ok(refused(problem)),
     };
-    let to = if req.decision == "allow" {
+    let to = if req.decision == "allow" && !client.id.starts_with("app:") {
+        let issued = match chosen(&req) {
+            Ok(choice) => st.kernel.oauth_issue_code_for(&ctx, &client.id, &req.redirect_uri, &req.code_challenge, &req.code_challenge_method, &choice).await,
+            Err(problem) => Err(Error::Invalid(problem.into())),
+        };
+        match issued {
+            Ok(code) => back_to(&req.redirect_uri, &[("code", &code), ("state", &req.state), ("iss", &base_url(&st, &headers))]),
+            // What could not be done is said, and the page drawn again: nothing goes back to the client.
+            Err(e @ (Error::Forbidden(_) | Error::Invalid(_) | Error::Validation(_) | Error::Conflict(_) | Error::Refused { .. } | Error::NotFound(_))) => {
+                let lang = st.kernel.language_of(ctx.tenant, Some(ctx.user)).await?.unwrap_or_else(|| "en".to_string());
+                let workspace = st.shell.workspace(ctx.tenant).await?;
+                let host = req.redirect_uri.split_once("://").map_or(req.redirect_uri.as_str(), |(_, rest)| rest.split(['/', '?']).next().unwrap_or(rest));
+                let hidden = hidden_fields(&req);
+                let offer = st.kernel.consent_offer(&ctx, &client.id).await?;
+                let (status, body) = agent_consent(&lang, &offer, &client, &ctx.email, &workspace.name, host, &hidden, Some(&e.to_string()));
+                return Ok(consent_page(status, &body, &lang));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    } else if req.decision == "allow" {
         let code = st.kernel.oauth_issue_code(&ctx, &client.id, &req.redirect_uri, &req.code_challenge, &req.code_challenge_method).await?;
         back_to(&req.redirect_uri, &[("code", &code), ("state", &req.state), ("iss", &base_url(&st, &headers))])
     } else {
@@ -491,6 +629,10 @@ fn access_token(sessions: &crate::sessions::Sessions, g: &Grant, client_id: &str
     claims.insert("tv".into(), json!(g.token_version));
     claims.insert("client_id".into(), json!(client_id));
     claims.insert("scope".into(), json!(g.scope));
+    // The agent it is: every request it makes is that agent's (extract.rs), never its owner's.
+    if let Some(agent) = g.agent {
+        claims.insert("agent".into(), json!(agent.to_string()));
+    }
     sessions.sign(ACCESS_TTL_SECS, g.user.to_string(), claims)
 }
 
@@ -525,7 +667,25 @@ pub fn routes() -> Routes {
 
 #[cfg(test)]
 mod tests {
-    use super::back_to;
+    use super::{agent_consent, back_to};
+    use axum::http::StatusCode;
+    use ferrum_kernel::agent::Offer;
+
+    #[test]
+    fn consent_says_not_yet_while_the_build_is_closed() {
+        let client = ferrum_kernel::oauth::OAuthClient { id: "fc_x".into(), name: "Claude".into(), redirect_uris: vec!["https://claude.ai/cb".into()] };
+        let page = |offer: &Offer| agent_consent("en", offer, &client, "asha@acme.test", "Acme", "claude.ai", "<input type=\"hidden\">", None);
+        let (status, body) = page(&Offer::Closed);
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.contains("not available yet") && !body.contains("<form"), "{body}");
+        let (status, body) = page(&Offer::Off);
+        assert!(status == StatusCode::FORBIDDEN && body.contains("turned off") && !body.contains("<form"), "{body}");
+        let (status, body) = page(&Offer::Open { agents: vec![], may_make: false });
+        assert!(status == StatusCode::FORBIDDEN && body.contains("administrators connect agents") && !body.contains("<form"), "{body}");
+        let (status, body) = page(&Offer::Open { agents: vec![], may_make: true });
+        assert!(status == StatusCode::OK && body.contains(r#"value="new" checked"#) && body.contains(r#"value="read" checked"#), "{body}");
+        assert!(body.contains("returning to <strong>claude.ai</strong>"), "the host it returns to, not the name it gave itself: {body}");
+    }
 
     #[test]
     fn answers_go_back_with_their_parameters() {

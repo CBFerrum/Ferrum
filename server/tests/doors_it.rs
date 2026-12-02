@@ -272,31 +272,67 @@ async fn scenario() {
     assert!(status == StatusCode::OK && sandboxed(&h), "another workspace's route where callbacks come: {status} {h:?}");
     assert_eq!(answer(get(&r, ACME, "/api/site/other/doors/page", None).await), nobody, "acme's own other host");
 
-    // ── An AI client at /mcp ──
-    // Its provider gets what it reads, so the workspace's policy for the assistant is its: what may not go to a
-    // provider (the payroll field group, here) is not read, and where the assistant is off the door is shut.
+    // ── An agent at /mcp (A2-A3 2.10) ──
+    // MCP is for agents: a person's own key is refused. What an agent reads is held to its own data policy (the payroll
+    // field group, here, unless its policy lets it go), and the assistant turned off does not shut it; the workspace's
+    // agents switch does.
     let pat = k.insert(&admin, "DoorsEmployee", json!({"full_name": "Pat Doe", "salary": "SALARY-123456"}).as_object().cloned().unwrap()).await.unwrap();
     let get_record =
         json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_record", "arguments": {"entity": "DoorsEmployee", "id": pat["id"]}}});
-    let mcp = |policy: Value| {
-        let (k, r, admin, key, get_record) = (k.clone(), r.clone(), admin.clone(), key.clone(), get_record.clone());
+    let persons = format!("Bearer {key}");
+    let (status, h, body) = mcp_post(&r, &[("authorization", &persons), ("mcp-protocol-version", "2025-11-25")], get_record.to_string()).await;
+    assert!(
+        status == StatusCode::UNAUTHORIZED && body.contains("MCP is for agents") && !said(&h, "www-authenticate").is_empty(),
+        "a person's key: {status} {body}"
+    );
+    let agent_key = common::agent_key(&k, &admin, json!({"entities": {"*": ["read", "read field group payroll"]}})).await;
+    let agent_id: uuid::Uuid = {
+        let mut tx = k.db.system_tx().await.unwrap();
+        let id = sqlx::query_scalar("select agent_id from api_key where tenant_id = $1 and agent_id is not null")
+            .bind(admin.tenant)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        id
+    };
+    let screen = {
+        let entry = Arc::new(ferrum_kernel::zones::Entry {
+            zones: Default::default(),
+            placed: ferrum_kernel::zones::Placed::Nowhere,
+            address: "10.1.2.3".into(),
+            credential: ferrum_kernel::zones::Credential::Cookie,
+        });
+        k.request_ctx_as(admin.tenant, admin.user, None, "it".into(), &entry, true).await.unwrap()
+    };
+    let mcp = |change: Option<Value>| {
+        let (k, r, screen, agent_key, get_record) = (k.clone(), r.clone(), screen.clone(), agent_key.clone(), get_record.clone());
         async move {
-            k.update_tenant_settings(&admin, policy.as_object().unwrap()).await.unwrap();
-            let bearer = format!("Bearer {key}");
+            if let Some(change) = change {
+                let revision = k.agent(&screen, agent_id).await.unwrap()["revision"].clone();
+                let mut change = change.as_object().cloned().unwrap();
+                change.insert("revision".into(), revision);
+                k.update_agent(&screen, agent_id, &Value::Object(change)).await.unwrap();
+            }
+            let bearer = format!("Bearer {agent_key}");
             let (status, _, body) = mcp_post(&r, &[("authorization", &bearer), ("mcp-protocol-version", "2025-11-25")], get_record.to_string()).await;
             (status, body)
         }
     };
-    let (status, body) = mcp(json!({"assistant_egress": {"groups": [], "entities": []}})).await;
+    let (status, body) = mcp(None).await;
     assert!(status == StatusCode::OK && body.contains("Pat Doe"), "{status} {body}");
-    assert!(!body.contains("SALARY-123456"), "payroll is withheld from AI providers: {body}");
-    let (status, body) = mcp(json!({"assistant_egress": {"groups": ["payroll"], "entities": []}})).await;
-    assert!(status == StatusCode::OK && body.contains("SALARY-123456"), "and goes where the workspace lets it: {status} {body}");
-    let (status, body) = mcp(json!({"assistant": false})).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "the assistant turned off: {body}");
-    k.update_tenant_settings(&admin, json!({"assistant": true}).as_object().unwrap()).await.unwrap();
+    assert!(!body.contains("SALARY-123456"), "payroll is withheld unless its data policy lets it go: {body}");
+    let (status, body) = mcp(Some(json!({"data_policy": {"groups": ["payroll"], "entities": []}}))).await;
+    assert!(status == StatusCode::OK && body.contains("SALARY-123456"), "and goes where its data policy lets it: {status} {body}");
+    k.update_tenant_settings(&screen, json!({"assistant": false}).as_object().unwrap()).await.unwrap();
+    let (status, body) = mcp(None).await;
+    assert!(status == StatusCode::OK && body.contains("Pat Doe"), "the assistant turned off does not shut it: {status} {body}");
+    k.update_tenant_settings(&screen, json!({"assistant": true, "agents": {"enabled": false}}).as_object().unwrap()).await.unwrap();
+    let (status, body) = mcp(None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "agents turned off: {body}");
+    k.update_tenant_settings(&screen, json!({"agents": {"enabled": true}}).as_object().unwrap()).await.unwrap();
     // An agent is a program: a bearer credential only, never the browser's cookie, and no page of another origin.
-    let bearer = format!("Bearer {key}");
+    let bearer = format!("Bearer {agent_key}");
     let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
     let legacy: &[(&str, &str)] = &[("authorization", &bearer), ("mcp-protocol-version", "2025-11-25")];
     let challenged =

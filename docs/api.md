@@ -2295,13 +2295,13 @@ most 1 MiB; an array is refused (`400`, -32600). Revisions served, newest first:
 * Any other version (2025-03-26 and 2024-11-05 included) → `400` with -32022 and `data: {supported, requested}`; no
   header outside a legacy `initialize` → `400` with -32020.
 
-Credential: `Authorization: Bearer` only (session token, API key or OAuth access token); the browser's session cookie
-is refused, and a request whose `Origin` is not this host gets `403`. 401 carries `WWW-Authenticate`. A client reads under the workspace's policy for the assistant ([operations](operations.md#the-assistant)):
-`403` where the workspace turned the assistant off (`assistant: false`), and what `assistant_egress` does not let go to
-an AI provider (internal entities, fields in a permission group, secrets) is left out of every tool's answer. For an MCP
-client to receive a field group, or an internal entity, an administrator lists it there:
-`PUT /api/admin/settings {"assistant_egress": {"groups": ["payroll"], "entities": ["Payslip"]}}` (the assistant's
-provider receives it too). Secrets never go. Methods: `server/discover`, `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, `resources/read`
+Credential: an agent's (see "Agents"), `Authorization: Bearer` only: an agent's key, or the access token its OAuth client
+got through the consent page. A person's own session token, key or cookie is refused (401 "MCP is for agents"), and a
+request whose `Origin` is not this host gets `403`. 401 carries `WWW-Authenticate`. Agents do not sign in in a build
+without them yet, so `/mcp` admits nobody there. What an agent reads is held to its own data policy: internal entities,
+fields in a permission group and secrets are left out of every tool's answer unless its `data_policy` (an
+administrator's) lists the group or entity; secrets never go. The workspace's `agents.enabled: false` and the agent's
+pause refuse it (403); the assistant's settings have no say here. Methods: `server/discover`, `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, `resources/read`
 (`ferrum://overview`, `ferrum://entity/{name}`, `ferrum://record/{entity}/{id}`), `prompts/list`,
 `prompts/get`. A tool's failure, a missing or wrong argument included, comes back as a result with `isError: true` and
 one text block holding the REST API's error JSON (`error`, `message`, `pointer`, `fields`) and no `structuredContent`;
@@ -2330,12 +2330,23 @@ redirect URIs must be https, loopback http — any port — or an app scheme). A
 with the browser's cookie (anyone else signs in first and comes back). It refuses a client that is
 not registered or an address it did not register, and sends nothing there. Its form answers with
 `POST /oauth/authorize` (same fields, `decision=allow|deny`, the page's own origin only) → `303` to
-the redirect URI with `code`, `state` and `iss`, or with `error=access_denied`. A page of its own
-may use `GET /api/oauth/clients/{id}` and `POST /api/oauth/authorize` → `{redirect_to}` instead. `POST /oauth/token` (form): `grant_type=authorization_code` (`code`, `redirect_uri`,
+the redirect URI with `code`, `state` and `iss`, or with `error=access_denied`. An AI assistant's client connects as an
+agent the person chooses on that page, from its form alone (never the address's parameters): `agent=new` with `name`
+and `reach` (`read`, or `all`: read, write, create, delete, submit, cancel), or `agent={id}` of one of their live agents
+bound to the client with `reach=keep|read|all`; the page shows the host it returns to, never the client's own name. Its
+code, tokens and access token name the agent (claim `agent`); a refresh for a revoked or expired agent ends the whole
+family; a paused agent's grant still turns, and every use is refused. While agents are closed the page says it is not
+available yet and makes nothing; while the workspace has them off it says so. Grants of third-party clients made before
+agents were ended by the upgrade: such a client connects again. `GET /api/oauth/clients/{id}` and
+`POST /api/oauth/authorize` → `{redirect_to}` serve an app's own page (`app:` clients) only. `POST /oauth/token` (form): `grant_type=authorization_code` (`code`, `redirect_uri`,
 `client_id`, `code_verifier`) or `grant_type=refresh_token` (`refresh_token`, `client_id`) →
 `{access_token, token_type: "Bearer", expires_in: 3600, refresh_token, scope}`. Codes are single-use
 (a replay revokes the tokens it produced); refresh tokens rotate and reuse revokes the family.
-`POST /oauth/revoke` (`token`). Access tokens work for `/mcp` and the whole REST API. Refresh tokens
+`POST /oauth/revoke` (`token`). An agent's access token works only on an agent's routes: `POST /mcp`; reading records
+(`GET`/`HEAD` `/api/v1/{e}`, `…/{id}`, `…/{id}/approval|print|audit`, `…/_duplicates`; `POST …/_calc`), `/api/meta/…`,
+`/api/search` and the catalog (`GET /api/app/studio/catalog`, `…/{id}`; `POST …/{id}/invoke`), each as the agent;
+anything else is 403 before anything is read. An agent's key works the same way and never at DAV, SCIM, sockets or the
+setup routes. Refresh tokens
 end with the person's sessions: after signing out everywhere, a new password or deactivation, a
 refresh token issued before is refused and its family revoked.
 

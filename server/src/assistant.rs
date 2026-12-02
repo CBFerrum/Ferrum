@@ -318,8 +318,8 @@ impl Assistant {
         self.policy(k, tenant).await.map(|p| p.off).unwrap_or(true)
     }
 
-    /// The workspace's policy for whatever AI reads its records, through every door one comes by (the assistant, an MCP
-    /// client): refused where the workspace turned the assistant off, or while its settings cannot be read.
+    /// The workspace's policy for the assistant reading its records: refused where the workspace turned the assistant
+    /// off, or while its settings cannot be read. An MCP client is an agent, held to its own data policy (A2-A3 2.10).
     pub(crate) async fn ai_policy(&self, k: &Kernel, tenant: Uuid) -> Result<Policy> {
         let policy = self.policy(k, tenant).await?;
         if policy.off {
