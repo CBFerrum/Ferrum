@@ -42,6 +42,23 @@ class Databases(unittest.TestCase):
         self.assertEqual(found, ["ferrum_erp_dump_test_localci", "ferrum_erp_restore_test_localci", "ferrum_erp_test_localci"])
 
 
+def own_deps(files: dict) -> bool:
+    with tempfile.TemporaryDirectory() as ui:
+        for name, text in files.items():
+            (Path(ui) / name).write_text(text)
+        return subprocess.run(["bash", str(SCRIPT), "--own-deps", ui], capture_output=True).returncode == 0
+
+
+class OwnPackages(unittest.TestCase):
+    def test_an_interface_with_packages_of_its_own_and_a_lockfile_installs_them(self):
+        self.assertTrue(own_deps({"package.json": '{"dependencies": {"@moq/watch": "0.6.6"}}', "package-lock.json": "{}"}))
+
+    def test_none_of_its_own_or_no_lockfile_installs_nothing(self):
+        self.assertFalse(own_deps({"package.json": '{"scripts": {"test": "x"}}', "package-lock.json": "{}"}))
+        self.assertFalse(own_deps({"package.json": '{"dependencies": {}}', "package-lock.json": "{}"}))
+        self.assertFalse(own_deps({"package.json": '{"dependencies": {"@moq/watch": "0.6.6"}}'}))
+
+
 LOG = """   Compiling ferrum-app-x v0.1.0
      Running unittests src/lib.rs (target/debug/deps/x-1)
 test a::ok_one ... ok
