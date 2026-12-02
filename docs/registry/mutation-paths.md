@@ -113,8 +113,8 @@ and one each in Bookings, DAM, Field Service and Forms.
 | commerce | `src/coupon.rs:163` | `update e_coupon_code` | `release` | engine work: statuses, counts, queues, upkeep |
 | commerce | `src/payment.rs:689` | `update e_payment_request` | `on_cancel` | consequence of an audited document operation (hook) |
 | commerce | `src/store.rs:373` | `update e_item` | `mark_delivery_charge` | engine work: statuses, counts, queues, upkeep |
-| commerce | `src/upkeep.rs:292` | `update e_shopping_cart` | `carts` | engine work: statuses, counts, queues, upkeep |
-| commerce | `src/upkeep.rs:315` | `update e_shopping_cart` | `carts` | engine work: statuses, counts, queues, upkeep |
+| commerce | `src/upkeep.rs:274` | `update e_shopping_cart` | `carts` | engine work: statuses, counts, queues, upkeep |
+| commerce | `src/upkeep.rs:297` | `update e_shopping_cart` | `carts` | engine work: statuses, counts, queues, upkeep |
 | comms | `src/calendars.rs:318` | `update e_calendar` | `change` | consequence of an audited document operation (hook) |
 | comms | `src/calendars.rs:330` | `update e_calendar` | `change` | consequence of an audited document operation (hook) |
 | comms | `src/calendars.rs:354` | `update e_calendar_event` | `change` | consequence of an audited document operation (hook) |
@@ -122,21 +122,21 @@ and one each in Bookings, DAM, Field Service and Forms.
 | comms | `src/inbound.rs:610` | `update e_email_account` | `poll_account` | engine work: statuses, counts, queues, upkeep |
 | comms | `src/inbound.rs:614` | `update e_email_account` | `poll_account` | engine work: statuses, counts, queues, upkeep |
 | comms | `src/inbound.rs:660` | `update e_email_account` | `poll_account` | engine work: statuses, counts, queues, upkeep |
-| comms | `src/mail.rs:687` | `update e_communication` | `deliver` | engine work: statuses, counts, queues, upkeep |
-| comms | `src/mail.rs:813` | `update e_communication` | `withhold` | engine work: statuses, counts, queues, upkeep |
-| comms | `src/mail.rs:844` | `update e_communication` | `record` | engine work: statuses, counts, queues, upkeep |
-| comms | `src/mail.rs:887` | `update e_communication` | `retry_due` | engine work: statuses, counts, queues, upkeep |
+| comms | `src/mail.rs:688` | `update e_communication` | `deliver` | engine work: statuses, counts, queues, upkeep |
+| comms | `src/mail.rs:814` | `update e_communication` | `withhold` | engine work: statuses, counts, queues, upkeep |
+| comms | `src/mail.rs:845` | `update e_communication` | `record` | engine work: statuses, counts, queues, upkeep |
+| comms | `src/mail.rs:893` | `update e_communication` | `retry_due` | engine work: statuses, counts, queues, upkeep |
 | comms | `src/subscribe.rs:268` | `update e_calendar` | `refresh` | engine work: statuses, counts, queues, upkeep |
 | comms | `src/subscribe.rs:284` | `update e_calendar` | `refresh` | engine work: statuses, counts, queues, upkeep |
 | comms | `src/subscribe.rs:352` | `update e_calendar` | `subscribe` | consequence of an audited document operation (hook) |
 | crm | `src/consent.rs:110` | `update e_contact` | `erase` | consequence of an audited document operation (hook) |
-| crm | `src/score.rs:219` | `update e_lead` | `stale` | consequence of an audited document operation (hook) |
+| crm | `src/score.rs:207` | `update e_lead` | `stale` | consequence of an audited document operation (hook) |
 | crm | `src/sequence.rs:189` | `update e_sequence_enrolment` | `stop_for` | engine work: statuses, counts, queues, upkeep |
-| crm | `src/sequence.rs:268` | `update e_sequence_enrolment` | `run_tenant` | engine work: statuses, counts, queues, upkeep |
-| crm | `src/sequence.rs:321` | `update e_sequence_enrolment` | `step` | engine work: statuses, counts, queues, upkeep |
-| crm | `src/sequence.rs:390` | `update e_sequence_enrolment` | `step` | engine work: statuses, counts, queues, upkeep |
-| crm | `src/sequence.rs:401` | `update e_sequence_enrolment` | `step` | engine work: statuses, counts, queues, upkeep |
-| crm | `src/sequence.rs:430` | `update e_sequence_enrolment` | `stop` | engine work: statuses, counts, queues, upkeep |
+| crm | `src/sequence.rs:254` | `update e_sequence_enrolment` | `run_tenant` | engine work: statuses, counts, queues, upkeep |
+| crm | `src/sequence.rs:307` | `update e_sequence_enrolment` | `step` | engine work: statuses, counts, queues, upkeep |
+| crm | `src/sequence.rs:376` | `update e_sequence_enrolment` | `step` | engine work: statuses, counts, queues, upkeep |
+| crm | `src/sequence.rs:387` | `update e_sequence_enrolment` | `step` | engine work: statuses, counts, queues, upkeep |
+| crm | `src/sequence.rs:416` | `update e_sequence_enrolment` | `stop` | engine work: statuses, counts, queues, upkeep |
 | dam | `src/sharing.rs:139` | `update e_asset_share` | `open` | a person's action on a public link (tracking, consent, viewing) |
 | drive | `src/files.rs:383` | `delete from e_drive_file_version` | `prune` | engine work: statuses, counts, queues, upkeep |
 | drive | `src/leaver.rs:39` | `update e_drive_file` | `on_event` | engine work: statuses, counts, queues, upkeep |
@@ -160,7 +160,7 @@ and one each in Bookings, DAM, Field Service and Forms.
 | drive | `src/sharing.rs:753` | `update e_drive_link` | `unlock` | a person's action on a public link (tracking, consent, viewing) |
 | drive | `src/sharing.rs:796` | `update e_drive_link` | `fetch` | a person's action on a public link (tracking, consent, viewing) |
 | drive | `src/tree.rs:587` | `insert into e_drive_activity` | `log` | engine work: statuses, counts, queues, upkeep |
-| drive | `src/upkeep.rs:109` | `delete from e_drive_share` | `expire_shares` | engine work: statuses, counts, queues, upkeep |
+| drive | `src/upkeep.rs:85` | `delete from e_drive_share` | `expire_shares` | engine work: statuses, counts, queues, upkeep |
 | edge | `src/facts.rs:280` | `update e_edge_condition` | `condition` | engine work: statuses, counts, queues, upkeep |
 | edge | `src/reports.rs:226` | `update e_edge_report_schedule` | `noted` | engine work: statuses, counts, queues, upkeep |
 | edge | `src/site.rs:391` | `update e_device_definition` | `allow_joining` | records its own audit or activity entry |
@@ -199,25 +199,25 @@ and one each in Bookings, DAM, Field Service and Forms.
 | live | `src/links.rs:127` | `update e_broadcast_link` | `action` | consequence of an audited document operation (hook) |
 | live | `src/session.rs:144` | `update e_broadcast` | `watch` | engine work: statuses, counts, queues, upkeep |
 | live | `src/session.rs:209` | `update e_broadcast` | `present` | engine work: statuses, counts, queues, upkeep |
-| live | `src/upkeep.rs:104` | `delete from e_broadcast_link` | `retain` | engine work: statuses, counts, queues, upkeep |
+| live | `src/upkeep.rs:90` | `delete from e_broadcast_link` | `retain` | engine work: statuses, counts, queues, upkeep |
 | lms | `src/catalog.rs:316` | `update e_lms_course` | `refresh_course_stats` | consequence of an audited document operation (hook) |
 | lms | `src/certificate.rs:170` | `update e_lms_certificate` | `expire_all` | engine work: statuses, counts, queues, upkeep |
 | lms | `src/enrollment.rs:444` | `update e_lms_enrollment` | `refresh_course` | consequence of an audited document operation (hook) |
 | lms | `src/enrollment.rs:692` | `update e_lms_enrollment` | `send_due_reminders` | engine work: statuses, counts, queues, upkeep |
 | lms | `src/live.rs:78` | `update e_lms_cohort__sessions` | `sync` | consequence of an audited document operation (hook) |
-| objectives | `src/okr.rs:416` | `update e_key_result` | `after_save` | consequence of an audited document operation (hook) |
-| objectives | `src/okr.rs:423` | `update e_check_in` | `after_save` | consequence of an audited document operation (hook) |
+| objectives | `src/okr.rs:413` | `update e_key_result` | `after_save` | consequence of an audited document operation (hook) |
+| objectives | `src/okr.rs:420` | `update e_check_in` | `after_save` | consequence of an audited document operation (hook) |
 | pos | `src/closing.rs:385` | `update e_pos_invoice` | `on_cancel` | consequence of an audited document operation (hook) |
 | pos | `src/closing.rs:585` | `update e_pos_invoice` | `consolidate` | consequence of an audited document operation (hook) |
 | pos | `src/closing.rs:786` | `update e_pos_invoice` | `invoice_now` | consequence of an audited document operation (hook) |
 | pos | `src/limits.rs:292` | `update e_pos_approval` | `use_approvals` | consequence of an audited document operation (hook) |
 | pos | `src/loyalty.rs:110` | `update e_loyalty_point_entry` | `consume` | consequence of an audited document operation (hook) |
 | pos | `src/loyalty.rs:231` | `update e_loyalty_point_entry` | `on_cancel` | consequence of an audited document operation (hook) |
-| pos | `src/loyalty.rs:270` | `update e_loyalty_point_entry` | `expire_points` | engine work: statuses, counts, queues, upkeep |
+| pos | `src/loyalty.rs:263` | `update e_loyalty_point_entry` | `expire_points` | engine work: statuses, counts, queues, upkeep |
 | pos | `src/stored.rs:199` | `update e_pos_invoice__payments` | `settle` | consequence of an audited document operation (hook) |
 | projects | `src/billing.rs:379` | `update e_timesheet__time_logs` | `mark_billed` | consequence of an audited document operation (hook) |
 | projects | `src/billing.rs:387` | `update e_task` | `mark_billed` | consequence of an audited document operation (hook) |
 | projects | `src/billing.rs:413` | `update e_timesheet__time_logs` | `unmark_billed` | consequence of an audited document operation (hook) |
 | projects | `src/billing.rs:419` | `update e_task` | `unmark_billed` | consequence of an audited document operation (hook) |
-| projects | `src/lib.rs:96` | `update e_task` | `mark_overdue` | engine work: statuses, counts, queues, upkeep |
+| projects | `src/lib.rs:91` | `update e_task` | `mark_overdue` | engine work: statuses, counts, queues, upkeep |
 | projects | `src/timesheet.rs:566` | `update e_project_person` | `remind_missing_time` | engine work: statuses, counts, queues, upkeep |

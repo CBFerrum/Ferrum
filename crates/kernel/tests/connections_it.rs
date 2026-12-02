@@ -668,11 +668,14 @@ fn sign512(secret: &str, message: &[u8]) -> String {
 /// address, a notice heard again after a while, apps alone calling an exclusive connection, an answer a money caller can
 /// class, and a connection an app holds.
 async fn payment_providers(k: &Kernel, admin: &Ctx, base: &str, seen: &Seen) {
+    // An exclusive connection is its app's to save and call (conn-owned): the app's own context.
+    let depot = Ctx { app: Some("depot".into()), ..admin.clone() };
+    let app = &depot;
     let alike = Error::Unauthorized("this call was not accepted".into()).to_string();
     let map = json!({"entity": "Alert", "by": {"external_id": "item.id"}, "set": {"title": "item.id"}});
     let save = |name: &str, desc: Value| {
         let input = input(name, desc, Some(json!({"hook": INBOUND, "api_key": SECRET})));
-        async move { k.save_connection_def(admin, None, &input).await.unwrap() }
+        async move { k.save_connection_def(app, None, &input).await.unwrap() }
     };
     let none = BTreeMap::new();
     let now = chrono::Utc::now().timestamp();
@@ -743,8 +746,8 @@ async fn payment_providers(k: &Kernel, admin: &Ctx, base: &str, seen: &Seen) {
     let pay_desc = json!({"base": base, "auth": {"type": "bearer", "secret": "api_key"}, "apps": ["depot"], "exclusive": true, "operations": ops,
         "inbound": {"verify": {"type": "query", "param": "t", "secret": "hook"}, "map": map}});
     let pay = save("pay_like", pay_desc.clone()).await;
-    k.debug_connection(admin, pay, 10).await.unwrap();
-    connections::call(k, admin, Some("depot"), &call("pay_like", "open", json!({}), Some("open-1"))).await.unwrap();
+    k.debug_connection(app, pay, 10).await.unwrap();
+    connections::call(k, app, Some("depot"), &call("pay_like", "open", json!({}), Some("open-1"))).await.unwrap();
     let sent = seen.lock().unwrap().last().cloned().unwrap();
     assert!(sent.contains(&format!("https://ferrum.example.test/api/connections/inbound/{pay}?t={INBOUND}")), "{sent}");
     let log = k.connection_log(admin, pay, 5).await.unwrap();
@@ -772,7 +775,7 @@ async fn payment_providers(k: &Kernel, admin: &Ctx, base: &str, seen: &Seen) {
     quiet["operations"]["list"] = json!({"path": "/ok"});
     quiet["pulls"] = json!([{"name": "all", "operation": "list", "every_minutes": 15, "items_at": "/data", "cursor": "time",
         "map": {"entity": "Alert", "by": {"external_id": "/id"}, "set": {"title": "/title"}}}]);
-    let e = k.save_connection_def(admin, Some(sneaky), &input("pay_sneak", quiet, None)).await.unwrap_err();
+    let e = k.save_connection_def(app, Some(sneaky), &input("pay_sneak", quiet, None)).await.unwrap_err();
     assert!(e.to_string().contains("exclusive"), "pulls on an exclusive connection: {e}");
 
     // ── a_pinned_call_refuses_a_changed_description (conn-exclusive-and-pinned) ──
@@ -781,18 +784,18 @@ async fn payment_providers(k: &Kernel, admin: &Ctx, base: &str, seen: &Seen) {
     let pinned = save("pinned", pinned_desc.clone()).await;
     let checked = connections::description_digest(&pinned_desc).unwrap();
     let ok = call("pinned", "ok", json!({}), None);
-    connections::call_expecting(k, admin, Some("depot"), &ok, &checked).await.expect("the description checked: sent");
+    connections::call_expecting(k, app, Some("depot"), &ok, &checked).await.expect("the description checked: sent");
     let mut moved = pinned_desc.clone();
     moved["operations"]["other"] = json!({"path": "/ok/changed"});
-    k.save_connection_def(admin, Some(pinned), &input("pinned", moved.clone(), None)).await.unwrap();
+    k.save_connection_def(app, Some(pinned), &input("pinned", moved.clone(), None)).await.unwrap();
     let before = seen.lock().unwrap().len();
-    let e = connections::call_expecting(k, admin, Some("depot"), &ok, &checked).await.unwrap_err();
+    let e = connections::call_expecting(k, app, Some("depot"), &ok, &checked).await.unwrap_err();
     assert!(e.to_string().contains("description_changed"), "{e}");
-    let a = connections::call_answer_expecting(k, admin, Some("depot"), &ok, &checked).await.unwrap();
+    let a = connections::call_answer_expecting(k, app, Some("depot"), &ok, &checked).await.unwrap();
     assert!(!a.sent && a.error.as_deref().is_some_and(|e| e.contains("description_changed")), "{a:?}");
     assert_eq!(seen.lock().unwrap().len(), before, "the stand-in received nothing");
     let now = connections::description_digest(&moved).unwrap();
-    connections::call_expecting(k, admin, Some("depot"), &ok, &now).await.expect("the right digest: sent");
+    connections::call_expecting(k, app, Some("depot"), &ok, &now).await.expect("the right digest: sent");
     assert_eq!(seen.lock().unwrap().len(), before + 1);
 
     // ── call_answer_tells_not_sent_refused_unknown_and_answered ──
@@ -802,7 +805,7 @@ async fn payment_providers(k: &Kernel, admin: &Ctx, base: &str, seen: &Seen) {
     save("answers_like", json!({"base": base, "timeout_ms": 1000, "apps": ["depot"], "operations": ops})).await;
     save("guarded_like", json!({"base": "https://10.0.0.1/v1", "apps": ["depot"], "operations": {"ok": {"path": "/ok"}}})).await;
     let answer = |conn: &'static str, op: &'static str, key: Option<&'static str>| async move {
-        connections::call_answer(k, admin, Some("depot"), &call(conn, op, json!({}), key)).await.unwrap()
+        connections::call_answer(k, app, Some("depot"), &call(conn, op, json!({}), key)).await.unwrap()
     };
     let a = answer("answers_like", "ok", None).await;
     assert!(a.sent && a.status == Some(200) && a.result == Some(json!({"ok": true})) && !a.later && a.error.is_none(), "answered: {a:?}");
@@ -827,7 +830,7 @@ async fn payment_providers(k: &Kernel, admin: &Ctx, base: &str, seen: &Seen) {
     for (op, status) in [("open", 400), ("refund", 422)] {
         let a = answer("dup_like", op, Some("dup-1")).await;
         assert!(a.exists && a.sent && a.status == Some(status) && a.result.is_none() && !a.later, "{op}: exists, to read back: {a:?}");
-        let e = connections::call(k, admin, Some("depot"), &call("dup_like", op, json!({}), Some("dup-2"))).await.unwrap_err();
+        let e = connections::call(k, app, Some("depot"), &call("dup_like", op, json!({}), Some("dup-2"))).await.unwrap_err();
         assert!(matches!(e, Error::Invalid(_)), "{op}: call still refuses: {e}");
     }
     let a = answer("dup_like", "refuse", Some("dup-3")).await;
@@ -836,9 +839,9 @@ async fn payment_providers(k: &Kernel, admin: &Ctx, base: &str, seen: &Seen) {
     assert!(k.save_connection_def(admin, None, &bad).await.is_err(), "an expression that does not compile is refused");
 
     // ── call_is_unchanged ──
-    assert_eq!(connections::call(k, admin, Some("depot"), &call("answers_like", "ok", json!({}), None)).await.unwrap(), json!({"ok": true}));
+    assert_eq!(connections::call(k, app, Some("depot"), &call("answers_like", "ok", json!({}), None)).await.unwrap(), json!({"ok": true}));
     assert!(matches!(
-        connections::call(k, admin, Some("depot"), &call("answers_like", "down", json!({}), Some("d-2"))).await.unwrap_err(),
+        connections::call(k, app, Some("depot"), &call("answers_like", "down", json!({}), Some("d-2"))).await.unwrap_err(),
         Error::Unavailable(_)
     ));
 
@@ -850,11 +853,11 @@ async fn payment_providers(k: &Kernel, admin: &Ctx, base: &str, seen: &Seen) {
     assert!(matches!(e, Error::Conflict(_)) && e.to_string().contains("payments") && e.to_string().contains("a payment account names it"), "{e}");
     let mut off = input("pay_like", pay_desc, None);
     off.enabled = false;
-    k.save_connection_def(admin, Some(pay), &off).await.expect("turned off");
+    k.save_connection_def(app, Some(pay), &off).await.expect("turned off");
     let mut tx = k.db.tenant_tx(admin.tenant).await.unwrap();
     connections::release(&mut tx, admin.tenant, pay, "payments", "a payment account names it").await.unwrap();
     tx.commit().await.unwrap();
-    k.delete_connection_def(admin, pay).await.expect("released, it goes");
+    k.delete_connection_def(app, pay).await.expect("released, it goes");
 }
 
 /// Being called: verified, recorded once, processed once, onto records or by the app.
