@@ -829,6 +829,9 @@ mod tests {
             (M::GET, "/api/v1/Customer/x/audit".into()),
             (M::GET, "/api/agent-requests/x".into()),
             (M::POST, "/api/agent-requests/x/cancel".into()),
+            // Files held back by the malware scanner are an administrator's at a screen (S7-P1).
+            (M::GET, "/api/admin/files/quarantined".into()),
+            (M::POST, format!("/api/admin/files/{id}/release")),
         ] {
             assert!(!agent_may_call(&m, &p), "{m} {p}");
         }
