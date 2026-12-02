@@ -204,7 +204,7 @@ pub(crate) fn sha256_hex(s: &str) -> String {
 /// An agent never mints a key (A2-A3 2.9.2), nor does code inside an agent's request, whatever context it made (2.4).
 fn no_agent(ctx: &Ctx) -> Result<()> {
     match ctx.agent.is_some() || crate::db::Trace::agent().is_some() {
-        true => Err(Error::Refused { code: "at_screen", status: 403, message: "making an API key is done by a person at a screen".into(), pointer: None }),
+        true => Err(Error::Refused { code: "at_screen", status: 403, message: "managing API keys is done by a person at a screen".into(), pointer: None }),
         false => Ok(()),
     }
 }
