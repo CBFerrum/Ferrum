@@ -8,6 +8,7 @@
   label: Report
   label_plural: Reports
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: studio
   icon: table
   title_field: label
@@ -27,13 +28,22 @@
     - {name: is_standard, type: check, read_only: true, in_filter: true, description: Shipped by a package (duplicate it to customize)}
     - {name: description, type: text}
   actions:
-    - {name: run, label: Run, permission: read}
+    # It reads (crates/studio/src/builder.rs, `action`); the effect is the one derived for it before (AG-5).
+    - name: run
+      label: Run
+      permission: read
+      contract:
+        effect: transactional_action
+        returns: {type: object}
+        completion: The report's data, as the caller may read it
+        agent: {money: false, destructive: false, decides: false}
   list: {columns: [label, kind, base_entity, sharing], sort: label asc}
 
 - name: DashboardChart
   label: Dashboard Chart
   label_plural: Dashboard Charts
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: studio
   icon: chart
   title_field: label
@@ -63,6 +73,7 @@
   label: Number Card
   label_plural: Number Cards
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: studio
   icon: hash
   title_field: label
@@ -89,6 +100,7 @@
   label: Dashboard
   label_plural: Dashboards
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: studio
   icon: layout
   title_field: label
@@ -110,6 +122,7 @@
   label: Space
   label_plural: Spaces
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: studio
   icon: home
   title_field: label

@@ -312,15 +312,16 @@ def packages(root: Path):
 
 
 def unclassified(app: str, root: Path) -> list:
-    """(app, package, entity, operation) for what an agent's call would find unclassified: `record` for an entity whose
-    `agent` block lacks `money`, `decides` or `sends`, and each action the catalog shows (hidden ones with a contract
+    """(app, package, entity, operation) for what an agent's call would find unclassified: `record` for an entity (not a
+    line or a ledger) whose `agent` block lacks `money`, `decides` or `sends`, and each action the catalog shows (hidden ones with a contract
     included) whose contract has no `agent` with `money`, `destructive` and `decides`. An action with effects is classed
     by them, and a read-only one is a query."""
     out = []
     for _, pkg, entities, added, _ in packages(root):
         name = pkg.get("package")
         for e in entities:
-            if not all(k in (e.get("agent") or {}) for k in ("money", "decides", "sends")):
+            # A line or a ledger has no record operations of its own (crates/kernel/src/capability.rs).
+            if e.get("kind") not in ("child", "ledger") and not all(k in (e.get("agent") or {}) for k in ("money", "decides", "sends")):
                 out.append((app, name, e.get("name"), "record"))
         for entity, a in [(e.get("name"), a) for e in entities for a in e.get("actions") or []] + added:
             contract = a.get("contract") or {}

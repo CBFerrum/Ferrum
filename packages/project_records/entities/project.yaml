@@ -1,6 +1,7 @@
 - name: Project
   label: Project
   kind: master
+  agent: {money: false, decides: [budget], sends: false}
   module: setup
   title_field: project_name
   company_scoped: true

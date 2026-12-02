@@ -271,6 +271,9 @@ AGENT_ENTITIES = '''
   label: Loose
   kind: master
   agent: {money: false, decides: false}
+- name: Line
+  label: Line
+  kind: child
 '''
 
 AGENT_PACKAGE = '''
@@ -334,6 +337,7 @@ def an_unclassified_entity_and_action_are_listed(d):
     found = set(agent_parity.unclassified("y", agent_tree(d / "u")))
     assert ("y", "y", "Loose", "record") in found and ("y", "y", "Mail", "record") not in found, found
     assert ("y", "y", "Note", "record") not in found, "sends: false is a complete block"
+    assert ("y", "y", "Line", "record") not in found, "a line has no record operations of its own"
 
 
 def hidden_actions_with_a_contract_are_counted(d):

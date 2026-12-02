@@ -1,6 +1,7 @@
 - name: CustomerGroup
   label: Customer Group
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: masters
   title_field: group_name
   fields:
@@ -11,6 +12,7 @@
 - name: Customer
   label: Customer
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: masters
   title_field: customer_name
   numbering: {template: "CUST-{seq:5}"}
@@ -38,6 +40,7 @@
 - name: SupplierGroup
   label: Supplier Group
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: masters
   title_field: group_name
   fields:
@@ -48,6 +51,7 @@
 - name: Supplier
   label: Supplier
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: masters
   title_field: supplier_name
   mergeable: true
