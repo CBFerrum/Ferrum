@@ -216,7 +216,9 @@ async fn scenario() {
     sqlx::query("select 1 from app_user where tenant_id = $1 and id = $2 for update").bind(tenant).bind(bob.user).execute(&mut *held).await.unwrap();
     let waiting = tokio::spawn(create(bob.clone(), hook_url.clone(), &["Note.created"]));
     let me: i32 = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *held).await.unwrap();
+    let since = std::time::Instant::now();
     loop {
+        assert!(since.elapsed() < std::time::Duration::from_secs(20), "the second request never waited for bob's row");
         let mut look = k.db.system_tx().await.unwrap();
         let blocked: bool = sqlx::query_scalar("select exists (select 1 from pg_stat_activity where $1 = any(pg_blocking_pids(pid)))")
             .bind(me)
