@@ -195,6 +195,107 @@ pub async fn append(tx: &mut Tx, tenant: Uuid, package: &str, id: Uuid, initial:
     store(tx, tenant, package, id, &change, &[author], "kernel").await?.ok_or_else(|| Error::NotFound("document".into()))
 }
 
+/// Puts `to` (a whole document's state: an earlier version's) in place of a live document's content, as one change of
+/// its own: stored in its sequence and announced, so everyone who has it open sees the version come back where they
+/// are, and nothing they typed since is lost from its history. A document nobody has opened live yet starts from
+/// `initial`. The body, the headers and footers ([`format::REGIONS`]), the page setup and the named styles become
+/// `to`'s; the stored format is never lowered. The document's row is locked before it is read, so a change stored just
+/// before is in what it replaces. Returns the change's number and the document's state just before it.
+pub async fn replace(tx: &mut Tx, tenant: Uuid, package: &str, id: Uuid, initial: Option<&[u8]>, to: &[u8], author: Uuid) -> Result<(i64, Vec<u8>)> {
+    if !to.is_empty() && !is_update(to) {
+        return Err(Error::field("to", "is not a document's state"));
+    }
+    sqlx::query("insert into coedit_doc (tenant_id, package, id, snapshot) values ($1, $2, $3, $4) on conflict do nothing")
+        .bind(tenant)
+        .bind(package)
+        .bind(id)
+        .bind(initial.filter(|b| !b.is_empty() && is_update(b)))
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("select 1 from coedit_doc where tenant_id = $1 and package = $2 and id = $3 for update")
+        .bind(tenant)
+        .bind(package)
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    let loaded = load(tx, tenant, package, id).await?.ok_or_else(|| Error::NotFound("document".into()))?;
+    let before = encode(&loaded.doc);
+    let change = replace_change(&loaded.doc, &decode(to));
+    if to.len().max(loaded.size) + change.len() > MAX_DOC {
+        return Err(Error::invalid("the document is too large to grow further"));
+    }
+    let seq = store(tx, tenant, package, id, &change, &[author], "kernel").await?.ok_or_else(|| Error::NotFound("document".into()))?;
+    Ok((seq, before))
+}
+
+/// The change that makes `doc`'s content `to`'s (see [`replace`]).
+fn replace_change(doc: &Doc, to: &Doc) -> Vec<u8> {
+    fn copy<T: ReadTxn, P: XmlFragment>(src: &T, node: &XmlOut, parent: &P, txn: &mut TransactionMut, at: u32) {
+        match node {
+            XmlOut::Element(e) => {
+                let new = parent.insert(txn, at, yrs::XmlElementPrelim::empty(e.tag().clone()));
+                for (k, v) in e.attributes(src) {
+                    new.insert_attribute(txn, k, v.to_json(src));
+                }
+                for (i, c) in e.children(src).enumerate() {
+                    copy(src, &c, &new, txn, i as u32);
+                }
+            }
+            XmlOut::Text(t) => {
+                let new = parent.insert(txn, at, yrs::XmlTextPrelim::new(""));
+                let mut i = 0u32;
+                // Each run with exactly its marks, none taken from the run before.
+                for chunk in t.diff(src, YChange::identity) {
+                    if let Out::Any(Any::String(s)) = &chunk.insert {
+                        new.insert_with_attributes(txn, i, s, chunk.attributes.map(|a| *a).unwrap_or_default());
+                        i += s.encode_utf16().count() as u32;
+                    }
+                }
+            }
+            XmlOut::Fragment(f) => {
+                for (i, c) in f.children(src).enumerate() {
+                    copy(src, &c, parent, txn, at + i as u32);
+                }
+            }
+        }
+    }
+    use yrs::Map;
+    use yrs::types::ToJson;
+    let names: Vec<&str> = std::iter::once(FRAGMENT).chain(format::REGIONS).collect();
+    let fragments: Vec<_> = names.iter().map(|n| doc.get_or_insert_xml_fragment(*n)).collect();
+    let maps = [doc.get_or_insert_map("page"), doc.get_or_insert_map("styles")];
+    let src = to.transact();
+    let mut txn = doc.transact_mut();
+    for (name, dst) in names.iter().zip(&fragments) {
+        let n = dst.len(&txn);
+        if n > 0 {
+            dst.remove_range(&mut txn, 0, n);
+        }
+        if let Some(f) = src.get_xml_fragment(*name) {
+            for (i, c) in f.children(&src).enumerate() {
+                copy(&src, &c, dst, &mut txn, i as u32);
+            }
+        }
+    }
+    let had = format::page(&txn).format;
+    for (name, dst) in ["page", "styles"].into_iter().zip(&maps) {
+        let keys: Vec<String> = dst.keys(&txn).map(str::to_string).collect();
+        for k in keys {
+            dst.remove(&mut txn, &k);
+        }
+        if let Some(m) = src.get_map(name) {
+            for (k, v) in m.iter(&src) {
+                dst.insert(&mut txn, k, v.to_json(&src));
+            }
+        }
+    }
+    // A version from before a format the document has since used still opens in today's editor.
+    if format::page(&txn).format < had {
+        maps[0].insert(&mut txn, "format", Any::from(had as f64));
+    }
+    txn.encode_update_v1()
+}
+
 /// Forgets documents their package deleted. Anyone still editing one is refused at the next change.
 pub async fn forget(tx: &mut Tx, tenant: Uuid, package: &str, ids: &[Uuid]) -> Result<()> {
     sqlx::query("delete from coedit_doc where tenant_id = $1 and package = $2 and id = any($3)")
@@ -415,6 +516,28 @@ fn not_carried(doc: &Doc, cannot: &[&str], lost: std::collections::BTreeSet<Stri
 mod tests {
     use super::*;
     use yrs::{XmlElementPrelim, XmlTextPrelim};
+
+    #[test]
+    fn a_replaced_document_is_the_version_it_was_given() {
+        use yrs::Map;
+        let to = format::fixtures::everything();
+        let doc = sample();
+        // A later format the document already uses.
+        doc.get_or_insert_map("page").insert(&mut doc.transact_mut(), "format", Any::from(4.0));
+        let before = encode(&doc);
+        let change = replace_change(&doc, &to);
+        // Carried by the change alone, as every open copy receives it.
+        let copy = decode(&before);
+        apply_stored(&mut copy.transact_mut(), Uuid::nil(), &[(1, Some(change))]);
+        for d in [&doc, &copy] {
+            assert_eq!(html(d), html(&to), "the body, its marks, tables and images");
+            assert_eq!(markdown(d), markdown(&to));
+            assert_eq!(html_page("t", d), html_page("t", &to), "headers, footers and the page");
+            let page = |d: &Doc| format::Page { format: 0, ..format::page(&d.transact()) };
+            assert_eq!(page(d), page(&to), "the page setup");
+            assert_eq!(format::page(&d.transact()).format, 4, "the format is never lowered");
+        }
+    }
 
     fn sample() -> Doc {
         let doc = new_doc();
