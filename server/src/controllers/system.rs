@@ -359,14 +359,18 @@ async fn upload(Auth(ctx): Auth, State(app): State<AppContext>, mut mp: Multipar
             return Err(ApiError(Error::field("public", "only images (PNG, JPEG, WebP, GIF, AVIF) and PDFs can be public")));
         }
     }
+    // Counted and scanned as every other upload is (S7 review M1): found is refused, an outage refuses too.
+    st.kernel.check_storage_quota(ctx.tenant, data.len() as u64).await?;
+    let scanned = st.kernel.scan_stream(&ctx, &name, data.len() as u64, futures::stream::iter([Ok::<_, Error>(&data[..])])).await?;
     let id = Uuid::now_v7();
     let key = format!("tenants/{}/{}", ctx.tenant, id);
     app.storage.upload(std::path::Path::new(&key), &data).await.map_err(|e| ApiError(Error::Unavailable(format!("storage: {e}"))))?;
     let sha = hex::encode(Sha256::digest(&data));
     let mut tx = st.kernel.db.tenant_tx(ctx.tenant).await?;
     sqlx::query(
-        "insert into file_object (tenant_id, id, entity, record_id, file_name, content_type, size_bytes, storage_key, sha256, created_by, is_public, shared) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        "insert into file_object (tenant_id, id, entity, record_id, file_name, content_type, size_bytes, storage_key, sha256, created_by, is_public, shared, \
+           scan_status, scanned_at, scan_signatures) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, case when $13 = 'clean' then now() end, case when $13 = 'clean' then $14::int end)",
     )
     .bind(ctx.tenant)
     .bind(id)
@@ -381,6 +385,8 @@ async fn upload(Auth(ctx): Auth, State(app): State<AppContext>, mut mp: Multipar
     .bind(public)
     // What an outside person uploads is shared by nature (BD-22), as the kernel's own uploads keep it.
     .bind(ctx.outside)
+    .bind(scanned)
+    .bind(ferrum_kernel::scan::last_signatures())
     .execute(&mut *tx)
     .await
     .map_err(Error::from)?;

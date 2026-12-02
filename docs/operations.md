@@ -1854,7 +1854,14 @@ announced as the event `ferrum.file.quarantined`, and told to every administrato
 told it is held back (403 `quarantined`); anyone else finds nothing. An administrator lists them
 (`GET /api/admin/files/quarantined`) and deletes one, or releases a false positive with a reason
 (`POST /api/admin/files/{id}/release`, audited `malware_released`; a released file is not rescanned). The doctor counts
-both. An upload the scanner refuses answers 422 `malware_found`.
+both. An upload the scanner refuses answers 422 `malware_found`. Files the platform makes itself (generated documents,
+a workspace's export) are stored `unscanned` and are not rescanned as a backlog.
+
+Known limits of holding a file back: a copy already out of the server's hands stays readable where it went (a public
+file or a brand file a browser or CDN cached, sent `immutable` for a year; an export made before the hold; a direct link
+for at most its few minutes); `Kernel::keep_file_from` takes an app's word that derived bytes come from a clean file,
+and its scan and its copy read the path separately; an app's own kind of file can be held back but only released, not
+deleted, by an administrator (its app deletes it).
 
 ## Checking a deployment
 

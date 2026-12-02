@@ -358,6 +358,18 @@ async fn rescans() {
     assert!(matches!(k.release_file(&admin, bad, "again").await, Err(Error::NotFound(_))), "only what is held back");
     assert!(k.quarantined_files(&admin).await.unwrap().iter().all(|f| f["id"] != serde_json::json!(bad)));
 
+    // ── one_file_it_cannot_scan_does_not_stop_the_rest (S7 review M2) ──
+    let lost = id(plain.store_file(&admin0, None, "lost.txt", "text/plain", b"its object goes missing").await.unwrap());
+    let after = id(plain.store_file(&admin0, None, "after.txt", "text/plain", b"stored after it").await.unwrap());
+    files.0.lock().unwrap().retain(|key, _| !key.ends_with(&lost.to_string()));
+    queue_rescan(&k, tenant).await;
+    work(&k).await;
+    assert_eq!(state(after).await.0, "clean", "the files after it are reached");
+    let mut tx = k.db.system_tx().await.unwrap();
+    let tried: bool = sqlx::query_scalar("select scanned_at is not null from file_object where id = $1").bind(lost).fetch_one(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(tried, "the one it could not scan is marked tried and passed");
+
     // ── rescan_waits_without_an_attempt_when_the_scanner_is_down ──
     plain.store_file(&admin0, None, "later.txt", "text/plain", b"stored while it was off").await.unwrap();
     let down = KernelSettings { clamd: Some("127.0.0.1:1".into()), clamd_max_bytes: LIMIT as u64, ..Default::default() };

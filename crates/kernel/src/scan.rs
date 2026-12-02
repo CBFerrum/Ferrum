@@ -105,7 +105,7 @@ async fn signatures(addr: &str) -> Option<i32> {
 
 /// The signature version the last scan was made with, as far as this process knows (what a file scanned clean now
 /// records).
-pub(crate) fn last_signatures() -> Option<i32> {
+pub fn last_signatures() -> Option<i32> {
     SIGNATURES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|(_, _, v)| *v)
 }
 
@@ -258,13 +258,33 @@ impl Kernel {
                         return None;
                     }
                     let end = (at + PIECE).min(size as u64);
-                    Some((store.get_range(&key, at..end).await, end))
+                    // Told apart from the scanner's own failures: a storage error is this file's, not an outage.
+                    Some((store.get_range(&key, at..end).await.map_err(|e| Error::Internal(format!("storage: {e}"))), end))
                 }
             });
             let verdict = match tokio::time::timeout(SCAN_TIMEOUT, send_to_scanner(&addr, Box::pin(pieces))).await {
                 Ok(Ok(v)) => v,
-                Ok(Err(Error::Unavailable(_))) | Err(_) => return Err(Error::Wait("the malware scanner is down".into(), 300)),
-                Ok(Err(e)) => return Err(e),
+                // The scanner cannot be reached or did not answer: the whole run waits, costing nothing.
+                Ok(Err(Error::Unavailable(_))) => return Err(Error::Wait("the malware scanner is down".into(), 300)),
+                // This file alone (a scan past its time, an object storage cannot give): marked tried at these
+                // signatures and passed, so the files after it are still reached (S7 review M2).
+                other => {
+                    let why = match other {
+                        Err(_) => "the scan took longer than its time".to_string(),
+                        Ok(Err(e)) => e.to_string(),
+                        Ok(Ok(_)) => unreachable!(),
+                    };
+                    tracing::warn!(%tenant, file = %id, "rescan: passed over: {why}");
+                    let mut tx = self.db.system_tenant_tx(tenant).await?;
+                    sqlx::query("update file_object set scanned_at = now(), scan_signatures = coalesce($3, scan_signatures) where tenant_id = $1 and id = $2")
+                        .bind(tenant)
+                        .bind(id)
+                        .bind(current)
+                        .execute(&mut *tx)
+                        .await?;
+                    tx.commit().await?;
+                    continue;
+                }
             };
             let (status, finding) = match &verdict {
                 Verdict::Clean => ("clean", None),

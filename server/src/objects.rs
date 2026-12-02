@@ -568,10 +568,10 @@ pub async fn complete(k: &Kernel, objects: &Objects, ctx: &Ctx, id: Uuid) -> Res
         Ok(status) => status,
         // Found: the bytes go, the same way as ones of the wrong size. A scanner that is down keeps
         // them, unrecorded, for another try at completing.
-        Err(Error::Invalid(why)) => {
+        Err(e @ Error::Refused { code: "malware_found", .. }) => {
             objects.delete(&key).await;
             forget(k, objects, ctx.tenant, id).await?;
-            return Err(Error::Invalid(why));
+            return Err(e);
         }
         Err(e) => return Err(e),
     };
