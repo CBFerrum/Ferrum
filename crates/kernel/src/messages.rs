@@ -49,6 +49,15 @@ const CODE_TRIES: i32 = 5;
 const CODES_PER_HOUR: i64 = 5;
 /// Inbound calls refused because they named no channel there is.
 static REFUSED_UNKNOWN: AtomicU64 = AtomicU64::new(0);
+/// A reply is filed on the record of the latest send to its number within this many days; later, it is unfiled.
+pub const REPLY_DAYS: i32 = 30;
+/// The event committed with each reply kept: `{send, channel, thread, sent_by, simulated}`, never a number or words.
+pub const RECEIVED_TOPIC: &str = "ferrum.message.received";
+/// The most one inbound call carries: bytes, and reports and replies together.
+const MAX_INBOUND_BYTES: usize = 1 << 20;
+const MAX_INBOUND_ITEMS: usize = 100;
+/// A reply's words, kept up to this many characters.
+const MAX_REPLY_CHARS: usize = 4000;
 
 /// How many inbound calls named a channel that is not there.
 pub fn refused_unknown() -> u64 {
@@ -77,6 +86,9 @@ pub struct Settings {
     pub per_hour: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_recipient_hour: Option<i64>,
+    /// Channels (`text`, `chat`) on which a promotional message needs a recorded consent, not only no opt-out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consent_required: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +114,9 @@ pub fn check_settings(v: &Value) -> Result<Settings> {
     }
     if [s.per_hour, s.per_recipient_hour].iter().flatten().any(|n| *n < 0) {
         return Err(Error::field("messages", "a limit is a number of messages"));
+    }
+    if s.consent_required.iter().any(|c| !matches!(c.as_str(), "text" | "chat")) {
+        return Err(Error::field("messages", "consent_required names text or chat"));
     }
     Ok(s)
 }
@@ -174,6 +189,11 @@ fn environment(html: bool, strict: bool) -> minijinja::Environment<'static> {
         env.set_undefined_behavior(UndefinedBehavior::Strict);
     }
     env.add_filter("json", |v: JValue| serde_json::to_string(&v).unwrap_or_default());
+    // Standard base64 of a string, for `Authorization: Basic`.
+    env.add_filter("b64", |v: String| {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(v)
+    });
     env
 }
 
@@ -472,6 +492,81 @@ pub(crate) async fn install_channel(k: &Kernel, tx: &mut Tx, ctx: &Ctx, c: &Pack
     Ok("created")
 }
 
+/// A channel a package offers (`message_channels:`): its description is read as a [`ChannelDesc`] when it is taken.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Offered {
+    kind: String,
+    name: String,
+    #[serde(default)]
+    label: Option<String>,
+    description: Value,
+}
+
+impl Kernel {
+    /// The channels the workspace's packages offer and it has not taken up (no channel of that name here), administrators
+    /// only: `{package, name, label, kind, description}`. One that does not read as an offer is left out (and logged).
+    pub async fn offered_message_channels(&self, ctx: &Ctx) -> Result<Vec<Value>> {
+        admin_only(ctx)?;
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let taken: Vec<String> = sqlx::query_scalar("select name from message_channel where tenant_id = $1").bind(ctx.tenant).fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(self
+            .offered_channels(ctx)
+            .into_iter()
+            .filter(|(_, o)| !taken.contains(&o.name))
+            .map(|(package, o)| json!({"package": package, "name": o.name, "label": o.label, "kind": o.kind, "description": o.description}))
+            .collect())
+    }
+
+    /// Takes up channel `name` of `package`, administrators only: installed turned off and without secrets, for the
+    /// administrator to give it its secrets and turn it on. A description that is wrong is refused now; a name taken
+    /// is refused. Audited. Returns the channel's id.
+    pub async fn take_message_channel(&self, ctx: &Ctx, package: &str, name: &str) -> Result<Uuid> {
+        admin_only(ctx)?;
+        let (_, o) = self
+            .offered_channels(ctx)
+            .into_iter()
+            .find(|(p, o)| p == package && o.name == name)
+            .ok_or_else(|| Error::NotFound(format!("a channel {name} offered by {package}")))?;
+        let description: ChannelDesc = serde_json::from_value(o.description).map_err(|e| Error::field("description", e.to_string()))?;
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        // One taking at a time per name: the second finds the first's channel.
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended('ferrum.message_channel ' || $1::text || ' ' || $2, 0))")
+            .bind(ctx.tenant)
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+        let c = PackChannel { kind: o.kind, name: o.name, description };
+        if install_channel(self, &mut tx, ctx, &c).await? != "created" {
+            return Err(Error::Conflict(format!("a channel named {name} is here already")));
+        }
+        let id: Uuid = sqlx::query_scalar("select id from message_channel where tenant_id = $1 and name = $2")
+            .bind(ctx.tenant)
+            .bind(name.trim())
+            .fetch_one(&mut *tx)
+            .await?;
+        audit::record_admin(&mut tx, ctx, "MessageChannel", id, "take", None, json!({"package": package, "name": name, "kind": c.kind})).await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// What the workspace's packages offer: `(package, offer)`.
+    fn offered_channels(&self, ctx: &Ctx) -> Vec<(String, Offered)> {
+        let mut out = Vec::new();
+        for name in &ctx.schema.packages {
+            let Some(p) = self.registry.catalog().package(name).cloned() else { continue };
+            for v in &p.manifest.message_channels {
+                match serde_json::from_value::<Offered>(v.clone()) {
+                    Ok(o) => out.push((name.clone(), o)),
+                    Err(e) => tracing::warn!(package = %name, "a message channel it offers does not read: {e}"),
+                }
+            }
+        }
+        out
+    }
+}
+
 /// The bodies for `language` (or its base, `pt` for `pt-BR`), else the workspace's, else English, else the first.
 fn bodies<'a>(def: &'a MessageDef, language: Option<&str>, workspace: Option<&str>) -> (&'a str, &'a MessageBodies) {
     let find = |l: &str| {
@@ -665,6 +760,18 @@ pub struct Message {
     /// Names of `values` that are secret (a gift card's code, a one-time code): rendered into what goes out, sealed
     /// while it waits, and a placeholder in what is kept once it has been handed to the transport. Never left in the app.
     pub secret: Vec<String>,
+    /// The in-app body goes out as this notification kind, with its default delivery (a page as `push`), instead of
+    /// `general` in the app.
+    pub notice: Option<Notice>,
+}
+
+/// An in-app message's notification kind (an app's declared `{app}.{id}`) and its default delivery (`inapp`, `push`,
+/// `email`), which each person may change.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Notice {
+    pub kind: String,
+    pub default: String,
 }
 
 /// One send, as recorded.
@@ -855,13 +962,14 @@ impl Kernel {
     }
 }
 
-/// The enabled channel connection for `kind`.
-async fn connection(tx: &mut Tx, tenant: Uuid, kind: &str) -> Result<Option<Uuid>> {
-    Ok(sqlx::query_scalar("select id from message_channel where tenant_id = $1 and kind = $2 and enabled")
+/// The enabled channel connection for `kind`, and the workspace's own price on it.
+async fn connection(tx: &mut Tx, tenant: Uuid, kind: &str) -> Result<Option<(Uuid, Option<Price>)>> {
+    let found: Option<(Uuid, Value)> = sqlx::query_as("select id, description from message_channel where tenant_id = $1 and kind = $2 and enabled")
         .bind(tenant)
         .bind(kind)
         .fetch_optional(&mut **tx)
-        .await?)
+        .await?;
+    Ok(found.map(|(id, d)| (id, serde_json::from_value::<ChannelDesc>(d).ok().and_then(|d| d.price))))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -875,12 +983,19 @@ async fn record(
     state: &str,
     reason: Option<&str>,
     pending: Option<Value>,
-    channel_id: Option<Uuid>,
+    via: Option<(Uuid, u32, Option<&Price>)>,
 ) -> Result<Sent> {
     let id = Uuid::now_v7();
+    let (channel_id, units, price) = match via {
+        Some((c, u, p)) => (Some(c), Some(u as i32), p),
+        None => (None, None, None),
+    };
+    // The estimate is written once, here; a provider's charge overwrites it (deliver, a report).
     sqlx::query(
-        "insert into message_send (tenant_id, id, template, channel, channel_id, recipient, user_id, entity, record_id, language, state, reason, pending) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+        "insert into message_send (tenant_id, id, template, channel, channel_id, recipient, user_id, entity, record_id, language, state, reason, pending, \
+           sent_by, units, cost, cost_currency, cost_source) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::numeric * $15, \
+           case when $16::text is null then null else $17 end, case when $16::text is null then null else 'estimate' end)",
     )
     .bind(ctx.tenant)
     .bind(id)
@@ -895,6 +1010,10 @@ async fn record(
     .bind(state)
     .bind(reason)
     .bind(pending)
+    .bind((!ctx.user.is_nil()).then_some(ctx.user))
+    .bind(units)
+    .bind(price.map(|p| p.each.as_str()))
+    .bind(price.map(|p| p.currency.as_str()))
     .execute(&mut **tx)
     .await?;
     Ok(Sent { id, channel: channel.into(), state: state.into(), reason: reason.map(str::to_string) })
@@ -965,6 +1084,11 @@ async fn send_with(k: &Kernel, tx: &mut Tx, ctx: &Ctx, m: &Message) -> Result<Ve
     if let Some(c) = m.channels.iter().find(|c| !ferrum_meta::MESSAGE_CHANNELS.contains(&c.as_str())) {
         return Err(Error::invalid(format!("{c} is not a channel")));
     }
+    if let Some(n) = &m.notice
+        && (n.kind.trim().is_empty() || n.kind.len() > 100 || !crate::notify::CHANNELS.contains(&n.default.as_str()))
+    {
+        return Err(Error::invalid(format!("a notice names its kind and a default of {}", crate::notify::CHANNELS.join(", "))));
+    }
     let promotional = def.category == MessageCategory::Promotional;
     let doc = record_view(k, tx, ctx, m.entity.as_deref(), m.record).await?;
     let settings = crate::settings::load(k, ctx, tx, &settings_named(&def)).await?;
@@ -1023,8 +1147,9 @@ async fn send_with(k: &Kernel, tx: &mut Tx, ctx: &Ctx, m: &Message) -> Result<Ve
                 "inapp" => {
                     let u = user.unwrap_or_default();
                     let title = message["title"].as_str().unwrap_or_default();
+                    let (kind, default) = m.notice.as_ref().map_or(("general", "inapp"), |n| (n.kind.as_str(), n.default.as_str()));
                     let told =
-                        crate::notify::send_kind(tx, ctx.tenant, u, "general", "inapp", title, message["text"].as_str(), m.entity.as_deref(), m.record).await?;
+                        crate::notify::send_kind(tx, ctx.tenant, u, kind, default, title, message["text"].as_str(), m.entity.as_deref(), m.record).await?;
                     let (state, why) = if told.is_some() { ("delivered", None) } else { ("skipped", Some("they turned these notices off")) };
                     record(tx, ctx, m, ch, to, language, state, why, None, None).await?
                 }
@@ -1049,11 +1174,16 @@ async fn send_with(k: &Kernel, tx: &mut Tx, ctx: &Ctx, m: &Message) -> Result<Ve
                 }
                 kind => {
                     let address = address.clone().unwrap_or_default();
-                    let channel_id = connection(tx, ctx.tenant, kind).await?;
-                    let refused = if channel_id.is_none() {
+                    let channel = connection(tx, ctx.tenant, kind).await?;
+                    let refused = if channel.is_none() {
                         Some("no channel configured".to_string())
-                    } else if promotional && opted_out(tx, ctx.tenant, &address, kind, &k.erased_marks(ctx.tenant, kind, &address).await?).await? {
+                    // A person's own words keep a number's stop too: only codes, receipts and the like go after one.
+                    } else if (promotional || def.key == REPLY_TEMPLATE)
+                        && opted_out(tx, ctx.tenant, &address, kind, &k.erased_marks(ctx.tenant, kind, &address).await?).await?
+                    {
                         Some("opted out".into())
+                    } else if promotional && cfg.consent_required.iter().any(|c| c == kind) && !consented(tx, ctx.tenant, &address, kind).await? {
+                        Some("no consent recorded".into())
                     } else {
                         over_limit(tx, ctx.tenant, &address, &cfg).await?
                     };
@@ -1069,7 +1199,9 @@ async fn send_with(k: &Kernel, tx: &mut Tx, ctx: &Ctx, m: &Message) -> Result<Ve
                         pending["message"] = Value::Null;
                         pending["sealed"] = json!(k.seal_message(ctx.tenant, &plain).await?);
                     }
-                    let sent = record(tx, ctx, m, ch, to, language, if held { "held" } else { "queued" }, None, Some(pending), channel_id).await?;
+                    let (channel_id, price) = channel.unwrap_or_default();
+                    let via = Some((channel_id, units(kind, &message), price.as_ref()));
+                    let sent = record(tx, ctx, m, ch, to, language, if held { "held" } else { "queued" }, None, Some(pending), via).await?;
                     let mut job = NewJob::new(DELIVER_KIND, json!({"send": sent.id}));
                     job.max_attempts = DELIVERY_ATTEMPTS;
                     job.priority = if promotional { crate::outbox::PRIORITY_BULK } else { crate::outbox::PRIORITY_URGENT };
@@ -1092,13 +1224,164 @@ async fn send_with(k: &Kernel, tx: &mut Tx, ctx: &Ctx, m: &Message) -> Result<Ve
     Ok(out)
 }
 
+// ── `ferrum.message`: the gate's way to send (S2-P3) ──
+
+/// The template of a person's own words, sent only to a record's counterparts.
+pub const REPLY_TEMPLATE: &str = "core.reply";
+
+/// What `ferrum.message` was given, checked where it enters, and whether `ctx` may send it: with a `record`, someone who
+/// reads it and may change it (no one outside); without, an administrator. [`REPLY_TEMPLATE`] needs a record, and goes
+/// only to a number the record's conversation already has (a send or a reply on it) or one of its phone fields.
+pub(crate) async fn from_capability(k: &Kernel, tx: &mut Tx, ctx: &Ctx, input: &Value) -> Result<Message> {
+    let bad = |field: &str, why: &str| Error::field(field, why);
+    let input = input.as_object().ok_or_else(|| Error::invalid("ferrum.message takes an object"))?;
+    if let Some(other) = input.keys().find(|k| !["template", "entity", "record", "to", "channels", "all", "values"].contains(&k.as_str())) {
+        return Err(bad(other, "is not something ferrum.message takes"));
+    }
+    let template = input.get("template").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty() && t.chars().count() <= 100);
+    let template = template.ok_or_else(|| bad("template", "a template's key, at most 100 characters"))?.to_string();
+    let entity = match input.get("entity") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_str().filter(|e| ctx.schema.entity(e).is_some()).ok_or_else(|| bad("entity", "an entity of this workspace"))?.to_string()),
+    };
+    let record = match input.get("record") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_str().and_then(|s| s.parse::<Uuid>().ok()).ok_or_else(|| bad("record", "a record's id"))?),
+    };
+    if entity.is_some() != record.is_some() {
+        return Err(bad("record", "a record is named by its entity and its id, both"));
+    }
+    let to = input.get("to").and_then(Value::as_array).filter(|t| (1..=50).contains(&t.len())).ok_or_else(|| bad("to", "one to fifty recipients"))?;
+    let to = to
+        .iter()
+        .map(|r| match r {
+            Value::String(s) if !s.trim().is_empty() && s.len() <= 254 => Ok(Recipient::address(s)),
+            Value::Object(_) => Recipient::from_value(r),
+            _ => Err(bad("to", "each recipient is an address, a number or {email, phone, user, language, time_zone}")),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let channels = match input.get("channels") {
+        None | Some(Value::Null) => vec![],
+        Some(v) => v
+            .as_array()
+            .filter(|c| c.len() <= ferrum_meta::MESSAGE_CHANNELS.len())
+            .into_iter()
+            .flatten()
+            .map(|c| c.as_str().filter(|c| ferrum_meta::MESSAGE_CHANNELS.contains(c)).map(str::to_string))
+            .collect::<Option<Vec<_>>>()
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| bad("channels", "some of email, text, chat, inapp"))?,
+    };
+    let all = match input.get("all") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad("all", "true or false"))?,
+    };
+    let values = match input.get("values") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(m)) if m.len() <= 50 && m.values().all(|v| v.as_str().is_some_and(|s| s.chars().count() <= 4000)) => m.clone(),
+        Some(_) => return Err(bad("values", "names to texts of at most 4000 characters")),
+    };
+    // Who may send it.
+    match (&entity, record) {
+        (Some(e), Some(id)) => {
+            if ctx.outside {
+                return Err(Error::Forbidden("people outside do not send messages from a record".into()));
+            }
+            k.may_attach_tx(ctx, tx, e, id).await.map_err(|err| match err {
+                Error::Forbidden(_) => Error::Forbidden("only someone who may change this record sends messages from it".into()),
+                other => other,
+            })?;
+        }
+        _ if template == REPLY_TEMPLATE => return Err(bad("record", "a reply is sent from a record")),
+        _ => admin_only(ctx).map_err(|_| Error::Forbidden("a message about no record is an administrator's".into()))?,
+    }
+    if template == REPLY_TEMPLATE
+        && let (Some(e), Some(id)) = (&entity, record)
+    {
+        let (cfg, _) = workspace(tx, ctx.tenant).await?;
+        let ent = k.entity(ctx, e)?;
+        let doc = k.get_tx(ctx, tx, e, id, false).await?;
+        let on_record: Vec<String> = ent
+            .def
+            .fields
+            .iter()
+            .filter(|f| f.ftype == FieldType::Phone)
+            .filter_map(|f| doc.get(&f.name).and_then(Value::as_str))
+            .filter_map(|p| international(p, &cfg).ok())
+            .collect();
+        for r in &to {
+            let number = r.phone.as_deref().and_then(|p| international(p, &cfg).ok());
+            let Some(number) = number.filter(|_| r.email.is_none() && r.user.is_none()) else {
+                return Err(bad("to", "a reply goes to a number"));
+            };
+            let in_conversation: bool = sqlx::query_scalar(
+                "select exists (select 1 from message_send where tenant_id = $1 and entity = $2 and record_id = $3 and recipient = $4 and state <> 'skipped')",
+            )
+            .bind(ctx.tenant)
+            .bind(e)
+            .bind(id)
+            .bind(&number)
+            .fetch_one(&mut **tx)
+            .await?;
+            if !in_conversation && !on_record.contains(&number) {
+                return Err(Error::Forbidden(format!("{number} is not in this record's conversation")));
+            }
+        }
+    }
+    Ok(Message { template, entity, record, to, channels, all, values, ..Default::default() })
+}
+
+/// Whether `address` gave its consent to promotional messages on `channel` (a recorded `granted`).
+async fn consented(tx: &mut Tx, tenant: Uuid, address: &str, channel: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from contact_consent where tenant_id = $1 and purpose = 'marketing' and channel = $3 and granted and lower(email::text) = lower($2))",
+    )
+    .bind(tenant)
+    .bind(address)
+    .bind(channel)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// What one text or chat-app message counts as (S2-P1; telecom counts with this too): a chat-app message is 1 when it is
+/// a provider's template, 0 as free text; a text message is its segments, 160 seven-bit characters in one (153 each when
+/// it is split; an extension character counts two), else 70 UTF-16 units (67 each when split).
+pub fn units(kind: &str, message: &Value) -> u32 {
+    if kind == "chat" {
+        return u32::from(message["template_name"].as_str().is_some_and(|t| !t.is_empty()));
+    }
+    let t = message["text"].as_str().unwrap_or_default();
+    if t.is_empty() {
+        return 0;
+    }
+    const BASIC: &str = "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà";
+    const EXTENDED: &str = "^{}\\[~]|€\u{0C}";
+    let seven: Option<u32> = t
+        .chars()
+        .map(|c| {
+            if BASIC.contains(c) {
+                Some(1)
+            } else if EXTENDED.contains(c) {
+                Some(2)
+            } else {
+                None
+            }
+        })
+        .sum();
+    let (n, one, each) = match seven {
+        Some(n) => (n, 160, 153),
+        None => (t.encode_utf16().count() as u32, 70, 67),
+    };
+    if n <= one { 1 } else { n.div_ceil(each) }
+}
+
 /// Why one more text or chat-app message would pass a limit: the workspace's an hour, or the recipient's. Sends wait for
-/// one another in a workspace while they count.
+/// one another in a workspace while they count. Replies do not count.
 async fn over_limit(tx: &mut Tx, tenant: Uuid, address: &str, s: &Settings) -> Result<Option<String>> {
     sqlx::query("select pg_advisory_xact_lock(hashtextextended('ferrum.messages ' || $1::text, 0))").bind(tenant).execute(&mut **tx).await?;
     let (all, theirs): (i64, i64) = sqlx::query_as(
         "select count(*), count(*) filter (where recipient = $2) from message_send \
-         where tenant_id = $1 and channel in ('text', 'chat') and state <> 'skipped' and created_at > now() - interval '1 hour'",
+         where tenant_id = $1 and channel in ('text', 'chat') and direction = 'out' and state <> 'skipped' and created_at > now() - interval '1 hour'",
     )
     .bind(tenant)
     .bind(address)
@@ -1269,8 +1552,25 @@ pub struct ChannelDesc {
     /// Where an answer says the message was simulated (`true`): the send is marked so, never back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulated_at: Option<String>,
+    /// Where an answer gives the provider's charge (its absolute value is kept), and its currency; without that, the
+    /// currency of `price`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency_at: Option<String>,
+    /// The workspace's own price of one unit ([`units`]), for an estimate where the provider says none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<Price>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbound: Option<Inbound>,
+}
+
+/// A price: a non-negative decimal and its currency's three letters.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Price {
+    pub each: String,
+    pub currency: String,
 }
 
 /// What the provider calls back with (`POST /api/messages/inbound/{channel}`): authenticated by `auth` `hmac` (the
@@ -1309,6 +1609,51 @@ pub struct Inbound {
     /// as "a simulated reply".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulated_at: Option<String>,
+    /// The provider's check before it calls (`GET` on the inbound address, Meta's `hub.challenge`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handshake: Option<crate::connections::inbound::Handshake>,
+    /// Where a call holds an array of delivery reports, and of replies; none: the call is one item. The other pointers
+    /// are read in each item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reports_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replies_at: Option<String>,
+    /// The provider's id of a reply; none: the digest of the item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_id_at: Option<String>,
+    /// Taken off the sender when it starts with it (`whatsapp:`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_prefix: Option<String>,
+    /// The provider writes numbers in international form without the `+`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_plus: bool,
+    /// A report's charge and its currency, in the item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency_at: Option<String>,
+}
+
+/// `s` as a non-negative decimal's text (a provider writes a charge negative: its absolute value), at most twelve
+/// digits before the point and six after; anything else is none.
+fn amount(s: &str) -> Option<String> {
+    let t = s.trim().trim_start_matches(['-', '+']);
+    let (whole, part) = t.split_once('.').unwrap_or((t, ""));
+    let digits = |d: &str| d.bytes().all(|b| b.is_ascii_digit());
+    (!whole.is_empty() && whole.len() <= 12 && part.len() <= 6 && digits(whole) && digits(part)).then(|| t.to_string())
+}
+
+/// Three capital letters.
+fn currency(s: &str) -> bool {
+    s.len() == 3 && s.bytes().all(|b| b.is_ascii_uppercase())
+}
+
+/// A provider's charge in `v` (`cost_at`, its currency at `currency_at`, else the price's): `(amount, currency)`, or none
+/// when either is missing or is not one.
+fn charge(v: &Value, cost_at: Option<&str>, currency_at: Option<&str>, price: Option<&Price>) -> Option<(String, String)> {
+    let cost = amount(&at(v, cost_at)?)?;
+    let cur = at(v, currency_at).map(|c| c.trim().to_uppercase()).or_else(|| price.map(|p| p.currency.clone()))?;
+    currency(&cur).then_some((cost, cur))
 }
 
 impl ChannelDesc {
@@ -1332,8 +1677,23 @@ impl ChannelDesc {
                 }
             }
         }
-        let inbound = self.inbound.iter().flat_map(|i| [&i.send_at, &i.simulated_at]);
-        for p in [&self.id_at, &self.error_at, &self.simulated_at].into_iter().chain(inbound).flatten() {
+        let inbound = self.inbound.iter().flat_map(|i| {
+            [
+                &i.send_at,
+                &i.simulated_at,
+                &i.id_at,
+                &i.status_at,
+                &i.error_at,
+                &i.from_at,
+                &i.text_at,
+                &i.reports_at,
+                &i.replies_at,
+                &i.reply_id_at,
+                &i.cost_at,
+                &i.currency_at,
+            ]
+        });
+        for p in [&self.id_at, &self.error_at, &self.simulated_at, &self.cost_at, &self.currency_at].into_iter().chain(inbound).flatten() {
             if !p.starts_with('/') {
                 return Some(format!("{p} is not a JSON pointer (/a/0/b)"));
             }
@@ -1345,6 +1705,14 @@ impl ChannelDesc {
             if i.statuses.values().any(|s| !["sent", "delivered", "failed"].contains(&s.as_str())) {
                 return Some("inbound.statuses map a provider's status to sent, delivered or failed".into());
             }
+            if let Some(p) = i.handshake.as_ref().and_then(|h| h.problem()) {
+                return Some(format!("inbound.{p}"));
+            }
+        }
+        if let Some(p) = &self.price
+            && (amount(&p.each).is_none_or(|_| p.each.trim().starts_with('-')) || !currency(&p.currency))
+        {
+            return Some("price is {each: a decimal of 0 or more, currency: three capital letters}".into());
         }
         None
     }
@@ -1463,12 +1831,15 @@ impl Kernel {
         error: Option<&str>,
         content: Option<Value>,
         simulated: bool,
+        cost: Option<(String, String)>,
     ) -> Result<()> {
         let mut tx = self.db.system_tenant_tx(tenant).await?;
+        // A provider's charge replaces the estimate, whatever the state (a report may have moved it on meanwhile).
         sqlx::query(
             "update message_send set state = case when state in ('queued', 'held') then $3 else state end, provider_id = coalesce(provider_id, $4), \
              error = case when state in ('queued', 'held') then $5 else error end, content = coalesce($6, content), pending = null, \
-             simulated = simulated or $7, updated_at = now() where tenant_id = $1 and id = $2",
+             simulated = simulated or $7, cost = coalesce($8::numeric, cost), cost_currency = coalesce($9, cost_currency), \
+             cost_source = case when $8::text is null then cost_source else 'provider' end, updated_at = now() where tenant_id = $1 and id = $2",
         )
         .bind(tenant)
         .bind(id)
@@ -1477,6 +1848,8 @@ impl Kernel {
         .bind(error.map(|e| e.chars().take(1000).collect::<String>()))
         .bind(content)
         .bind(simulated)
+        .bind(cost.as_ref().map(|c| c.0.as_str()))
+        .bind(cost.as_ref().map(|c| c.1.as_str()))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -1525,7 +1898,7 @@ impl Kernel {
                 .await?;
         tx.commit().await?;
         let Some((desc, has_secrets)) = channel else {
-            self.settle(tenant, id, "failed", None, Some("the channel was removed or turned off"), None, false).await?;
+            self.settle(tenant, id, "failed", None, Some("the channel was removed or turned off"), None, false, None).await?;
             return Ok(json!({"failed": "no channel"}));
         };
         let desc: ChannelDesc = serde_json::from_value(desc).map_err(Error::internal)?;
@@ -1547,7 +1920,7 @@ impl Kernel {
                 }
                 sink.push((tenant, to.to_string(), message.clone()));
             }
-            self.settle(tenant, id, "delivered", Some(&format!("test-{id}")), None, Some(json!({"to": to, "message": content})), false).await?;
+            self.settle(tenant, id, "delivered", Some(&format!("test-{id}")), None, Some(json!({"to": to, "message": content})), false, None).await?;
             return Ok(json!({"delivered": "test"}));
         }
         let secrets: Value = match has_secrets {
@@ -1571,9 +1944,18 @@ impl Kernel {
         mask.extend(encodings(&echoed));
         mask.sort_by_key(|m| std::cmp::Reverse(m.len()));
         let hide = |s: String| masked(&Value::String(s), &mask).as_str().unwrap_or_default().to_string();
-        let vars = json!({"to": to, "text": message["text"], "template_name": message["template_name"], "values": message["values"],
-                          "from": desc.from, "secret": secrets, "language": pending["language"],
+        // The channel's public address, for a provider told per request where to report (empty without one).
+        let inbound = match channel_id {
+            Some(c) => self.link_base(tenant).await.map(|b| format!("{b}/api/messages/inbound/{c}")).unwrap_or_default(),
+            None => String::new(),
+        };
+        let mut vars = json!({"to": to, "text": message["text"], "template_name": message["template_name"], "values": message["values"],
+                          "from": desc.from, "secret": secrets, "language": pending["language"], "inbound": inbound,
                           "send": id, "kept": kept, "promotional": pending["promotional"] == json!(true)});
+        // What a message has not (a text's template, a channel's sender) is undefined, so it renders empty, not "none".
+        if let Some(m) = vars.as_object_mut() {
+            m.retain(|_, v| !v.is_null());
+        }
         let r = |s: &str| render(s, false, &vars, false);
         // The described call goes through the connections' guard (BD-29): the address checked hop by hop, a time and size limit.
         let outcome = async {
@@ -1586,7 +1968,11 @@ impl Kernel {
             } else if !desc.form.is_empty() {
                 let mut f = reqwest::Url::parse("http://form/").map_err(Error::internal)?;
                 for (k, v) in &desc.form {
-                    f.query_pairs_mut().append_pair(k, &r(v)?);
+                    // A field that renders empty is not sent (a free text has no template, a template no body).
+                    let v = r(v)?;
+                    if !v.is_empty() {
+                        f.query_pairs_mut().append_pair(k, &v);
+                    }
                 }
                 Some((f.query().unwrap_or_default().as_bytes().to_vec(), "application/x-www-form-urlencoded".to_string()))
             } else {
@@ -1602,7 +1988,8 @@ impl Kernel {
         match outcome {
             Ok((status, answer)) if (200..300).contains(&status) => {
                 let simulated = at(&answer, desc.simulated_at.as_deref()).is_some_and(|v| v == "true");
-                self.settle(tenant, id, "sent", at(&answer, desc.id_at.as_deref()).as_deref(), None, None, simulated).await?;
+                let cost = charge(&answer, desc.cost_at.as_deref(), desc.currency_at.as_deref(), desc.price.as_ref());
+                self.settle(tenant, id, "sent", at(&answer, desc.id_at.as_deref()).as_deref(), None, None, simulated, cost).await?;
                 Ok(json!({"sent": status}))
             }
             Ok((status, answer)) if temporary.contains(&status) && !last => {
@@ -1611,13 +1998,13 @@ impl Kernel {
             Ok((status, answer)) => {
                 let why =
                     hide(format!("{status}: {}", at(&answer, desc.error_at.as_deref()).unwrap_or_else(|| answer.to_string().chars().take(300).collect())));
-                self.settle(tenant, id, "failed", None, Some(&why), None, false).await?;
+                self.settle(tenant, id, "failed", None, Some(&why), None, false, None).await?;
                 Ok(json!({"failed": status}))
             }
             Err(Error::Unavailable(m)) if !last => Err(Error::Unavailable(hide(m))),
             Err(e) => {
                 let why = hide(e.to_string());
-                self.settle(tenant, id, "failed", None, Some(&why), None, false).await?;
+                self.settle(tenant, id, "failed", None, Some(&why), None, false, None).await?;
                 Ok(json!({"failed": why}))
             }
         }
@@ -1723,23 +2110,66 @@ impl Kernel {
         Ok(())
     }
 
-    /// A provider's call to a channel (`POST /api/messages/inbound/{channel}`, no session): a delivery report moves its
-    /// send on (never back), a reply with a stop or start word records the number's choice, once. One unknown, unsigned
-    /// or wrongly signed is refused and counted, and so is a reply that recorded a choice sent again.
-    pub async fn message_inbound(&self, channel: Uuid, headers: &BTreeMap<String, String>, query: &BTreeMap<String, String>, body: &[u8]) -> Result<Value> {
+    /// The enabled channel `id` with an inbound part and secrets: `(tenant, kind, description, inbound, secrets)`. Any
+    /// other is counted as unknown and refused the same way.
+    async fn inbound_channel(&self, id: Uuid) -> Result<(Uuid, String, ChannelDesc, Inbound, BTreeMap<String, String>)> {
         let mut tx = self.db.system_tx().await?;
         let row: Option<(Uuid, String, Value, bool)> =
             sqlx::query_as("select tenant_id, kind, description, has_secrets from message_channel where id = $1 and enabled")
-                .bind(channel)
+                .bind(id)
                 .fetch_optional(&mut *tx)
                 .await?;
         tx.commit().await?;
-        let found = row.filter(|r| r.3).and_then(|(t, k, d, _)| Some((t, k, serde_json::from_value::<ChannelDesc>(d).ok()?.inbound?)));
-        let Some((tenant, kind, inbound)) = found else {
+        let found = row.filter(|r| r.3).and_then(|(t, k, d, _)| {
+            let d = serde_json::from_value::<ChannelDesc>(d).ok()?;
+            Some((t, k, d.inbound.clone()?, d))
+        });
+        let Some((tenant, kind, inbound, desc)) = found else {
             REFUSED_UNKNOWN.fetch_add(1, Ordering::Relaxed);
             return Err(Error::NotFound("channel".into()));
         };
-        let secrets: BTreeMap<String, String> = serde_json::from_str(&self.kept_alone(&channel_place(tenant, channel)).await?).map_err(Error::internal)?;
+        let secrets: BTreeMap<String, String> = serde_json::from_str(&self.kept_alone(&channel_place(tenant, id)).await?).map_err(Error::internal)?;
+        Ok((tenant, kind, desc, inbound, secrets))
+    }
+
+    /// One more inbound call refused on channel `id`.
+    async fn refused_inbound(&self, tenant: Uuid, id: Uuid) -> Result<()> {
+        let mut tx = self.db.system_tenant_tx(tenant).await?;
+        sqlx::query("update message_channel set refused = refused + 1 where tenant_id = $1 and id = $2").bind(tenant).bind(id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// A provider's check before it calls (`GET /api/messages/inbound/{channel}`, no session): the challenge, when the
+    /// channel describes a handshake, its token equals the secret it names (compared in constant time) and the query
+    /// carries each expected value; otherwise not found, and counted.
+    pub async fn message_handshake(&self, channel: Uuid, query: &BTreeMap<String, String>) -> Result<String> {
+        let (tenant, _, _, inbound, secrets) = self.inbound_channel(channel).await?;
+        let Some(h) = inbound.handshake else {
+            REFUSED_UNKNOWN.fetch_add(1, Ordering::Relaxed);
+            return Err(Error::NotFound("channel".into()));
+        };
+        let held = secrets.get(&h.secret).map(String::as_str).unwrap_or_default();
+        let given = query.get(&h.token).map(String::as_str).unwrap_or_default();
+        let same = !held.is_empty() && subtle_eq(given.as_bytes(), held.as_bytes());
+        match query.get(&h.challenge) {
+            Some(c) if same && h.expect.iter().all(|(k, v)| query.get(k) == Some(v)) && !c.is_empty() && c.len() <= 512 => Ok(c.clone()),
+            _ => {
+                self.refused_inbound(tenant, channel).await?;
+                Err(Error::NotFound("channel".into()))
+            }
+        }
+    }
+
+    /// A provider's call to a channel (`POST /api/messages/inbound/{channel}`, no session), S2-P1. Unknown, unsigned or
+    /// wrongly signed: refused and counted. Its items (an array at `reports_at` and `replies_at`, or the call itself) are
+    /// applied in one transaction, all or none: a delivery report moves its send on, never back, and takes the provider's
+    /// charge; anything else from a number is a reply, kept once (by the provider's id of it, else the digest of the
+    /// item: a retry or a replay is a duplicate and changes nothing), filed on the record of the latest send to that
+    /// number on that channel kind in [`REPLY_DAYS`], a stop or start word recording the number's choice, and
+    /// [`RECEIVED_TOPIC`] committed with it. Answers `{reports, replies, duplicates}`.
+    pub async fn message_inbound(&self, channel: Uuid, headers: &BTreeMap<String, String>, query: &BTreeMap<String, String>, body: &[u8]) -> Result<Value> {
+        let (tenant, kind, desc, inbound, secrets) = self.inbound_channel(channel).await?;
         let header = |h: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(h)).map(|(_, v)| v.trim().to_string());
         let secret = secrets.get(&inbound.secret).cloned().unwrap_or_default();
         let ok = !secret.is_empty()
@@ -1753,18 +2183,13 @@ impl Kernel {
                 }),
                 _ => inbound.header.as_deref().map_or_else(|| query.get("token").cloned(), header).is_some_and(|t| subtle_eq(t.as_bytes(), secret.as_bytes())),
             };
-        let refuse = || async {
-            let mut tx = self.db.system_tenant_tx(tenant).await?;
-            sqlx::query("update message_channel set refused = refused + 1 where tenant_id = $1 and id = $2")
-                .bind(tenant)
-                .bind(channel)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            Err::<Value, _>(Error::Unauthorized("this call is not signed by the channel's provider".into()))
-        };
         if !ok {
-            return refuse().await;
+            self.refused_inbound(tenant, channel).await?;
+            return Err(Error::Unauthorized("this call is not signed by the channel's provider".into()));
+        }
+        let too_large = |what: String| Error::Refused { code: "payload_too_large", status: 413, message: what, pointer: None };
+        if body.len() > MAX_INBOUND_BYTES {
+            return Err(too_large(format!("a call is at most {MAX_INBOUND_BYTES} bytes")));
         }
         let form = header("content-type").is_some_and(|c| c.starts_with("application/x-www-form-urlencoded"));
         let said: Value = if form {
@@ -1774,75 +2199,210 @@ impl Kernel {
         } else {
             serde_json::from_slice(body).map_err(|_| Error::invalid("not JSON"))?
         };
+        let list = |p: &Option<String>| match p {
+            Some(p) => said.pointer(p).and_then(Value::as_array).cloned().unwrap_or_default(),
+            None => vec![said.clone()],
+        };
+        let reports = list(&inbound.reports_at);
+        // Without their own array, replies are the same items: one a report took is not a reply too.
+        let same = inbound.replies_at.is_none();
+        let replies = if same { reports.clone() } else { list(&inbound.replies_at) };
+        let items = if same { reports.len() } else { reports.len() + replies.len() };
+        if items > MAX_INBOUND_ITEMS {
+            return Err(too_large(format!("a call has at most {MAX_INBOUND_ITEMS} items")));
+        }
         let mut tx = self.db.system_tenant_tx(tenant).await?;
-        let status = at(&said, inbound.status_at.as_deref());
-        let provider_id = at(&said, inbound.id_at.as_deref());
-        let send = at(&said, inbound.send_at.as_deref()).and_then(|s| s.parse::<Uuid>().ok());
-        let simulated = at(&said, inbound.simulated_at.as_deref()).is_some_and(|v| v == "true");
-        if let Some(status) = status
-            && (send.is_some() || provider_id.is_some())
-        {
-            let Some(state) = inbound.statuses.get(&status) else {
-                tx.commit().await?;
-                return Ok(json!({"ignored": status}));
-            };
+        let (cfg, _) = workspace(&mut tx, tenant).await?;
+        let mut handled = vec![false; reports.len()];
+        for (i, item) in reports.iter().enumerate() {
+            let state = at(item, inbound.status_at.as_deref()).and_then(|s| inbound.statuses.get(&s).cloned());
+            let provider_id = at(item, inbound.id_at.as_deref());
+            let send = at(item, inbound.send_at.as_deref()).and_then(|s| s.parse::<Uuid>().ok());
+            // A status the channel does not map is not a report: it may be a reply on the same address.
+            let Some(state) = state.filter(|_| send.is_some() || provider_id.is_some()) else { continue };
+            let simulated = at(item, inbound.simulated_at.as_deref()).is_some_and(|v| v == "true");
+            let cost = charge(item, inbound.cost_at.as_deref(), inbound.currency_at.as_deref(), desc.price.as_ref());
             // Forward only: a late "sent" does not undo "delivered"; a failure is final. The send it names (else the one
-            // with its provider's id) takes the provider's id and the simulated mark whether or not it moves.
-            let moved: Vec<bool> = sqlx::query_scalar(
+            // with its provider's id) takes the provider's id, its charge and the simulated mark whether or not it moves.
+            sqlx::query(
                 "with o as (select id, state not in ('failed', 'skipped') \
                    and (case state when 'delivered' then 3 when 'sent' then 2 else 1 end) < (case $4 when 'sent' then 2 else 3 end) as forward \
-                   from message_send where tenant_id = $1 and channel_id = $2 and (id = $3 or ($3::uuid is null and provider_id = $6)) for update) \
+                   from message_send where tenant_id = $1 and channel_id = $2 and direction = 'out' and (id = $3 or ($3::uuid is null and provider_id = $6)) for update) \
                  update message_send s set state = case when o.forward then $4 else s.state end, \
                    error = case when o.forward then coalesce($5, s.error) else s.error end, provider_id = coalesce(s.provider_id, $6), \
-                   simulated = s.simulated or $7, updated_at = now() \
-                 from o where s.tenant_id = $1 and s.id = o.id returning o.forward",
+                   simulated = s.simulated or $7, cost = coalesce($8::numeric, s.cost), cost_currency = coalesce($9, s.cost_currency), \
+                   cost_source = case when $8::text is null then s.cost_source else 'provider' end, updated_at = now() \
+                 from o where s.tenant_id = $1 and s.id = o.id",
             )
             .bind(tenant)
             .bind(channel)
             .bind(send)
-            .bind(state)
-            .bind(at(&said, inbound.error_at.as_deref()))
+            .bind(&state)
+            .bind(at(item, inbound.error_at.as_deref()).map(|e| e.chars().take(1000).collect::<String>()))
             .bind(&provider_id)
             .bind(simulated)
-            .fetch_all(&mut *tx)
+            .bind(cost.as_ref().map(|c| c.0.as_str()))
+            .bind(cost.as_ref().map(|c| c.1.as_str()))
+            .execute(&mut *tx)
             .await?;
-            tx.commit().await?;
-            return Ok(json!({"updated": moved.iter().filter(|m| **m).count()}));
+            handled[i] = true;
         }
-        if let (Some(from), Some(text)) = (at(&said, inbound.from_at.as_deref()), at(&said, inbound.text_at.as_deref())) {
-            let (cfg, _) = workspace(&mut tx, tenant).await?;
-            let word = text.trim().to_uppercase();
-            let choice = if inbound.stop.iter().any(|w| w.to_uppercase() == word) {
+        let (mut taken, mut duplicates) = (0, 0);
+        for (i, item) in replies.iter().enumerate() {
+            if same && handled[i] {
+                continue;
+            }
+            let Some(raw) = at(item, inbound.from_at.as_deref()) else { continue };
+            let raw = inbound.from_prefix.as_deref().and_then(|p| raw.trim().strip_prefix(p)).unwrap_or(raw.trim());
+            // The sender's number as the platform writes numbers; one that is not a number is not a reply.
+            let number = if inbound.from_plus {
+                let digits = raw.trim_start_matches('+');
+                match (7..=15).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) && !digits.starts_with('0') {
+                    true => format!("+{digits}"),
+                    false => continue,
+                }
+            } else {
+                match international(raw, &cfg) {
+                    Ok(n) => n,
+                    Err(_) => continue,
+                }
+            };
+            let provider_id = at(item, inbound.reply_id_at.as_deref())
+                .filter(|p| !p.is_empty())
+                .map(|p| p.chars().take(200).collect::<String>())
+                .unwrap_or_else(|| format!("sha256:{}", hex::encode(Sha256::digest(item.to_string()))));
+            let text = at(item, inbound.text_at.as_deref()).map(|t| t.chars().take(MAX_REPLY_CHARS).collect::<String>());
+            let simulated = at(item, inbound.simulated_at.as_deref()).is_some_and(|v| v == "true");
+            // The thread is what the platform itself sent to that number, never what the sender says.
+            let thread: Option<(Uuid, Option<String>, Option<Uuid>, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+                "select id, entity, record_id, user_id, sent_by from message_send where tenant_id = $1 and direction = 'out' and channel = $2 \
+                   and recipient = $3 and state <> 'skipped' and created_at > now() - make_interval(days => $4) order by created_at desc, id desc limit 1",
+            )
+            .bind(tenant)
+            .bind(&kind)
+            .bind(&number)
+            .bind(REPLY_DAYS)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let (thread, entity, record_id, user_id, sent_by) = thread.unwrap_or_default();
+            let id: Option<Uuid> = sqlx::query_scalar(
+                "insert into message_send (tenant_id, id, direction, state, channel, channel_id, recipient, provider_id, content, entity, record_id, user_id, simulated) \
+                 values ($1, $2, 'in', 'received', $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+                 on conflict (tenant_id, channel_id, provider_id) where direction = 'in' do nothing returning id",
+            )
+            .bind(tenant)
+            .bind(Uuid::now_v7())
+            .bind(&kind)
+            .bind(channel)
+            .bind(&number)
+            .bind(&provider_id)
+            .bind(json!({"text": text}))
+            .bind(&entity)
+            .bind(record_id)
+            .bind(user_id)
+            .bind(simulated)
+            .fetch_optional(&mut *tx)
+            .await?;
+            // A provider's retry, or a call captured and sent again: kept once, nothing done again.
+            let Some(id) = id else {
+                duplicates += 1;
+                continue;
+            };
+            taken += 1;
+            let word = text.as_deref().unwrap_or_default().trim().to_uppercase();
+            let said_word = |words: &[String]| words.iter().any(|w| w.to_uppercase() == word);
+            let choice = if said_word(&inbound.stop) {
                 Some(false)
-            } else if inbound.start.iter().any(|w| w.to_uppercase() == word) {
+            } else if said_word(&inbound.start) {
                 Some(true)
             } else {
                 None
             };
-            let number = international(&from, &cfg).map_err(Error::invalid)?;
             if let Some(granted) = choice {
-                // Taken once: nothing the channel checks has a time in it, so a reply captured and sent again would undo a
-                // later choice. A delivery report needs no such guard: it only ever moves its send forward.
-                let fresh = sqlx::query("insert into message_reply_seen (tenant_id, channel_id, digest) values ($1, $2, $3) on conflict do nothing")
-                    .bind(tenant)
-                    .bind(channel)
-                    .bind(hex::encode(Sha256::digest(body)))
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected()
-                    == 1;
-                if !fresh {
-                    tx.rollback().await?;
-                    return refuse().await;
-                }
                 let source = if simulated { "a simulated reply" } else { "a reply to a message" };
                 record_choice(&mut tx, tenant, None, &number, &kind, granted, source).await?;
             }
-            tx.commit().await?;
-            return Ok(json!({"reply": true, "opted_in": choice}));
+            // No number and no words in the event: who reads it reads the message as its record allows.
+            let thread = (!thread.is_nil()).then_some(thread);
+            let event = json!({"send": id, "channel": kind, "thread": thread, "sent_by": sent_by, "simulated": simulated});
+            crate::outbox::enqueue(&mut tx, tenant, RECEIVED_TOPIC, entity.as_deref(), record_id, event).await?;
         }
         tx.commit().await?;
-        Ok(json!({"ignored": true}))
+        Ok(json!({"reports": handled.iter().filter(|h| **h).count(), "replies": taken, "duplicates": duplicates}))
+    }
+
+    /// A message received (an inbound row of the message log), for an app's sink on [`RECEIVED_TOPIC`] (system):
+    /// `{id, channel, from, text, received_at, entity, record_id, thread, sent_by, simulated}`, `thread` the send it was
+    /// filed by. None when there is no such message.
+    pub async fn received_message(&self, tx: &mut Tx, tenant: Uuid, id: Uuid) -> Result<Option<Value>> {
+        Ok(sqlx::query_scalar(
+            "select jsonb_build_object('id', i.id, 'channel', i.channel, 'from', i.recipient, 'text', i.content->'text', 'received_at', i.created_at, \
+               'entity', i.entity, 'record_id', i.record_id, 'simulated', i.simulated, 'thread', o.id, 'sent_by', o.sent_by) \
+             from message_send i left join lateral (select id, sent_by from message_send o where o.tenant_id = i.tenant_id and o.direction = 'out' \
+               and o.channel = i.channel and o.recipient = i.recipient and o.entity is not distinct from i.entity and o.record_id = i.record_id \
+               and o.state <> 'skipped' and o.created_at <= i.created_at order by o.created_at desc, o.id desc limit 1) o on true \
+             where i.tenant_id = $1 and i.id = $2 and i.direction = 'in'",
+        )
+        .bind(tenant)
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?)
+    }
+
+    /// Files a message received unfiled on `entity`'s record `record` (an app's sink that made or found the record):
+    /// whether it was filed. A message already filed stays where it is; the record must be one `ctx` reads.
+    pub async fn file_message(&self, tx: &mut Tx, ctx: &Ctx, id: Uuid, entity: &str, record: Uuid) -> Result<bool> {
+        self.get_tx(ctx, tx, entity, record, false).await?;
+        let n = sqlx::query(
+            "update message_send set entity = $3, record_id = $4, updated_at = now() where tenant_id = $1 and id = $2 and direction = 'in' and entity is null",
+        )
+        .bind(ctx.tenant)
+        .bind(id)
+        .bind(entity)
+        .bind(record)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        Ok(n == 1)
+    }
+
+    /// Records a person's own word on promotional messages on `channel` (`email`, `text`, `chat`), given in app code (a
+    /// form's tick, an opt-in at a till), in the caller's transaction; audited as staff's choice is.
+    pub async fn record_message_consent(&self, tx: &mut Tx, ctx: &Ctx, address: &str, channel: &str, granted: bool, source: &str) -> Result<()> {
+        let address = match channel {
+            "email" => crate::privacy::checked_email(address)?,
+            "text" | "chat" => international(address, &workspace(tx, ctx.tenant).await?.0).map_err(|e| Error::field("address", e))?,
+            _ => return Err(Error::field("channel", "email, text or chat")),
+        };
+        let source: String = source.trim().chars().take(200).collect();
+        if source.is_empty() {
+            return Err(Error::field("source", "say where the person gave it"));
+        }
+        record_choice(tx, ctx.tenant, (!ctx.user.is_nil()).then_some(ctx.user), &address, channel, granted, &source).await
+    }
+
+    /// What text and chat-app messages cost from `from` to `to` (dates, `to` included), administrators only:
+    /// `{rows: [{channel, currency, source, sends, units, cost}]}`, a row per channel, currency and source.
+    pub async fn message_costs(&self, ctx: &Ctx, from: chrono::NaiveDate, to: chrono::NaiveDate) -> Result<Value> {
+        admin_only(ctx)?;
+        if to < from || (to - from).num_days() > 366 {
+            return Err(Error::field("to", "a span of at most a year, from a date to one after it"));
+        }
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let rows: Vec<Value> = sqlx::query_scalar(
+            "select jsonb_build_object('channel', channel, 'currency', cost_currency, 'source', cost_source, 'sends', count(*), \
+               'units', coalesce(sum(units), 0), 'cost', sum(cost)::text) \
+             from message_send where tenant_id = $1 and direction = 'out' and cost is not null \
+               and created_at >= $2::date and created_at < $3::date + 1 \
+             group by channel, cost_currency, cost_source order by channel, cost_currency, cost_source",
+        )
+        .bind(ctx.tenant)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(json!({"rows": rows}))
     }
 }
 
@@ -2086,6 +2646,7 @@ impl Kernel {
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         let cols = "jsonb_build_object('id', id, 'template', template, 'channel', channel, 'recipient', recipient, 'user_id', user_id, 'entity', entity, \
                     'record_id', record_id, 'language', language, 'state', state, 'reason', reason, 'provider_id', provider_id, 'error', error, 'content', content, 'simulated', simulated, \
+                    'direction', direction, 'sent_by', sent_by, 'units', units, 'cost', cost::text, 'cost_currency', cost_currency, 'cost_source', cost_source, \
                     'created_at', created_at, 'updated_at', updated_at)";
         let rows = match (record, recipient) {
             (Some((entity, id)), _) => {
@@ -2125,7 +2686,8 @@ impl Kernel {
 /// The sends and codes of a person (their addresses, their account, their number's digits), for their report.
 pub(crate) async fn held_report(tx: &mut Tx, tenant: Uuid, account: Option<Uuid>, emails: &[String], digits: Option<&str>) -> Result<Vec<Value>> {
     Ok(sqlx::query_scalar(
-        "select v from (select jsonb_build_object('template', template, 'channel', channel, 'recipient', recipient, 'state', state, 'created_at', created_at) v, created_at \
+        "select v from (select jsonb_build_object('template', template, 'channel', channel, 'recipient', recipient, 'state', state, 'direction', direction, \
+           'words', case when direction = 'in' then content->'text' end, 'created_at', created_at) v, created_at \
          from message_send where tenant_id = $1 and (lower(recipient) = any($2) or user_id = $3 \
            or ($4::text is not null and regexp_replace(recipient, '\\D', '', 'g') like '%' || ltrim($4, '0'))) \
          union all select jsonb_build_object('choice', case when granted then 'consented' else 'opted out' end, 'purpose', purpose, 'channel', channel, \
@@ -2210,6 +2772,28 @@ pub(crate) async fn erase_held(tx: &mut Tx, tenant: Uuid, account: Option<Uuid>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Segments as carriers count them (S2-P1): seven-bit text 160 in one and 153 each when split (an extension
+    /// character counts two), anything else 70 UTF-16 units in one and 67 each; a chat template 1, free chat text 0.
+    #[test]
+    fn segments_count_gsm_and_unicode() {
+        let text = |t: String| units("text", &json!({"text": t}));
+        assert_eq!(text(String::new()), 0);
+        assert_eq!(text("a".repeat(160)), 1);
+        assert_eq!(text("a".repeat(161)), 2);
+        assert_eq!(text("a".repeat(306)), 2);
+        assert_eq!(text("a".repeat(307)), 3);
+        assert_eq!(text("é".repeat(160)), 1, "in the basic set");
+        assert_eq!(text("€".repeat(80)), 1, "an extension character counts two");
+        assert_eq!(text("€".repeat(81)), 2);
+        assert_eq!(text("ç".repeat(70)), 1, "not in the set: UTF-16");
+        assert_eq!(text("ç".repeat(71)), 2);
+        assert_eq!(text("😀".repeat(35)), 1, "two UTF-16 units each");
+        assert_eq!(text("😀".repeat(36)), 2);
+        assert_eq!(text(format!("{}ç", "a".repeat(134))), 3, "one character outside the set makes all of it UTF-16");
+        assert_eq!(units("chat", &json!({"template_name": "order_ready", "values": ["1"]})), 1);
+        assert_eq!(units("chat", &json!({"text": "hello"})), 0);
+    }
 
     /// A link carrying a secret token, printed in a link's address, an attribute, text, JSON and drawn as a QR code and a
     /// barcode: the mail as kept holds none of its forms (BD-44).

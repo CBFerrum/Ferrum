@@ -2290,3 +2290,21 @@ meets has landed (AG-9) the build refuses every agent credential.
 
 **Why.** An agent must be a bounded, accountable actor that a person authorised, not a program holding a person's whole
 reach (A2-A3 2.1). A workspace made stricter later must bind every agent an owner configured earlier.
+
+## BD-TBD. Messages both ways
+
+**Decision.** The message log is two-way in the platform (S2): a reply from a number is a row of `message_send`
+(`direction 'in'`, state `received`), kept once by the provider's id of it or the digest of the item (a unique index:
+a provider's retry or a captured call sent again changes nothing), and filed on the record of the latest send the
+platform itself made to that number on that channel kind within 30 days, never by what the sender claims. Its event
+`ferrum.message.received` carries ids, never a number or words. Sending stays the platform's: `ferrum.message` is the
+gate's way to send a template (a record's writer, else an administrator; `core.reply` only to a record's counterparts),
+and consent, opt-outs, quiet hours and limits are asked on that one path; replies count against no limit, and a
+number's stop holds a person's own reply too. Providers stay descriptions (data): pointers to arrays of reports and
+replies, a handshake, numbers without `+` or with a prefix, Basic auth (`b64`), the channel's own address
+(`inbound`), and costs (an estimate from the workspace's price, replaced by the provider's charge). Packages offer
+channels (`message_channels:`), installed turned off when an administrator takes one.
+
+**Why.** Helpdesk, ITSM, Field Service and CRM need a customer's answer on the record it answers, and Comms builds its
+routes on it; one log keeps erasure, the report and the conversation whole. Matching on what the platform sent keeps a
+stranger from writing into a record by naming it.

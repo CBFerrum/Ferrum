@@ -63,6 +63,11 @@ pub struct PackageManifest {
     /// account; the kernel checks the description when it is taken up.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connections: Vec<serde_json::Value>,
+    /// Text and chat-app channels this package describes (S2-P2): `{kind, name, label, description}`, never a secret.
+    /// Offered to a workspace; taken up by an administrator, one is installed turned off, as a pack's is, and its
+    /// description is checked then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub message_channels: Vec<serde_json::Value>,
     /// Approval policies on submitting or cancelling this package's own documents (BD-19), as defaults: a workspace
     /// switches one off, replaces or edits it with `set_approval`, and a release changing it flags the workspace's
     /// (a transition's default is the `approval` of the package's workflow, changed with `set_transition_approval`).

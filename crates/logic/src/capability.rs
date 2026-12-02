@@ -97,6 +97,9 @@ pub enum Operation {
     Notify,
     /// An e-mail, queued with the outbox.
     Mail,
+    /// A message from a template to people (the kernel's `messages`), on the channels it has: consent, opt-outs, quiet
+    /// hours and limits as every send.
+    Message,
     /// An operation of one of the workspace's connections (the kernel's `connections`).
     Call,
 }
