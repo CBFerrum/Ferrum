@@ -19,7 +19,6 @@ sign) or to stay where a third party's scheme needs it (a government's RSA, a si
 | `ferrum-app-comms` | `hmac` |
 | `ferrum-app-drive` | `hmac` |
 | `ferrum-app-drive` | `ring` |
-| `ferrum-app-erp` | `hmac` |
 | `ferrum-app-field-service` | `hmac` |
 | `ferrum-app-forms` | `hmac` |
 | `ferrum-app-live` | `hmac` |
