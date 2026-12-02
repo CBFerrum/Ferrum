@@ -412,9 +412,11 @@ async fn scenario() {
         .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
         .body(Body::from(small))
         .unwrap();
-    let status = r.clone().oneshot(upload).await.unwrap().status();
+    let res = r.clone().oneshot(upload).await.unwrap();
+    let status = res.status();
+    let said = String::from_utf8_lossy(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).into_owned();
     k.set_live(was);
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "an outage is no way in, on this route too");
+    assert!(status == StatusCode::SERVICE_UNAVAILABLE && said.contains("malware scanner"), "an outage is no way in, on this route too: {status} {said}");
 
     // ── a_quarantined_file_is_held_back_at_the_download (S7-P1): its reader is told, anyone else finds nothing ──
     let held = k.store_file(&admin, None, "held.txt", "text/plain", b"looks fine").await.unwrap()["id"].as_str().unwrap().to_string();
