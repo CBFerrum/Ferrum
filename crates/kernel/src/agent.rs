@@ -217,6 +217,45 @@ pub struct AgentCtx {
     pub approver_role: Option<String>,
 }
 
+/// An agent's call as the gate let it run (A2-A3 2.4): the classes it may reach, the request a person approved (none:
+/// allowed by the agent's table), and whether it is queued work restored after the call. Carried in
+/// [`crate::db::Trace`], which writes it into every transaction of the work (`ferrum.agent_run`).
+#[derive(Debug)]
+pub struct AgentRun {
+    pub id: Uuid,
+    pub agent: Uuid,
+    pub allow: BTreeSet<Class>,
+    pub request: Option<Uuid>,
+    pub queued: bool,
+    /// Whether its call's own transaction is open: the first the gate opens in the run is the call's, and no other.
+    opened: std::sync::atomic::AtomicBool,
+}
+
+impl AgentRun {
+    pub fn new(agent: Uuid, allow: BTreeSet<Class>, request: Option<Uuid>, queued: bool) -> AgentRun {
+        AgentRun { id: Uuid::now_v7(), agent, allow, request, queued, opened: Default::default() }
+    }
+
+    /// `<run>;<class>,<class>;<request or ->`, as `ferrum.agent_run` holds it: ids and class names only.
+    pub fn setting(&self) -> String {
+        let classes: Vec<&str> = self.allow.iter().map(|c| c.as_str()).collect();
+        format!("{};{};{}", self.id, classes.join(","), self.request.map_or("-".to_string(), |r| r.to_string()))
+    }
+}
+
+/// The current run's call, for the gate that runs it: the first claim in a run takes it, none after (a hook's own
+/// `invoke` inside the call opens nothing), and queued work has none (every transaction of it is the work's).
+pub fn claim_run() -> Option<Arc<AgentRun>> {
+    crate::db::Trace::run().filter(|r| !r.queued && !r.opened.swap(true, std::sync::atomic::Ordering::SeqCst))
+}
+
+/// Opens claimed `run`'s call on `tx` (A2-A3 2.4 row 2): `ferrum.agent_tx` names the run on that transaction alone, so
+/// the kernel's writers write there and nowhere else (the fence, `ferrum_agent_fence`). A retry opens it on its own.
+pub async fn open_run(tx: &mut Tx, run: &AgentRun) -> Result<()> {
+    sqlx::query("select set_config('ferrum.agent_tx', $1, true)").bind(run.id.to_string()).execute(&mut **tx).await?;
+    Ok(())
+}
+
 /// An agent's row.
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct Row {

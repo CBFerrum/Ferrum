@@ -1174,7 +1174,7 @@ impl Kernel {
         let kept: Doc =
             ent.def.targets.iter().flat_map(|t| [&t.due_field, &t.state_field]).map(|f| (f.clone(), next.get(f).cloned().unwrap_or_default())).collect();
         sqlx::query(AssertSqlSafe(format!(
-            "update {} a set workflow_state = $3, version = version + 1, updated_at = now(), updated_by = $4 where a.tenant_id = $1 and a.id = $2{}",
+            "/* ferrum:write */ update {} a set workflow_state = $3, version = version + 1, updated_at = now(), updated_by = $4 where a.tenant_id = $1 and a.id = $2{}",
             crate::ddl::q(&ent.table),
             store::entity_predicate(ent, "a")
         )))
@@ -1241,7 +1241,7 @@ impl Kernel {
             return Ok(false);
         }
         sqlx::query(AssertSqlSafe(format!(
-            "update {} a set version = version + 1, updated_at = now(), updated_by = null where a.tenant_id = $1 and a.id = $2{}",
+            "/* ferrum:write */ update {} a set version = version + 1, updated_at = now(), updated_by = null where a.tenant_id = $1 and a.id = $2{}",
             crate::ddl::q(&ent.table),
             store::entity_predicate(&ent, "a")
         )))

@@ -97,6 +97,10 @@ pub struct Trace {
     /// The agent whose request this work is (crate::agent, A2-A3): set once its context is made ([`Trace::mark_agent`])
     /// and written into every transaction of the request (`ferrum.agent`), whatever context the code in it acts as.
     pub agent: Arc<std::sync::OnceLock<Uuid>>,
+    /// The agent's call this work runs in, as the gate let it run (crate::agent::AgentRun, A2-A3 2.4): written into every
+    /// transaction of the work (`ferrum.agent_run`; `ferrum.agent_tx = 'queued'` for queued work), while only the call's
+    /// own transaction is opened as the call's ([`crate::agent::open_run`]).
+    pub run: Option<Arc<crate::agent::AgentRun>>,
 }
 
 tokio::task_local! {
@@ -157,6 +161,17 @@ impl Trace {
         TRACE.try_with(|t| t.agent.get().copied()).ok().flatten()
     }
 
+    /// The agent's call the current work runs in, if any.
+    pub fn run() -> Option<Arc<crate::agent::AgentRun>> {
+        TRACE.try_with(|t| t.run.clone()).ok().flatten()
+    }
+
+    /// The current trace inside `run`, the run's agent being the work's.
+    pub fn in_run(run: Arc<crate::agent::AgentRun>) -> Trace {
+        let t = TRACE.try_with(Trace::clone).unwrap_or_default();
+        Trace { agent: Arc::new(std::sync::OnceLock::from(run.agent)), run: Some(run), ..t }
+    }
+
     /// Records whether the current request had stepped up (crate::controls::Proof::mark); the last one holds.
     pub fn mark_step_up(mark: &'static str) {
         let _ = TRACE.try_with(|t| {
@@ -204,13 +219,17 @@ fn carrying(settings: &str, moves: bool, frozen: bool) -> Query<'static, Postgre
     let zone = t.zone.get().filter(|z| z.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')).map_or("", String::as_str);
     // One of three fixed words (Trace::mark_step_up); a poisoned lock writes `no`, so queued work is held to it.
     let step_up = t.step_up.lock().map(|m| *m).unwrap_or("no");
-    // An id, written in place as the zone is.
+    // An id, written in place as the zone is; and the run: ids and class names (AgentRun::setting).
     let agent = t.agent.get().map(Uuid::to_string).unwrap_or_default();
+    let run = t.run.as_ref().map(|r| r.setting()).unwrap_or_default();
+    // Queued work's transactions are all its own; a call's is only the one the gate opens (crate::agent::open_run).
+    let agent_tx = if t.run.as_ref().is_some_and(|r| r.queued) { "queued" } else { "" };
     let idle = IDLE_IN_TRANSACTION.as_secs();
     sqlx::query(AssertSqlSafe(format!(
         "select set_config('ferrum.correlation', $1, true), set_config('ferrum.causation', $2, true), \
          set_config('ferrum.traceparent', $3, true), set_config('ferrum.priority', $4, true), \
          set_config('ferrum.depth', '{}', true), set_config('ferrum.zone', '{zone}', true), set_config('ferrum.step_up', '{step_up}', true), set_config('ferrum.agent', '{agent}', true), \
+         set_config('ferrum.agent_run', '{run}', true), set_config('ferrum.agent_tx', '{agent_tx}', true), \
          set_config('lock_timeout', '{LOCK_TIMEOUT}', true), \
          set_config('idle_in_transaction_session_timeout', '{idle}s', true), {settings}, {} as moving, {} as frozen",
         t.depth,

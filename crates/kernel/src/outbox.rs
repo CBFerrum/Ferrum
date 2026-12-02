@@ -292,7 +292,7 @@ pub async fn enqueue(tx: &mut Tx, tenant: Uuid, topic: &str, entity: Option<&str
     // list carries nothing anyone is waiting for, and stays behind that.
     let urgent = matches!(topic, MAIL_TOPIC | crate::notify::MAIL_TOPIC | crate::webpush::PUSH_TOPIC);
     sqlx::query(
-        "insert into outbox (tenant_id, topic, entity, record_id, payload, priority, build_date) \
+        "/* ferrum:write */ insert into outbox (tenant_id, topic, entity, record_id, payload, priority, build_date) \
          values ($1, $2, $3, $4, $5, case when $6 and coalesce(nullif(current_setting('ferrum.priority', true), '')::smallint, 1) < 2 then 0 \
          else coalesce(nullif(current_setting('ferrum.priority', true), '')::smallint, 1) end, $7)",
     )
@@ -323,7 +323,7 @@ pub struct Source<'a> {
 /// [`enqueue`] for a change to a record, saying who made it and which version it made.
 pub async fn enqueue_change(tx: &mut Tx, tenant: Uuid, topic: &str, source: Source<'_>, payload: Value) -> Result<()> {
     sqlx::query(
-        "insert into outbox (tenant_id, topic, entity, record_id, payload, actor, legal_entity, source_version, build_date) \
+        "/* ferrum:write */ insert into outbox (tenant_id, topic, entity, record_id, payload, actor, legal_entity, source_version, build_date) \
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(tenant)

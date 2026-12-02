@@ -151,7 +151,7 @@ impl Job {
 /// Queues a job in the caller's transaction: it exists only if that commits. Returns its id.
 pub async fn enqueue(tx: &mut Tx, tenant: Uuid, created_by: Option<Uuid>, job: NewJob) -> Result<Uuid> {
     let inserted: Option<Uuid> = sqlx::query_scalar(
-        "insert into job (tenant_id, id, kind, payload, priority, max_attempts, dedupe_key, created_by, undo_on_cancel, build_date) \
+        "/* ferrum:write */ insert into job (tenant_id, id, kind, payload, priority, max_attempts, dedupe_key, created_by, undo_on_cancel, build_date) \
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
          on conflict (tenant_id, kind, dedupe_key) where dedupe_key is not null and status in ('queued', 'running') do nothing returning id",
     )

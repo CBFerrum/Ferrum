@@ -1,0 +1,183 @@
+//! Where an agent's request goes on (gapclose/design/A2-A3-agents.md 2.4, AG-6) against a real PostgreSQL
+//! (`FERRUM_TEST_DATABASE_URL`, emptied first): during an agent's call only the kernel's writers write records, jobs and
+//! events, and only in the call's own transaction; an agent's request with no run writes none; its queued work's own SQL
+//! may write records but decides nothing, moves no money and changes no docstatus or workflow state.
+
+use ferrum_kernel::agent::{claim_run, open_run};
+use ferrum_kernel::capability::Invocation;
+use ferrum_kernel::{Ctx, Kernel, KernelSettings, Result, Trace};
+use ferrum_meta::Package;
+use ferrum_meta::agents::Class;
+use ferrum_testkit::{Kit, Workspace, agent_run, database, refused, run, uid};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use tokio::sync::OnceCell;
+use uuid::Uuid;
+
+const PACKAGE: &str = r#"package: origintest
+version: 0.1.0
+depends: [core]
+roles:
+  - name: Clerk
+    permissions:
+      - {entity: Order, read: true, write: true, create: true, delete: true, submit: true, cancel: true}
+"#;
+
+const ENTITY: &str = r#"name: Order
+label: Order
+kind: document
+submittable: true
+title_field: title
+fields:
+  - {name: title, label: Title, type: data}
+  - {name: note, label: Note, type: data}
+  - {name: approved_by, label: Approved by, type: data}
+  - {name: currency, label: Currency, type: data}
+  - {name: total, label: Total, type: currency, currency: currency}
+agent:
+  money: {amount: total}
+  decides: [approved_by]
+  sends: false
+"#;
+
+fn package() -> Package {
+    let files = BTreeMap::from([("package.yaml".to_string(), PACKAGE.to_string()), ("entities/order.yaml".to_string(), ENTITY.to_string())]);
+    ferrum_meta::catalog::load_package_files(&files).expect("package")
+}
+
+static KIT: OnceCell<Kit> = OnceCell::const_new();
+
+async fn workspace(slug: &str) -> (&'static Kit, Workspace, Ctx) {
+    let kit = KIT.get_or_init(|| async { Kit::boot_with(&database("FERRUM_TEST_DATABASE_URL"), &[], vec![package()], KernelSettings::default()).await }).await;
+    let ws = kit.workspace(slug, &["origintest"], Value::Null).await;
+    let clerk = ws.user(&format!("clerk@{slug}.test"), &["Clerk"]).await;
+    (kit, ws, clerk)
+}
+
+fn create(title: &str, key: &str) -> Invocation {
+    Invocation::new("origintest.order.create", json!({"values": {"title": title, "currency": "EUR", "total": "10.00"}})).key(key)
+}
+
+/// `sql` (binding the workspace and `id`) in a transaction of a run of `agent`: the call's own one, opened as the gate
+/// opens it, or (`queued`) one of the agent's queued work. Rolled back: what it did is only whether it was let do it.
+async fn in_run(k: &Kernel, tenant: Uuid, agent: Uuid, queued: bool, sql: &str, id: Uuid) -> Result<()> {
+    agent_run(agent, &[Class::Transactional], queued, async {
+        let mut tx = k.db.tenant_tx(tenant).await?;
+        if let Some(run) = claim_run() {
+            open_run(&mut tx, &run).await?;
+        }
+        sqlx::query(sqlx::AssertSqlSafe(sql.to_string())).bind(tenant).bind(id).execute(&mut *tx).await?;
+        tx.rollback().await?;
+        Ok(())
+    })
+    .await
+}
+
+#[test]
+fn only_the_kernels_writers_write_in_an_agents_call_and_only_in_its_own_transaction() {
+    run(async {
+        let (kit, ws, clerk) = workspace("fence-call").await;
+        let k = &kit.k;
+        let agent = Uuid::now_v7();
+        let id = agent_run(agent, &[Class::Transactional], false, async {
+            let made = k.invoke(&clerk, create("One", "fence-1")).await.expect("the call writes through the kernel's writers");
+            // Anything else the call opens is not the call: it writes nothing (a hook's own `invoke`, a task it spawns).
+            refused(k.invoke(&clerk, create("Two", "fence-2")).await, "agent fence", "only in its own transaction");
+            uid(&made.result)
+        })
+        .await;
+        // In the call's own transaction, the kernel's writers pass and nothing else does: an entity's table, a job, an event.
+        let note = "/* ferrum:write */ update e_order set note = 'kernel' where tenant_id = $1 and id = $2";
+        in_run(k, ws.tenant, agent, false, note, id).await.expect("a kernel writer in the call's own transaction");
+        refused(
+            in_run(k, ws.tenant, agent, false, "update e_order set note = 'app' where tenant_id = $1 and id = $2", id).await,
+            "agent fence",
+            "Order: during an agent's call only the kernel writes here",
+        );
+        let job = "insert into job (tenant_id, id, kind, payload) values ($1, $2, 'stray', '{}')";
+        refused(in_run(k, ws.tenant, agent, false, job, Uuid::now_v7()).await, "agent fence", "job: during an agent's call only the kernel writes here");
+        let event = "insert into outbox (tenant_id, topic, record_id, payload) values ($1, 'stray', $2, '{}')";
+        refused(in_run(k, ws.tenant, agent, false, event, id).await, "agent fence", "outbox: during an agent's call only the kernel writes here");
+        // Outside any agent's request the same SQL is as it was.
+        let mut tx = k.db.tenant_tx(ws.tenant).await.unwrap();
+        sqlx::query("update e_order set note = 'app' where tenant_id = $1 and id = $2")
+            .bind(ws.tenant)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .expect("no agent, no fence");
+        tx.rollback().await.unwrap();
+    });
+}
+
+#[test]
+fn an_agents_request_with_no_run_writes_nothing() {
+    run(async {
+        let (kit, _ws, clerk) = workspace("fence-norun").await;
+        let k = &kit.k;
+        // An agent's request the gate has not let run (none opened): its transactions write no record.
+        let marked = Trace { agent: Arc::new(std::sync::OnceLock::from(Uuid::now_v7())), ..Trace::default() };
+        let r = marked.scope(async { k.invoke(&clerk, create("Stray", "fence-norun-1")).await }).await;
+        refused(r, "agent fence", "only in its own transaction");
+    });
+}
+
+#[test]
+fn queued_app_sql_decides_nothing_moves_no_money_and_keeps_docstatus_and_state() {
+    run(async {
+        let (kit, ws, clerk) = workspace("fence-queued").await;
+        let k = &kit.k;
+        let id = uid(&k.invoke(&clerk, create("Queued", "fence-queued-1")).await.unwrap().result);
+        let agent = Uuid::now_v7();
+        let set = |what: &str| format!("update e_order set {what} where tenant_id = $1 and id = $2");
+        // An app claiming its record by SQL in the agent's queued work, as Comms claims a mail: let through.
+        in_run(k, ws.tenant, agent, true, &set("note = 'claimed'"), id).await.expect("queued work's SQL writes a plain field");
+        // Never a field that decides, the money amount, docstatus or the workflow state: those only the kernel changes.
+        refused(
+            in_run(k, ws.tenant, agent, true, &set("approved_by = 'someone'"), id).await,
+            "agent fence",
+            "Order.approved_by: an agent's queued work decides nothing",
+        );
+        for what in ["total = 99", "docstatus = 1", "workflow_state = 'Done'"] {
+            refused(
+                in_run(k, ws.tenant, agent, true, &set(what), id).await,
+                "agent fence",
+                "Order: an agent's queued work changes this only through the kernel",
+            );
+        }
+        let kernel = format!("/* ferrum:write */ {}", set("approved_by = 'someone', total = 99"));
+        in_run(k, ws.tenant, agent, true, &kernel, id).await.expect("the kernel's writers change them, under their own checks");
+    });
+}
+
+#[test]
+fn every_entity_and_child_table_has_the_fence_with_its_entitys_classification() {
+    run(async {
+        let (kit, ws, _clerk) = workspace("fence-tables").await;
+        let schema = kit.k.registry.schema(ws.tenant).await.unwrap();
+        let tables: Vec<String> = schema
+            .entities
+            .values()
+            .filter(|e| !e.custom && e.def.kind != ferrum_meta::EntityKind::Ledger && !e.table.is_empty())
+            .flat_map(|e| std::iter::once(e.table.clone()).chain(e.children.values().map(|c| c.table.clone())))
+            .collect();
+        let mut tx = kit.k.db.system_tx().await.unwrap();
+        let fenced: Vec<(String, String)> = sqlx::query_as(
+            "select c.relname::text, pg_get_triggerdef(t.oid) from pg_trigger t join pg_class c on c.oid = t.tgrelid where t.tgname = 'ferrum_agent_fence'",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let fenced: BTreeMap<String, String> = fenced.into_iter().collect();
+        // Its entity's decides fields and money field, from the package's block: what no overlay changes.
+        let order = fenced.get("e_order").expect("e_order has the fence");
+        assert!(
+            order.contains("ferrum_agent_fence('Order', 'approved_by', 'total')") && order.contains("ferrum.copy") && order.contains("ferrum.agent"),
+            "{order}"
+        );
+        let unfenced: Vec<&String> = tables.iter().filter(|t| !fenced.contains_key(t.as_str())).collect();
+        assert!(unfenced.is_empty(), "tables of the workspace's entities without the fence: {unfenced:?}");
+    });
+}

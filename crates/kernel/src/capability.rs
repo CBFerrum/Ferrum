@@ -618,8 +618,15 @@ impl Kernel {
     /// The same for a run, `granted` when it acts as its solution's own account (see [`allowed_as`]).
     pub(crate) async fn invoke_as(&self, ctx: &Ctx, inv: Invocation, granted: bool) -> Result<Receipt> {
         let cap = self.capability_as(ctx, &inv.capability, granted)?;
+        // Inside an agent's run the first call's transaction is the run's own (A2-A3 2.4): the gate's, until AG-7 opens
+        // runs itself.
+        let run = cap.effect.changes().then(crate::agent::claim_run).flatten();
+        let run = &run;
         with_retry(|| async {
             let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+            if let Some(run) = run {
+                crate::agent::open_run(&mut tx, run).await?;
+            }
             if !cap.effect.changes() {
                 // A read promises not to write; the database holds it to that.
                 sqlx::query("set transaction read only").execute(&mut *tx).await?;
