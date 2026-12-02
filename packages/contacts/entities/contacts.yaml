@@ -16,6 +16,7 @@
 - name: Contact
   label: Contact
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: crm
   title_field: full_name
   # Two contacts for one person are merged: links to the duplicate move to the one that stays.
@@ -45,6 +46,7 @@
   label: Address
   label_plural: Addresses
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: crm
   title_field: address_title
   search_fields: [city, postal_code]

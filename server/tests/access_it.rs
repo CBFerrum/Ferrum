@@ -499,20 +499,15 @@ async fn scenario() {
     ferrum_server::extract::PROXY_HOPS.store(1, std::sync::atomic::Ordering::Relaxed);
     k.clear_staff_networks("acme", "test").await.unwrap();
 
-    // ── 2. An API key pinned to networks ──
+    // ── 2. An API key pinned to networks, made at the member's screen: a bare token mints none (A2-A3 §2.9.2) ──
     let member_token = holds[0].token.clone();
-    let (status, answer) =
-        call(&r, Method::POST, "/api/auth/api_keys", INSIDE, Cred::Bearer(&member_token), Some(json!({"name": "pinned", "networks": ["10.0.0.1/8"]}))).await;
+    let screen = Cred::Cookie(&holds[0].cookie);
+    let (status, answer) = call(&r, Method::POST, "/api/auth/api_keys", INSIDE, Cred::Bearer(&member_token), Some(json!({"name": "pinned"}))).await;
+    assert!(status == StatusCode::FORBIDDEN && answer.contains("at a screen"), "a bare token: {status} {answer}");
+    let (status, answer) = call(&r, Method::POST, "/api/auth/api_keys", INSIDE, screen, Some(json!({"name": "pinned", "networks": ["10.0.0.1/8"]}))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "a network that is not one: {answer}");
-    let (status, answer) = call(
-        &r,
-        Method::POST,
-        "/api/auth/api_keys",
-        INSIDE,
-        Cred::Bearer(&member_token),
-        Some(json!({"name": "pinned", "networks": ["10.0.0.0/8", "2001:db8::/32"]})),
-    )
-    .await;
+    let (status, answer) =
+        call(&r, Method::POST, "/api/auth/api_keys", INSIDE, screen, Some(json!({"name": "pinned", "networks": ["10.0.0.0/8", "2001:db8::/32"]}))).await;
     assert_eq!(status, StatusCode::CREATED, "{answer}");
     let made: Value = serde_json::from_str(&answer).unwrap();
     let pinned = made["key"].as_str().unwrap().to_string();
@@ -530,6 +525,8 @@ async fn scenario() {
     assert_eq!(listed["networks"], json!(["10.0.0.0/8", "2001:db8::/32"]), "listed with its networks");
     let path = format!("/api/auth/api_keys/{}", made["id"].as_str().unwrap());
     let (status, _) = call(&r, Method::PATCH, &path, INSIDE, Cred::Bearer(&member_token), Some(json!({"networks": []}))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "nor changes one");
+    let (status, _) = call(&r, Method::PATCH, &path, INSIDE, screen, Some(json!({"networks": []}))).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(call(&r, Method::GET, "/api/auth/me", OUTSIDE, Cred::Bearer(&pinned), None).await.0, StatusCode::OK, "unpinned: from anywhere");
     assert_eq!(call(&r, Method::GET, "/api/auth/me", OUTSIDE, Cred::Bearer(&holds[0].key), None).await.0, StatusCode::OK, "a key with none, as before");

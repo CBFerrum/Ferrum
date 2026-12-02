@@ -1,6 +1,7 @@
 - name: ItemGroup
   label: Item Group
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: masters
   title_field: group_name
   fields:
@@ -18,6 +19,7 @@
 - name: Item
   label: Item
   kind: master
+  agent: {money: false, decides: [standard_rate], sends: false}
   module: masters
   title_field: item_name
   search_fields: [item_code, barcode]
@@ -43,6 +45,7 @@
 - name: PriceList
   label: Price List
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: masters
   title_field: price_list_name
   fields:
@@ -55,6 +58,7 @@
 - name: ItemPrice
   label: Item Price
   kind: master
+  agent: {money: false, decides: [rate], sends: false}
   module: masters
   # A price is headed by its item's name (the link's title), not by the end of its id.
   title_field: item

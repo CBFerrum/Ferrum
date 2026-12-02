@@ -62,6 +62,9 @@ KIND = re.compile(r"^(operation: (?P<op>\S+)|identity|protocol: \S.*|public|port
 CAPABILITY = re.compile(r"^\*\.(transition\.)?(\{action\}|[a-z_]+)$")
 ROUTE_ROW = re.compile(r"^\| `(?P<where>[^`]+)` \| (?P<method>[A-Z/]+) \| `(?P<route>.+?)` \| `(?P<handler>[^`]+)` \| (?P<kind>.+?) \|$")
 ACTION_ROW = re.compile(r"^\| ([a-z0-9_-]+) \| ([a-z0-9_]+) \| (\w+) \| (\w+) \|$")
+DOOR_ROW = re.compile(r"^\| ([a-z0-9_-]+) \| `([^`]+)` \| (.+?) \|$")
+# The two tables of agents' debt (gapclose A2-A3 2.3).
+OPS, DOORS = "Operations not classified for agents", "Doors outside the kernel"
 
 
 # ─── reading Rust ───
@@ -292,6 +295,125 @@ def actions(app: str, root: Path) -> list:
     return out
 
 
+# ─── agents (gapclose A2-A3 2.3): operations not classified, and doors outside the kernel ───
+
+def packages(root: Path):
+    """Each package under `root`: (its package.yaml, the manifest, its entities, its overlays' added actions, its SQL)."""
+    for manifest in sorted(root.rglob("package.yaml")):
+        parts = manifest.relative_to(root).parts
+        if {"tests", "target", "node_modules", ".git"} & set(parts):
+            continue
+        pkg = load(manifest) or {}
+        entities = []
+        for f in sorted((manifest.parent / "entities").glob("*.yaml")):
+            doc = load(f) or []
+            entities += [e for e in (doc if isinstance(doc, list) else [doc]) if isinstance(e, dict)]
+        added = [(o.get("entity"), op.get("action") or {}) for o in pkg.get("overlays") or [] for op in o.get("ops") or [] if op.get("op") == "add_action"]
+        sql = "\n".join(p.read_text(errors="replace") for p in sorted((manifest.parent / "sql").glob("*.sql")))
+        yield manifest, pkg, entities, added, sql
+
+
+def unclassified(app: str, root: Path) -> list:
+    """(app, package, entity, operation) for what an agent's call would find unclassified: `record` for an entity (not a
+    line or a ledger) whose `agent` block lacks `money`, `decides` or `sends`, and each action the catalog shows (hidden ones with a contract
+    included) whose contract has no `agent` with `money`, `destructive` and `decides`. An action with effects is classed
+    by them, and a read-only one is a query."""
+    out = []
+    for _, pkg, entities, added, _ in packages(root):
+        name = pkg.get("package")
+        for e in entities:
+            # A line or a ledger has no record operations of its own (crates/kernel/src/capability.rs).
+            if e.get("kind") not in ("child", "ledger") and not all(k in (e.get("agent") or {}) for k in ("money", "decides", "sends")):
+                out.append((app, name, e.get("name"), "record"))
+        for entity, a in [(e.get("name"), a) for e in entities for a in e.get("actions") or []] + added:
+            contract = a.get("contract") or {}
+            if a.get("effects") or a.get("read_only") or (a.get("hidden") and not contract):
+                continue
+            if not all(k in (contract.get("agent") or {}) for k in ("money", "destructive", "decides")):
+                out.append((app, name, entity, a.get("name")))
+    return out
+
+
+def snake(name: str) -> str:
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
+
+SQL_TABLE = re.compile(r"create\s+(?:unlogged\s+)?table\s+(?:if\s+not\s+exists\s+)?(?:\w+\.)?(\w+)", re.I)
+DOOR_SPAWN = re.compile(r"\btokio\s*::\s*spawn\s*\(")
+DOOR_CLIENT = re.compile(r"\breqwest\s*::\s*(Client|ClientBuilder|get)\b|\b(TcpStream|UdpSocket)\s*::\s*(connect|bind)\b|\blettre\s*::|\basync_imap\b|\bimap\s*::\s*connect\b")
+DOOR_POOL = re.compile(r"\bdb\s*\.\s*pool\b")
+# The agents' marks, but the stamp given to `ferrum_agent_free`, which is how a selection asks it.
+DOOR_MARKS = re.compile(r"ferrum\.agent|\bagent_moved\b|(?<!ferrum_agent_free\()\bagent_stamp\b")
+IMPL = re.compile(r"\bimpl\s*(?:<[^>]*>\s*)?(?:[\w:]+::)?(EventSink|JobHandler)\s+for\s+\w+")
+
+
+def doors(app: str, root: Path) -> list:
+    """(app, file:line, door) for each way an app's code reaches past the kernel's checks (A2-A3 2.3, "Parity debt"): SQL
+    writing an entity table, a plain `tokio::spawn`, a client of its own (HTTP, socket, SMTP, IMAP), `Db.pool`, the
+    agents' marks, a sink or job kind that does not say its `agent_classes`, a `sends` entity whose records the code
+    never takes through `restore_record` or selects without `ferrum_agent_free`, and a table its SQL makes that neither
+    `money_tables` nor `plain_tables` names."""
+    out, tables, sends = [], {}, {}
+    for manifest, pkg, entities, _, sql in packages(root):
+        for e in entities:
+            table = e.get("table") or "e_" + snake(e.get("name") or "")
+            tables[table] = e.get("name")
+            s = (e.get("agent") or {}).get("sends")
+            if isinstance(s, dict):
+                sends[table] = (e.get("name"), s.get("field"), manifest.relative_to(root).as_posix())
+        named = {t.get("table") for t in pkg.get("money_tables") or [] if isinstance(t, dict)} | set(pkg.get("plain_tables") or [])
+        for m in SQL_TABLE.finditer(re.sub(r"--[^\n]*", "", sql)):
+            if m.group(1).lower() not in named:
+                out.append((app, manifest.relative_to(root).as_posix(), f"a table in neither money_tables nor plain_tables: {m.group(1).lower()}"))
+    sources = [p for p in sorted(root.rglob("*.rs")) if not {"tests", "target", "examples", "benches"} & set(p.relative_to(root).parts)]
+    texts = {p: views(p.read_text(errors="replace")) for p in sources}
+    everything = "".join(code for code, _ in texts.values())
+    for path, (code, bare) in texts.items():
+        rel = path.relative_to(root).as_posix()
+        line = lambda at: code.count("\n", 0, at) + 1  # noqa: E731
+        found = [(m.start(), "plain tokio::spawn") for m in DOOR_SPAWN.finditer(bare)]
+        found += [(m.start(), "a client of its own") for m in DOOR_CLIENT.finditer(bare)]
+        found += [(m.start(), "Db.pool") for m in DOOR_POOL.finditer(bare)]
+        found += [(m.start(), "the agents' marks") for m in DOOR_MARKS.finditer(code)]
+        for m in IMPL.finditer(bare):
+            body = code[m.end():closing(bare, bare.index("{", m.end()))]
+            if "fn agent_classes" not in body:
+                found.append((m.start(), f"{m.group(1)} without agent_classes"))
+        for m in SQL.finditer(code):
+            target = re.match(r'(?:insert\s+into|update|delete\s+from)\s+"?([a-z0-9_]+)', code[m.start():], re.I)
+            if target and target.group(1).lower() in tables:
+                found.append((m.start(), f"SQL writing an entity's table: {target.group(1).lower()}"))
+        for table, (entity, field, _) in sends.items():
+            for m in re.finditer(rf"\bfrom\s+{table}\b", code, re.I):
+                statement = code[m.start(): code.find('"', m.end()) if '"' in code[m.end():] else len(code)]
+                if field and field in statement and "ferrum_agent_free" not in statement:
+                    found.append((m.start(), f"{entity}'s waiting records selected without ferrum_agent_free"))
+        out += [(app, f"{rel}:{line(at)}", door) for at, door in sorted(found)]
+    for table, (entity, _, where) in sends.items():
+        if "restore_record" not in everything:
+            out.append((app, where, f"{entity} sends, and no code takes its records through restore_record"))
+    return out
+
+
+def review(app: str, root: Path) -> list:
+    """Every entity that says `sends: false`, for a person to read (A2-A3 2.3): first those whose table the app's code
+    selects by a state field in a file that also reaches a door or queues work that sends."""
+    found = []
+    door_files = {d[1].split(":")[0] for d in doors(app, root)}
+    sources = {p.relative_to(root).as_posix(): views(p.read_text(errors="replace"))[0] for p in sorted(root.rglob("*.rs"))
+               if not {"tests", "target", "examples", "benches"} & set(p.relative_to(root).parts)}
+    for _, pkg, entities, _, _ in packages(root):
+        for e in entities:
+            if (e.get("agent") or {}).get("sends") is not False:
+                continue
+            table = e.get("table") or "e_" + snake(e.get("name") or "")
+            states = [f.get("name") for f in e.get("fields") or [] if f.get("type") == "select"] + ["workflow_state"]
+            first = any(re.search(rf"\bfrom\s+{table}\b", code, re.I) and any(s in code for s in states)
+                        and (rel in door_files or re.search(r"\benqueue\b|\boutbox\b", code)) for rel, code in sources.items())
+            found.append((0 if first else 1, app, pkg.get("package"), e.get("name")))
+    return [r[1:] for r in sorted(found)]
+
+
 # ─── the platform's routes ───
 
 def platform_routes(root: Path = ROOT) -> list:
@@ -337,18 +459,29 @@ def apps() -> dict:
 # ─── the registry ───
 
 def read_registry() -> dict:
-    reg = {"allowed_routes": None, "allowed_actions": None, "routes": [], "actions": []}
+    reg = {"allowed_routes": None, "allowed_actions": None, "allowed_ops": None, "allowed_doors": None, "routes": [], "actions": [], "ops": [], "doors": []}
     if not REGISTRY.exists():
         return reg
+    section = None
     for line in REGISTRY.read_text().split("\n"):
+        if line.startswith("## "):
+            section = line[3:].strip()
         if m := re.match(r"^Routes in debt allowed: (\d+)", line):
             reg["allowed_routes"] = int(m.group(1))
         elif m := re.match(r"^Actions without a contract allowed: (\d+)", line):
             reg["allowed_actions"] = int(m.group(1))
+        elif m := re.match(r"^Unclassified operations allowed: (\d+)", line):
+            reg["allowed_ops"] = int(m.group(1))
+        elif m := re.match(r"^Doors outside the kernel allowed: (\d+)", line):
+            reg["allowed_doors"] = int(m.group(1))
         elif m := ROUTE_ROW.match(line):
             reg["routes"].append((m["where"], m["method"], m["route"].replace("\\|", "|"), m["handler"], m["kind"]))
+        elif (m := ACTION_ROW.match(line)) and section == OPS:
+            reg["ops"].append(m.groups())
         elif m := ACTION_ROW.match(line):
             reg["actions"].append(m.groups())
+        elif m := DOOR_ROW.match(line):
+            reg["doors"].append((m[1], m[2], m[3].replace("\\|", "|")))
     return reg
 
 
@@ -373,13 +506,23 @@ event sinks, upkeep and jobs are not routes: an agent triggers them by the same 
 | `protocol: <name>` | a protocol an outside program speaks: DAV, WOPI, an inbound provider webhook, `/mcp` itself | no |
 | `public` | anonymous visitors on `/api/site/…` or signed links | no |
 | `portal` | outside people signed in to the portal acting on their own records | no |
-| `administration` | platform configuration (settings, users, roles, vault, apps); agents reach it under their grants | no |
+| `administration` | platform configuration (settings, users, roles, vault, apps): people's only, as an agent is never an administrator and its routes reach none of it | no |
 | `collaboration` | comments, assignments, tags, follows on any record | no |
 | `debt` | must become an operation; the allowed number only falls | yes |
 
 The tables shrink when a route's writes move into an action with a contract that the route invokes, and when an action
 gets a contract with `effect`, `returns` and `completion` (the recipe in docs/guides/06). The next `--write` lowers the
 numbers.
+
+Agents (gapclose/design/A2-A3-agents.md 2.3) add two tables. "Operations not classified for agents" lists `record` for
+each entity whose `agent` block lacks `money`, `decides` or `sends`, and each action the catalog shows (hidden ones with a
+contract included) whose contract has no `agent` with `money`, `destructive` and `decides`; an agent's call of any of them
+waits for a person. "Doors outside the kernel" lists an app's code that reaches past the kernel's checks: SQL writing an
+entity's table, a plain `tokio::spawn`, a client of its own (HTTP, socket, SMTP, IMAP), `Db.pool`, the agents' marks, a
+sink or job kind without `agent_classes`, a `sends` entity whose records no code takes through `restore_record` or that
+is selected without `ferrum_agent_free`, and a table its SQL makes that neither `money_tables` nor `plain_tables` names (a
+door is known by its app, file and kind: a line that moves is no news). Their numbers only fall, as the two above do;
+`--app` also lists the app's `sends: false` entities for review, first those its code selects by a state beside a door.
 
 """
 
@@ -388,7 +531,21 @@ def esc(s: str) -> str:
     return s.replace("|", "\\|")
 
 
-def write_registry(routes: list, acts: list, reg: dict) -> None:
+def lowered(allowed, found: int) -> int:
+    """An allowed number: set from the code the first time, then only lowered."""
+    return found if allowed is None else min(allowed, found)
+
+
+def write_registry(routes: list, acts: list, reg: dict, ops: list = None, found_doors: list = None) -> None:
+    """The registry from the code; the agents' two tables kept as they are when not given. The agents' debt is taken whole
+    by the first --write after AG-4 lands (its numbers unset till then); after that no --write adds a row to either
+    table but a door an app cannot close yet (PENDING): a new one fails by name until the app classifies or closes it."""
+    ops = sorted(reg["ops"] if ops is None else ops)
+    found_doors = sorted(reg["doors"] if found_doors is None else found_doors)
+    if reg["allowed_ops"] is not None:
+        ops = kept(ops, [tuple(o) for o in reg["ops"]])
+    if reg["allowed_doors"] is not None:
+        found_doors = sorted([d for d in found_doors if pending(d)] + kept([d for d in found_doors if not pending(d)], reg["doors"], door_key))
     kinds = {}
     for r in reg["routes"]:
         kinds.setdefault(r[:4], []).append(r[4])
@@ -400,16 +557,22 @@ def write_registry(routes: list, acts: list, reg: dict) -> None:
         allowed_routes = min(allowed_routes, debt)
     elif all(r[4] != UNCLASSIFIED for r in rows):
         allowed_routes = debt
-    allowed_actions = len(acts) if reg["allowed_actions"] is None else min(reg["allowed_actions"], len(acts))
+    allowed_actions = lowered(reg["allowed_actions"], len(acts))
     unset = "(set by the first --write after every route has a kind)"
     head = HEAD
     if REGISTRY.exists():
         head = re.split(r"^(?:Routes in debt allowed:|Actions without a contract allowed:|## Routes)", REGISTRY.read_text(), maxsplit=1, flags=re.M)[0]
-    text = head + f"Routes in debt allowed: {unset if allowed_routes is None else allowed_routes}\nActions without a contract allowed: {allowed_actions}\n\n## Routes\n\n"
+    text = head + f"Routes in debt allowed: {unset if allowed_routes is None else allowed_routes}\nActions without a contract allowed: {allowed_actions}\n"
+    closable = sum(not pending(d) for d in found_doors)
+    text += f"Unclassified operations allowed: {lowered(reg['allowed_ops'], len(ops))}\nDoors outside the kernel allowed: {lowered(reg['allowed_doors'], closable)}\n\n## Routes\n\n"
     text += "| Where | Method | Route | Handler | Kind |\n|---|---|---|---|---|\n"
     text += "".join(f"| `{w}` | {m} | `{esc(p)}` | `{h}` | {k} |\n" for w, m, p, h, k in rows)
     text += "\n## Actions without a contract\n\n| App | Package | Entity | Action |\n|---|---|---|---|\n"
     text += "".join(f"| {a} | {p} | {e} | {n} |\n" for a, p, e, n in sorted(acts))
+    text += f"\n## {OPS}\n\n| App | Package | Entity | Operation |\n|---|---|---|---|\n"
+    text += "".join(f"| {a} | {p} | {e} | {n} |\n" for a, p, e, n in ops)
+    text += f"\n## {DOORS}\n\n| App | Where | Door |\n|---|---|---|\n"
+    text += "".join(f"| {a} | `{w}` | {esc(d)} |\n" for a, w, d in found_doors)
     REGISTRY.write_text(text)
 
 
@@ -417,15 +580,16 @@ def show(r: tuple) -> str:
     return f"`{r[0]}` {r[1]} `{r[2]}` `{r[3]}`"
 
 
-def problems(routes: list, acts: list, reg: dict, tool_names: set, app: str = None) -> list:
+def problems(routes: list, acts: list, reg: dict, tool_names: set, app: str = None, ops: list = None, found_doors: list = None) -> list:
     """What fails the check. For one app (`--app`), only its rows count, and a row its code no longer has is news, not
-    a failure: the platform's next `--write` takes it out."""
+    a failure: the platform's next `--write` takes it out. The agents' two tables are checked when given; a door is
+    known by its app, file and kind, so a line that moves is no news."""
+    out = agents_problems(reg, ops, found_doors, app) if ops is not None else []
     listed = reg["routes"]
     listed_acts = [tuple(a) for a in reg["actions"]]
     if app:
         listed = [r for r in listed if r[0].startswith(app + ":")]
         listed_acts = [a for a in listed_acts if a[0] == app]
-    out = []
     have, known = Counter(routes), Counter(r[:4] for r in listed)
     out += [f"not in the registry: {show(k)}" for k in sorted(have - known)]
     if not app:
@@ -449,6 +613,68 @@ def problems(routes: list, acts: list, reg: dict, tool_names: set, app: str = No
     return out
 
 
+def door_key(d: tuple) -> tuple:
+    return d[0], d[1].split(":")[0], d[2]
+
+
+# Doors an app cannot close until the platform gives it the way (AG-6 c and d: a sink's or job's `agent_classes`,
+# `ferrum_agent_free`, `restore_record`): listed, never failing, outside the allowed number.
+PENDING = ("without agent_classes", "without ferrum_agent_free", "through restore_record")
+
+
+def pending(door: tuple) -> bool:
+    return any(p in door[2] for p in PENDING)
+
+
+def kept(found: list, listed: list, key=lambda x: tuple(x)) -> list:
+    """`found` less what `listed` lacks: each finding kept only as many times as the registry lists it."""
+    left = Counter(map(key, listed))
+    out = []
+    for f in found:
+        if left[key(f)] > 0:
+            left[key(f)] -= 1
+            out.append(f)
+    return out
+
+
+def fix(op: tuple) -> str:
+    """What an app adds for an operation agents cannot classify (A2-A3 2.2, crates/meta/src/agents.rs)."""
+    entity, name = op[2], op[3]
+    if name == "record":
+        return f"give entity {entity} `agent: {{money: false, decides: false, sends: false}}` (or what it moves, decides and sends)"
+    return f"give action {name} of {entity} `contract: {{agent: {{money: false, destructive: false, decides: false}}}}` (or what it moves, destroys and decides)"
+
+
+def agents_problems(reg: dict, ops: list, found_doors: list, app: str = None) -> list:
+    """The agents' two tables against the code. Nothing fails before their debt is taken (the numbers unset: the first
+    --write after AG-4 lands takes it whole). After that: an operation or a door the registry lacks (no --write adds
+    one, so an app that added nothing new never fails and one that did is named), a row the code no longer has (not for
+    one app), and more of either than allowed. A door an app cannot close yet (PENDING) never fails."""
+    out = []
+    if reg["allowed_ops"] is not None:
+        listed_ops = [tuple(o) for o in reg["ops"] if not app or o[0] == app]
+        have, known = Counter(map(tuple, ops)), Counter(listed_ops)
+        out += [f"new operation without an agent block: {' '.join(map(str, k))}: {fix(k)}" for k in sorted(have - known)]
+        if not app:
+            out += [f"in the registry, classified now or gone: {' '.join(map(str, k))}" for k in sorted(known - have)]
+            if len(listed_ops) > reg["allowed_ops"]:
+                out.append(f"{len(listed_ops)} operations not classified for agents, {reg['allowed_ops']} allowed: the number only falls")
+    if reg["allowed_doors"] is not None:
+        listed_doors = [door_key(d) for d in reg["doors"] if (not app or d[0] == app) and not pending(d)]
+        have, known = Counter(door_key(d) for d in found_doors if not pending(d)), Counter(listed_doors)
+        out += [f"new door outside the kernel: {' '.join(k)}: go through the kernel (A2-A3 2.3)" for k in sorted(have - known)]
+        if not app:
+            out += [f"in the registry, no longer a door: {' '.join(k)}" for k in sorted(known - have)]
+            if len(listed_doors) > reg["allowed_doors"]:
+                out.append(f"{len(listed_doors)} doors outside the kernel, {reg['allowed_doors']} allowed: the number only falls")
+    return out
+
+
+def platform_packages(root: Path = ROOT) -> dict:
+    """The platform's own packages, read as an app's are: `platform` (packages/) and `ops` (crates/ops/packages/)."""
+    return {"platform": root / "packages", "ops": root / "crates/ops/packages"}
+
+
 def main(argv: list) -> int:
     reg = read_registry()
     if "--app" in argv:
@@ -464,22 +690,32 @@ def main(argv: list) -> int:
             print(f"gone from the code, the registry's next --write drops it: {show(k)}")
         for k in sorted(gone_acts):
             print(f"has a contract now or is gone, the registry's next --write drops it: {' '.join(k)}")
-        fails = problems(routes, acts, reg, tools(), app)
+        ops, found_doors = unclassified(app, root), doors(app, root)
+        fails = problems(routes, acts, reg, tools(), app, ops, found_doors)
+        for r in review(app, root):
+            print(f"review (sends: false): {' '.join(map(str, r))}")
     else:
         routes = platform_routes()
-        acts = []
-        for app, root in sorted(apps().items()):
+        acts, ops, found_doors = [], [], []
+        found = apps()
+        for app, root in sorted(found.items()):
             routes += site_routes(app, root)
             acts += actions(app, root)
+            ops += unclassified(app, root)
+            found_doors += doors(app, root)
+        for app, root in platform_packages().items():
+            if app not in found:
+                ops += unclassified(app, root)
         if "--write" in argv:
-            write_registry(routes, acts, reg)
+            write_registry(routes, acts, reg, ops, found_doors)
             reg = read_registry()
-        fails = problems(routes, acts, reg, tools())
+        fails = problems(routes, acts, reg, tools(), None, ops, found_doors)
     for f in fails:
         print(f)
     kinds = {r[:4]: r[4] for r in reg["routes"]}
     debt = sum(kinds.get(r) == "debt" for r in routes)
-    print(f"{len(routes)} routes write outside the gate ({debt} debt), {len(acts)} visible actions lack a contract")
+    print(f"{len(routes)} routes write outside the gate ({debt} debt), {len(acts)} visible actions lack a contract, "
+          f"{len(ops)} operations are not classified for agents, {len(found_doors)} doors reach past the kernel")
     return 1 if fails else 0
 
 

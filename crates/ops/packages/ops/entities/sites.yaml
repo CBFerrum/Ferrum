@@ -7,6 +7,7 @@
 - name: Site
   label: Site
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: ops
   title_field: site_name
   search_fields: [site_code]
@@ -33,6 +34,7 @@
   label: Site Area
   label_plural: Site Areas
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: ops
   title_field: area_name
   description: A zone, line, cell or work centre inside a site.
@@ -63,6 +65,7 @@
   label: Automation Envelope
   label_plural: Automation Envelopes
   kind: master
+  agent: {money: false, decides: true, sends: false}
   module: ops
   title_field: envelope_name
   description: What software may do on its own, with limits, approved by a person other than whoever wrote it. Anything outside it goes to a person. Switching one off takes effect at once.

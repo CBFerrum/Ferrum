@@ -306,6 +306,19 @@ fn a_token_from_consent_is_the_agents() {
         let list: Value = serde_json::from_str(LIST).unwrap();
         assert_eq!(api(&w.r, Method::POST, "/mcp", token, Some(list)).await.0, StatusCode::OK);
         assert_eq!(api(&w.r, Method::GET, "/api/v1/Contact", Cred::Cookie(&access), None).await.0, StatusCode::UNAUTHORIZED, "never as a cookie");
+        // A client's token minted before agents named none and opened its person's whole reach: now nothing (AG-3-review 8).
+        let mia = w.k.login("acme", "mia@acme.test", PASSWORD).await.unwrap();
+        let mut claims = serde_json::Map::new();
+        for (name, value) in
+            [("tenant", json!(mia.tenant.to_string())), ("tv", json!(mia.token_version)), ("client_id", json!(client.id)), ("scope", json!("mcp"))]
+        {
+            claims.insert(name.into(), value);
+        }
+        let old = w.st.sessions.sign(3600, mia.user.to_string(), claims).unwrap();
+        for path in ["/api/auth/me", "/api/v1/Contact"] {
+            let (status, body) = api(&w.r, Method::GET, path, Cred::Bearer(&old), None).await;
+            assert!(status == StatusCode::UNAUTHORIZED && body.to_string().contains("before AI assistants connected"), "{path}: {status} {body}");
+        }
         // Revoked: its refresh is refused and its token ends with it.
         let (_, mine) = api(&w.r, Method::GET, "/api/agents", her, None).await;
         let id = mine["agents"][0]["id"].as_str().unwrap().to_string();

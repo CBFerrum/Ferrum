@@ -318,7 +318,8 @@ if [ -n "${SMOKE_MEET:-}" ]; then
   grep -qi "connect-src 'self' $FERRUM_MEET_URL $MEET" <<<"$(curl -fsS -D - -o /dev/null -b "$work/meet-jar" "$API/meet/")" || fail "Meet's pages may not reach the meeting server"
 
   step "calendar and contacts apps, with an app password"
-  key=$(curl -fsS "${auth[@]}" -H 'content-type: application/json' -d '{"name":"Smoke phone","scope":"dav"}' "$API/api/auth/api_keys" | json 'd["key"]') || fail "an app password"
+  # Made from a page (the session cookie): an API token mints no credential (A2-A3 §2.9.2).
+  key=$(curl -fsS -b "$work/meet-jar" -H 'sec-fetch-site: same-origin' -H 'content-type: application/json' -d '{"name":"Smoke phone","scope":"dav"}' "$API/api/auth/api_keys" | json 'd["key"]') || fail "an app password"
   [ "$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' -X PROPFIND "$API/.well-known/caldav")" = "301 $API/api/dav/comms/" ] || fail "/.well-known/caldav does not lead to the calendars"
   [ "$(curl -sS -o /dev/null -w '%{http_code}' -u "smoke@smoke.test:$key" -X PROPFIND -H 'depth: 0' "$API/api/dav/comms/")" = 207 ] || fail "a calendar app cannot sign in"
   [ "$(curl -sS -o /dev/null -w '%{http_code}' -u "smoke@smoke.test:wrong" -X PROPFIND "$API/api/dav/comms/")" = 401 ] || fail "a wrong app password is let in"

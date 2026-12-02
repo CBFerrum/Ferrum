@@ -1050,6 +1050,9 @@ pub fn build(catalog: &Catalog, installed: &[String], tenant: &[Overlay], versio
                 OverlayOp::SetWorkflow { workflow } => {
                     if workflow.entity != ov.entity {
                         Err("workflow entity mismatch".to_string())
+                    } else if let Some(t) = workflow.transitions.iter().find(|t| t.decides == Some(false)) {
+                        // That a transition naming roles decides nothing is its package's to say (A2-A3 2.2).
+                        Err(format!("transition {}: decides: false is a package's to say, not a workspace's", t.action))
                     } else {
                         b.workflow = Some(workflow.clone());
                         Ok(None)
