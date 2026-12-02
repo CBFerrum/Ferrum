@@ -33,7 +33,14 @@ failures() {
   fi
   rm -f "$log"
 }
+# Whether an interface has packages of its own to install (Live's moq components): its package.json lists dependencies
+# and its lockfile is committed. `--own-deps DIR` answers by the exit code (scripts/test_app_ci.py).
+own_deps() {
+  [ -f "$1/package-lock.json" ] &&
+    node -e 'const p = JSON.parse(require("fs").readFileSync(process.argv[1])); process.exit(Object.keys(p.dependencies || {}).length ? 0 : 1)' "$1/package.json"
+}
 if [ "${1:-}" = --may-reset ]; then may_reset "${2:?a database name}"; exit; fi
+if [ "${1:-}" = --own-deps ]; then own_deps "${2:?an interface folder}"; exit; fi
 if [ "${1:-}" = --failures ]; then failures; exit; fi
 APP_DIR=$(cd "${1:?an app checkout}" && pwd)
 PLATFORM=${PLATFORM:-$(cd "$(dirname "$0")/.." && pwd)}
@@ -154,6 +161,11 @@ mkdir -p "$W/ferrum" "$W/app" && ln -s "$FRONTEND" "$W/ferrum/web"
 # imports from assets/, Cloud's tests read contract/src/ and sdk/typescript/), and a rule that names no folder cannot
 # fall behind what an app reads.
 rsync -a --exclude node_modules --exclude target --exclude .git "$APP_DIR/" "$W/app/"
+# Its own packages, as its lockfile pins them (the kit's come from the Frontend checkout); no install script runs.
+if own_deps "$W/app/ui"; then
+  echo "installing the interface's own packages: npm ci --ignore-scripts"
+  (cd "$W/app/ui" && npm ci --ignore-scripts --no-audit --no-fund 2>&1 | tail -3) || fail=1
+fi
 # As its workflow runs them: the committed dist/ built from these sources (the kit's check, by their
 # digest: Tailwind's classes depend on what else the build machine has, so bytes differ), then
 # typecheck and tests.
