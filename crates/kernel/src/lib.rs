@@ -8,6 +8,7 @@ pub mod access;
 pub mod account;
 pub mod action_link;
 pub mod actions;
+pub mod agent;
 pub mod approvals;
 pub mod apps;
 pub mod audit;
@@ -363,6 +364,8 @@ pub struct Kernel {
     pub(crate) background: tokio::sync::Semaphore,
     /// The event sinks at work on this replica, and their share of those turns (outbox.rs).
     pub(crate) sinks: outbox::Sinks,
+    /// Agents shut out of this kernel as a build without them shuts them out (crate::agent::Kernel::close_agents).
+    pub(crate) agents_closed: std::sync::atomic::AtomicBool,
 }
 
 impl Kernel {
@@ -545,6 +548,7 @@ impl Kernel {
             marker: Default::default(),
             background,
             sinks: Default::default(),
+            agents_closed: Default::default(),
         });
         kernel.notice_restore().await?;
         Ok(kernel)
@@ -636,7 +640,8 @@ impl Kernel {
             + step("purging connection events", self.purge_connection_events().await)
             + step("purging connection logs", self.purge_connections().await)
             + step("purging public file addresses", self.purge_public_files().await)
-            + step("purging schedule occurrences", self.prune_occurrences().await);
+            + step("purging schedule occurrences", self.prune_occurrences().await)
+            + step("purging agents' old days", self.purge_agent_days().await);
         if purged > 0 {
             tracing::info!(purged, "old events purged");
         }
