@@ -1969,6 +1969,13 @@ impl Kernel {
                 .bind(&kind)
                 .fetch_optional(&mut *tx)
                 .await?;
+        // Claimed: from here its provider call may be in flight, so a STOP leaves it to its real outcome and cost (the
+        // next attempt, if any, asks again above; S2 review La).
+        sqlx::query("update message_send set pending = pending || '{\"claimed\": true}' where tenant_id = $1 and id = $2")
+            .bind(tenant)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         let Some((desc, has_secrets)) = channel else {
             self.settle(tenant, id, "failed", None, Some("the channel was removed or turned off"), None, false, None).await?;
@@ -2436,7 +2443,8 @@ impl Kernel {
                     sqlx::query(
                         "update message_send set state = 'skipped', reason = 'opted out', pending = null, cost = null, cost_currency = null, \
                            cost_source = null, updated_at = now() where tenant_id = $1 and direction = 'out' and channel = $2 and recipient = $3 \
-                           and state in ('queued', 'held') and (pending->>'promotional' = 'true' or template = $4)",
+                           and state in ('queued', 'held') and (pending->>'promotional' = 'true' or template = $4) \
+                           and not coalesce((pending->>'claimed')::boolean, false)",
                     )
                     .bind(tenant)
                     .bind(&kind)

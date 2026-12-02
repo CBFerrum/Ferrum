@@ -1791,6 +1791,16 @@ async fn held_at_delivery() {
     assert!(seen.lock().unwrap().is_empty(), "the provider was never called");
 }
 
+fn promo_to(number: &str) -> Message {
+    Message {
+        template: "notes.promo".into(),
+        to: to(number),
+        channels: vec!["text".into()],
+        values: serde_json::Map::from_iter([("percent".to_string(), json!(20))]),
+        ..Default::default()
+    }
+}
+
 /// A STOP skips, in its own transaction, the promotional sends and replies waiting for that number on that channel; an
 /// operational one still goes (M2).
 async fn stop_skips_waiting() {
@@ -1804,7 +1814,15 @@ async fn stop_skips_waiting() {
     };
     let p = send(&k, &admin, promo).await[0].id;
     let o = send(&k, &admin, about(note(&k, &admin, "Ann").await)).await[0].id;
-    report(&k, channel, json!({"from": ANN, "text": "STOP"})).await.unwrap();
+    // One a delivery has claimed (its provider call may be in flight) keeps its real outcome (La).
+    let mut claimed = promo_to(ANN);
+    claimed.values.insert("percent".into(), json!(30));
+    let c = send(&k, &admin, claimed).await[0].id;
+    let mut tx = k.db.system_tx().await.unwrap();
+    sqlx::query("update message_send set pending = pending || '{\"claimed\": true}' where id = $1").bind(c).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    report(&k, channel, json!({"id": "x2", "from": ANN, "text": "STOP"})).await.unwrap();
     assert_eq!(row(&k, &admin, p).await["state"], "skipped");
     assert_eq!(row(&k, &admin, o).await["state"], "queued", "an operational message still goes");
+    assert_eq!(row(&k, &admin, c).await["state"], "queued", "claimed by a delivery: left to it");
 }
