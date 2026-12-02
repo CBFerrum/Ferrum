@@ -1521,6 +1521,12 @@ read: saving one is refused, saying why.
   then, and are not sent anywhere else. A later change of one secret (an administrator's, or the platform's own: a
   registered client, a DPoP key) keeps only the secrets given for the new hosts; the others are given again. A save
   that keeps the hosts keeps the secrets, and its audit entry names each operation that changed by a digest of it.
+- **A connection an app owns (`exclusive`) is its app's alone**: only that app's own operations save, delete, give
+  secrets to, sign in, sign out, watch or call it; the connections screen, a key, an agent, a pack, Try, pulls and the
+  refresh job are refused, naming the app. An app owns only connections it makes: it cannot take over one that was not
+  exclusive. Its secrets are kept for its hosts and for who owns it, so changing `exclusive` or its `apps` asks for them
+  again. **Upgrading to this release**: secrets of exclusive connections saved before it were kept for their hosts
+  alone, so they are dormant once; the owning app gives them again (Payments: through its own operation).
 
 ### What the platform keys and seals
 
