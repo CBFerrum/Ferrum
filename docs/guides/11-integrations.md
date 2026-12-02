@@ -122,6 +122,16 @@ app does what the inbound address does for free: verify the signature in constan
 `Kernel::rate_limit`, keep the body small (`Site::max_body_for`), answer fast and do the work in a job. Prefer the
 connection.
 
+- `act` (in place of `map` and `handler`): an answer from a chat (a button) runs one operation as the person who
+  answered, through an action token the button carried and that person's own sign-in to the chat
+  ([docs/api.md](../api.md), *Answers from chat*). `verify.base` says what a provider signs (Slack's
+  `v0:{timestamp}:{body}`) and `json_in` names a form field holding the JSON payload.
+
+A service that calls one address for every workspace (a phone provider's events) calls an installation-wide callback,
+`POST /api/callbacks/{package}/{name}`, which the app registers with `hooks.add_callback(package, name,
+Arc::new(MyCallback))`. Its `Callback::call` verifies the call itself and acts only in a workspace that has the package
+(`k.has_package(tenant, package)`); any error is answered `401` and counted.
+
 ## Syncing with a provider: connectors
 
 A connector translates one provider's model, credentials, events and limits into an app's records

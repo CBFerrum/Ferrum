@@ -2,8 +2,10 @@
 //! the database is reset first), written as an attacker would try it: a Slack-style signed base, a JSON payload inside a
 //! form, and an answer that runs one operation as the person who answered through an action token: their own token
 //! once, never twice, never another person's, never expired, never for another record, never past a right they lost;
-//! the token kept nowhere but as a digest, and an automation that would keep it refused.
+//! the token kept nowhere but as a digest, and an automation that would keep it refused. Then installation-wide callbacks
+//! (S14-3), which share the machinery of a call from outside: unknown and refused answered alike, counted, capped.
 
+use async_trait::async_trait;
 use ferrum_kernel::action_token::ActionTokenSpec;
 use ferrum_kernel::connections::ConnectionInput;
 use ferrum_kernel::tenant::NewTenant;
@@ -26,6 +28,29 @@ const ENTITIES: &str = r#"
 "#;
 const PASSWORD: &str = "Correct-Horse-9";
 const SIGNING: &str = "slack-signing-secret";
+
+/// A phone provider's events, as an app registers them for the installation: a token it holds, a workspace by id in
+/// the body, acted on only where the package is installed.
+#[derive(Default)]
+struct Phone(std::sync::atomic::AtomicUsize);
+
+#[async_trait]
+impl ferrum_kernel::hooks::Callback for Phone {
+    async fn call(&self, k: &Kernel, headers: &BTreeMap<String, String>, body: &[u8]) -> ferrum_kernel::Result<()> {
+        if headers.get("x-phone-token").map(String::as_str) != Some("phone-secret") {
+            return Err(Error::Unauthorized("not the provider".into()));
+        }
+        let tenant: Uuid = std::str::from_utf8(body).ok().and_then(|s| s.trim().parse().ok()).ok_or_else(|| Error::invalid("no workspace"))?;
+        if !k.has_package(tenant, "chatpkg").await? {
+            return Err(Error::Forbidden("not here".into()));
+        }
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    fn max_body(&self) -> usize {
+        64
+    }
+}
 
 fn obj(v: Value) -> Map<String, Value> {
     v.as_object().cloned().unwrap()
@@ -96,7 +121,10 @@ async fn scenario() {
     let files: BTreeMap<String, String> =
         [("package.yaml", PACKAGE), ("entities/tasks.yaml", ENTITIES)].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     let catalog = Catalog::from_packages(vec![core, ferrum_meta::catalog::load_package_files(&files).expect("chatpkg")]).unwrap();
-    let k = Kernel::boot(db, catalog, HookRegistry::default(), KernelSettings::default(), None).await.expect("boot");
+    let phone = std::sync::Arc::new(Phone::default());
+    let mut hooks = HookRegistry::default();
+    hooks.add_callback("chatpkg", "phone", phone.clone());
+    let k = Kernel::boot(db, catalog, hooks, KernelSettings::default(), None).await.expect("boot");
     let tenant = k
         .create_tenant(NewTenant {
             slug: "acme".into(),
@@ -344,6 +372,40 @@ async fn scenario() {
     task("Three").await;
     while k.dispatch_outbox_once().await.unwrap() > 0 {}
     assert!(count_tokens(&k).await > before, "the run issued one");
+
+    // ───────────── installation-wide callbacks (S14-3) ─────────────
+    let mut twice = HookRegistry::default();
+    twice.add_callback("chatpkg", "phone", phone.clone()).add_callback("chatpkg", "phone", phone.clone()).add_callback("Bad Name", "x", phone.clone());
+    let problems = twice.settle().unwrap_err();
+    assert!(problems.iter().any(|p| p.contains("twice")) && problems.iter().any(|p| p.contains("lowercase")), "{problems:?}");
+    assert_eq!((k.callback_max_body("chatpkg", "phone"), k.callback_max_body("chatpkg", "fax")), (Some(64), None));
+    let other = k
+        .create_tenant(NewTenant {
+            slug: "other".into(),
+            name: "other".into(),
+            admin_email: "admin@other.test".into(),
+            admin_password: PASSWORD.into(),
+            admin_name: None,
+            packages: vec![],
+            settings: None,
+        })
+        .await
+        .unwrap();
+    let token = BTreeMap::from([("x-phone-token".to_string(), "phone-secret".to_string())]);
+    let counted = ferrum_kernel::hooks::callbacks_refused();
+    for (package, name, headers, body, why) in [
+        ("nopkg", "phone", &token, tenant.to_string(), "an unknown package"),
+        ("chatpkg", "fax", &token, tenant.to_string(), "an unknown name"),
+        ("chatpkg", "phone", &BTreeMap::new(), tenant.to_string(), "the handler's own check"),
+        ("chatpkg", "phone", &token, other.to_string(), "a workspace without the package"),
+        ("chatpkg", "phone", &token, format!("{tenant}{}", " ".repeat(64)), "a body past its cap"),
+    ] {
+        assert_eq!(k.installation_callback(package, name, headers, body.as_bytes()).await.unwrap_err().to_string(), alike, "{why}");
+    }
+    assert_eq!(ferrum_kernel::hooks::callbacks_refused() - counted, 5, "each refusal counted");
+    assert_eq!(phone.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    k.installation_callback("chatpkg", "phone", &token, tenant.to_string().as_bytes()).await.unwrap();
+    assert_eq!(phone.0.load(std::sync::atomic::Ordering::SeqCst), 1, "accepted where the package is");
 }
 
 async fn count_tokens(k: &Kernel) -> i64 {

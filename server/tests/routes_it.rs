@@ -66,6 +66,8 @@ async fn every_controller_mounts_once_and_is_reached() {
         (Method::GET, "/api/capabilities".to_string()),
         (Method::GET, format!("/api/capabilities/{id}")),
         (Method::POST, format!("/api/capabilities/{id}/invoke")),
+        // Installation-wide callbacks (callbacks.rs; S14-3).
+        (Method::POST, "/api/callbacks/{package}/{name}".to_string()),
     ] {
         assert_eq!(listed.iter().filter(|(m, p)| *m == method && *p == path).count(), 1, "{method} {path} mounted once");
     }

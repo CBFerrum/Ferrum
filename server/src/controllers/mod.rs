@@ -4,6 +4,7 @@ pub mod agents;
 pub mod apps;
 pub mod assistant;
 pub mod auth;
+pub mod callbacks;
 pub mod capabilities;
 pub mod cards;
 pub mod collab;

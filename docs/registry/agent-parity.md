@@ -374,6 +374,7 @@ Actions without a contract allowed: 595
 | `server/src/controllers/auth.rs` | POST | `/api/auth/step-up/provider` | `step_up_provider` | identity |
 | `server/src/controllers/auth.rs` | POST | `/api/auth/step-up/provider/finish` | `step_up_provider_finish` | identity |
 | `server/src/controllers/auth.rs` | POST | `/api/auth/token` | `page_token` | identity |
+| `server/src/controllers/callbacks.rs` | POST | `/api/callbacks/{package}/{name}` | `callback` | protocol: an outside service's installation-wide callback |
 | `server/src/controllers/capabilities.rs` | POST | `/api/capabilities/{id}/invoke` | `invoke` | operation: invoke_capability |
 | `server/src/controllers/collab.rs` | DELETE | `/api/comments/{id}` | `delete_comment` | collaboration |
 | `server/src/controllers/collab.rs` | DELETE | `/api/files/{id}` | `delete_file` | collaboration |

@@ -1376,6 +1376,17 @@ The gate's catalog over REST in every workspace, Studio or not (docs/logic/capab
 * `POST /api/capabilities/{id}/invoke` `{input, version?}`, with `Idempotency-Key` (required when it changes
   something) → its receipt; the same key and input again answers `repeated: true`; the gate's refusals otherwise.
 
+## Installation-wide callbacks — `POST /api/callbacks/{package}/{name}` (S14-3)
+
+For a service that calls one address whichever workspace it is about (a phone provider's events, a media server's
+webhooks). No session. An app registers what answers it with `HookRegistry::add_callback(package, name,
+Arc<dyn Callback>)` (`crates/kernel/src/hooks.rs`); the `Callback` verifies the call itself (a signature, a token from the
+vault) and acts only in a workspace the call names that has its package (`Kernel::has_package`). Limited per network as
+the connections' inbound address is; a body past the callback's `max_body` (64 KB unless it says, at most 1 MB) is
+`413` before it is read; anything else refused, an unknown package or name and every error of the handler alike, is
+`401 this call was not accepted`, counted (`hooks::callbacks_refused`), its reason logged by kind only. Accepted:
+`{accepted: true}`. Served on every host, the hooks host (`FERRUM_HOOKS_HOST`) among them.
+
 ## Connections
 
 (An older framework, connectors written as code or as plugins, has its own routes under `/api/admin/connectors` and
