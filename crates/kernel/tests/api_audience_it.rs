@@ -111,6 +111,27 @@ impl DocHook for Shop {
     }
 }
 
+/// What queued work asked through a door key found when it ran: whether it could call `shop.parcel.read` (re-read M2).
+static LATER_REACHED: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+
+/// Queued work of the shop: as the person who asked, it looks whether it may read a parcel.
+struct Later;
+
+#[async_trait]
+impl ferrum_kernel::jobs::JobHandler for Later {
+    fn kind(&self) -> &'static str {
+        "shop.later"
+    }
+    fn title(&self) -> &'static str {
+        "Later"
+    }
+    async fn run(&self, k: &Kernel, job: &Job) -> Result<Value> {
+        let ctx = job.creator(k).await?;
+        LATER_REACHED.lock().unwrap().push(k.capability(&ctx, "shop.parcel.read").is_ok());
+        Ok(json!({}))
+    }
+}
+
 fn obj(v: Value) -> Doc {
     v.as_object().cloned().unwrap()
 }
@@ -149,6 +170,7 @@ impl World {
         // The shop is an app's: its entities are what outside people meet as an app's (R25); the desk is nobody's.
         hooks.own("shop", &["shop".to_string()]);
         hooks.register("Incident", Arc::new(Shop));
+        hooks.add_job_handler(Arc::new(Later));
         let k = Kernel::boot(db, catalog, hooks, KernelSettings::default(), None).await.expect("boot");
         let tenant = k
             .create_tenant(NewTenant {
@@ -498,5 +520,61 @@ fn an_outside_person_filters_and_sorts_only_by_shown_fields_and_learns_no_names(
         // A member filters as before.
         assert_eq!(w.k.list(&w.admin, "Parcel", &by("note", json!("staff only"))).await.unwrap().rows.len(), 1);
         assert_eq!(w.k.list(&w.admin, "Memo", &by("title", json!("Opening hours"))).await.unwrap().rows.len(), 1);
+    });
+}
+
+/// Re-read M2: work a customer asked through a door key runs held to that key as it stands when it runs: the key's apps
+/// and the app's `public` switch, as the door would hold the call.
+#[test]
+fn queued_work_keeps_to_its_door_keys_apps_and_the_switch() {
+    run(async {
+        let w = World::new().await;
+        let ann = w.portal("ann@x.test").await;
+        let tenant = w.admin.tenant;
+        let key = Uuid::now_v7();
+        let mut tx = w.k.db.system_tx().await.unwrap();
+        sqlx::query("insert into publishable_key (tenant_id, id, key, name, apps) values ($1, $2, 'pk_test_abcdefghijklmnopqrstuvwx', 'Shop', array['shop'])")
+            .bind(tenant)
+            .bind(key)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        // Runs one `shop.later` asked by Ann through the key; what it could reach.
+        let ran = |w: &World| {
+            let k = w.k.clone();
+            async move {
+                LATER_REACHED.lock().unwrap().clear();
+                let mut tx = k.db.tenant_tx(tenant).await.unwrap();
+                let id = ferrum_kernel::jobs::enqueue(&mut tx, tenant, Some(ann), NewJob::new("shop.later", json!({}))).await.unwrap();
+                tx.commit().await.unwrap();
+                let mut tx = k.db.system_tx().await.unwrap();
+                sqlx::query("update job set audience = 'customer', api_key = $2, run_at = now() where id = $1")
+                    .bind(id)
+                    .bind(key)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+                while k.run_jobs_once(4).await.unwrap() > 0 {}
+                LATER_REACHED.lock().unwrap().clone()
+            }
+        };
+        let set = |w: &World, sql: &'static str| {
+            let k = w.k.clone();
+            async move {
+                let mut tx = k.db.system_tx().await.unwrap();
+                sqlx::query(sql).bind(tenant).bind(key).execute(&mut *tx).await.unwrap();
+                tx.commit().await.unwrap();
+                k.registry.invalidate(tenant);
+            }
+        };
+        // Guard: the job runs under `queued_mark`'s door mark, so `admits` asks the switch: the shop is at `server`.
+        assert_eq!(ran(&w).await, vec![false], "queued work reached an app not open to customer apps");
+        set(&w, "update tenant set settings = coalesce(settings, '{}'::jsonb) || '{\"api\": {\"apps\": {\"shop\": \"public\"}}}'::jsonb where id = $1 and $2::uuid is not null").await;
+        assert_eq!(ran(&w).await, vec![true], "open to customer apps, through a key for it");
+        // Guard: and the key's apps as they stand when the work runs.
+        set(&w, "update publishable_key set apps = array['elsewhere'] where tenant_id = $1 and id = $2").await;
+        assert_eq!(ran(&w).await, vec![false], "queued work reached an app its key was narrowed away from");
     });
 }
