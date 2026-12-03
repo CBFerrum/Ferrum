@@ -650,6 +650,7 @@ impl Hooks for App {
             .add_route(controllers::docs::routes())
             .add_route(controllers::collab::routes())
             .add_route(controllers::prefs::routes())
+            .add_route(controllers::reporting::routes())
             .add_route(controllers::admin::routes())
             .add_route(controllers::jobs::routes())
             .add_route(controllers::connect::routes())

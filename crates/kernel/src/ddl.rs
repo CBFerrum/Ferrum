@@ -68,8 +68,8 @@ fn short_hash(s: &str) -> String {
 }
 
 /// What this file makes of a catalog, beside the catalog itself: a new version syncs every database
-/// once, though no package changed. 2: indexes in lists' default order.
-const DDL_VERSION: u32 = 3;
+/// once, though no package changed. 2: indexes in lists' default order. 4: owner indexes (S9-1).
+const DDL_VERSION: u32 = 4;
 
 /// Constraint/index name that fits Postgres' 63-byte limit and is stable.
 fn obj_name(kind: &str, table: &str, cols: &[&str]) -> String {
@@ -366,6 +366,23 @@ impl Ddl<'_> {
         let name = obj_name("ixs", table, &[&field, dir]);
         let rest = format!("on {} (tenant_id, {} {}, id {dir})", q(table), q(&field), crate::query::direction(&field, desc));
         self.make_index(&name, table, false, &rest).await
+    }
+
+    /// Owner indexes (S9 §2.3.1): for an entity with owner fields, or shareable, `(tenant_id, created_by)` and, per scalar
+    /// column-stored owner field, `(tenant_id, lower(f))`, so own-record and line arms with sparse reach read by index.
+    /// ponytail: entities reached only by a packaged `if_owner`/`via`/`below` rule without owner fields get none; add
+    /// them from the workspace's rules when such a list is measured slow.
+    async fn owner_indexes(&mut self, table: &str, ent: &EffEntity) -> Result<()> {
+        if ent.def.owner_fields.is_empty() && !ent.def.shareable {
+            return Ok(());
+        }
+        let name = obj_name("ix", table, &["created_by"]);
+        self.make_index(&name, table, false, &format!("on {} (tenant_id, created_by)", q(table))).await?;
+        for f in ent.def.owner_fields.iter().filter(|f| !f.contains('.') && ent.storage_of(f) == Some(Storage::Column)) {
+            let name = obj_name("ixo", table, &[f]);
+            self.make_index(&name, table, false, &format!("on {} (tenant_id, lower({}))", q(table), q(f))).await?;
+        }
+        Ok(())
     }
 
     async fn links(&mut self, table: &str, ent: &EffEntity, schema: &Schema) -> Result<()> {
@@ -745,6 +762,7 @@ async fn sync_locked(conn: &mut PgConnection, catalog: &Catalog, force: bool) ->
         ddl.links(&t, ent, &schema).await?;
         ddl.index(&t, &["created_at", "id"], false, None).await?;
         ddl.sort_index(&t, ent).await?;
+        ddl.owner_indexes(&t, ent).await?;
         if ent.def.numbering.is_some() {
             ddl.index(&t, &["number"], true, Some("number is not null")).await?;
         }

@@ -79,6 +79,7 @@ pub mod receipt;
 pub mod recovery;
 pub mod registry;
 pub mod replica;
+pub mod reporting;
 pub mod resources;
 pub mod retention;
 pub mod richtext;
@@ -108,7 +109,7 @@ pub mod window;
 pub mod workspace_move;
 pub mod zones;
 
-pub use ctx::{Access, Action, Ctx, Made, PermSet, row_scope};
+pub use ctx::{Access, Action, Ctx, Made, PermSet, Reach, edit_scope, export_scope, row_scope, view_scope};
 pub use db::{Db, DbConfig, Trace, Tx, with_retry};
 pub use error::{Error, FieldError, Result};
 pub use ferrum_logic::calendar::Calendar;
@@ -654,6 +655,11 @@ impl Kernel {
         step("telling administrators of narrowed field groups", self.tell_of_narrowed_groups().await);
         step("the vault's upkeep", vault::upkeep(self).await.map(|_| 0));
         step("queueing rescans of stored files", self.queue_rescans().await);
+        // Once a day (S9-1, decided): what declared reporting lines say and the applied links do not, asked as pending
+        // changes; never applied, never at boot (a restore runs it at its end).
+        if chrono::Timelike::hour(&chrono::Utc::now()) == 2 {
+            step("asking for reporting-line changes", self.repair_reporting_lines().await);
+        }
         let purged = step("purging events", self.purge_old_events(self.settings.event_retention_days).await)
             + step("purging operation receipts", self.purge_receipts().await)
             + step("blanking the assistant's old tool results", self.purge_tool_results().await)

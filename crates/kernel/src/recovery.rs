@@ -658,6 +658,11 @@ impl Kernel {
         tx.commit().await?;
         from.rollback().await?;
         self.invalidate_tenant_users(tenant);
+        // A line that now differs from the declaring app's records waits as a pending change (S9-1): asked, never applied.
+        // ponytail: walks every workspace's line; one workspace's when restores of many are measured slow.
+        if let Err(e) = self.repair_reporting_lines().await {
+            tracing::warn!(%tenant, "reporting lines after a restore: {e}");
+        }
         let files = self.check_restored_files(ctx, tenant, &stored).await?;
         Ok(json!({
             "applied": true, "status": was, "tables": tables, "kept": kept, "erasures": erasures.len(), "erased_again": erased_again, "files": files,

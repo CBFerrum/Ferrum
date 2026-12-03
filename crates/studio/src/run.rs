@@ -479,7 +479,8 @@ pub(crate) async fn title_map(tx: &mut Tx, ctx: &Ctx, target: &str, ids: &[Uuid]
         let title = ent.def.title_field.as_deref().and_then(|f| field_expr(ent, f, "a")).map(|e| format!("{e}::text")).unwrap_or_else(|| "null".into());
         // A restricted entity names itself only to those who may read that very record, as the kernel's titles do.
         if ent.def.reference == ferrum_meta::Reference::Restricted {
-            let Ok(scope) = ferrum_kernel::row_scope(ctx, ent, ferrum_kernel::Action::Read) else { return Ok(HashMap::new()) };
+            // Titles of what the person sees (S9 §2.4); unresolved, the arms ask the database inside the statement.
+            let Ok(scope) = ferrum_kernel::view_scope(ctx, ent, true) else { return Ok(HashMap::new()) };
             let mut qb: sqlx::QueryBuilder<sqlx::Postgres> = sqlx::QueryBuilder::new(format!(
                 "select a.id, coalesce(nullif({title}, ''), a.number, a.id::text) from {} a where a.tenant_id = ",
                 q(&ent.table)

@@ -881,12 +881,12 @@ impl Kernel {
         Ok(())
     }
 
-    /// Record `id` as `ctx` reads it ([`Kernel::get`]), or, where that is refused, as an approver reads the one record
-    /// awaiting their decision (BD-19): with its lines, its fields as their own field groups allow and those the
-    /// policy's `show` lists. Only this read, the record's history and its files' downloads go through here; lists,
-    /// searches, writes and other actions still refuse them.
+    /// Record `id` as `ctx` sees it ([`Kernel::view`]: the rules, the line's `read` and shares, S9 §2.4), or, where that is
+    /// refused, as an approver reads the one record awaiting their decision (BD-19): with its lines, its fields as their
+    /// own field groups allow and those the policy's `show` lists. Only the read route, the record's history and its
+    /// files' downloads go through here; lists, searches, writes and other actions still refuse them.
     pub async fn read_record(&self, ctx: &Ctx, entity: &str, id: Uuid, with_titles: bool) -> Result<Doc> {
-        let refused = match self.get(ctx, entity, id, with_titles).await {
+        let refused = match self.view(ctx, entity, id, with_titles).await {
             Err(e @ (Error::NotFound(_) | Error::Forbidden(_))) => e,
             other => return other,
         };

@@ -90,7 +90,8 @@ async fn list(Auth(ctx): Auth, State(app): State<AppContext>, Path(entity): Path
     let mut q = p.to_query()?;
     // A record headed by a link is named by it, so its rows always say what it links to.
     q.with_titles |= ctx.schema.entity(&entity).is_some_and(|e| e.headed_by_link());
-    Ok(Json(st.kernel.list(&ctx, &entity, &q).await?).into_response())
+    // What the person sees: the rules, the line's `read` and shares (S9 §2.4).
+    Ok(Json(st.kernel.view_list(&ctx, &entity, &q).await?).into_response())
 }
 
 #[derive(Deserialize, Default)]

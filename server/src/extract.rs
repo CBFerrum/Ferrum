@@ -547,6 +547,8 @@ impl FromRequestParts<AppContext> for Auth {
             }
             ctx.perms = Arc::new(ctx.perms.limited_to(&grants, &BTreeSet::new(), &ctx.schema));
             ctx.is_admin = false;
+            // A records key is a program with a narrowed credential, never the person in person (S9 R12, R19).
+            ctx.in_person = false;
         }
         // Support access is seen by the customer, request by request (crates/kernel/src/support.rs).
         if ctx.email.ends_with(ferrum_kernel::support::SUPPORT_DOMAIN) {
@@ -602,6 +604,8 @@ async fn screen_ctx(st: &crate::state::AppState, mut ctx: Ctx, app: &HeaderValue
     };
     ctx.perms = Arc::new(ctx.perms.limited_to(&entities, &own_entities, &ctx.schema));
     ctx.is_admin = false;
+    // An app's screen acts within its declaration, not with the person's whole rights (S9 R12, R19).
+    ctx.in_person = false;
     Ok(ctx)
 }
 

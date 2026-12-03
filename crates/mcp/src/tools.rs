@@ -519,10 +519,10 @@ async fn run_tool(k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Result<Val
                 with_count: false,
                 ..Default::default()
             };
-            let page = k.list(ctx, entity, &q).await?;
+            let page = k.view_list(ctx, entity, &q).await?;
             Ok(serde_json::to_value(page).map_err(Error::internal)?)
         }
-        "get_record" => Ok(record(k.get(ctx, arg(args, "entity")?, uuid_arg(args, "id")?, true).await?)),
+        "get_record" => Ok(record(k.view(ctx, arg(args, "entity")?, uuid_arg(args, "id")?, true).await?)),
         "preview_record" => Ok(record(k.preview(ctx, arg(args, "entity")?, object_arg(args, "data")?).await?)),
         // Every write is the record operation's capability through the gate, under the agent's key: the screen's and the
         // agent's change meet in one operation and one receipt store.

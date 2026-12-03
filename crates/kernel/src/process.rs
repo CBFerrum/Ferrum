@@ -1441,7 +1441,7 @@ impl Kernel {
     /// The processes about a record, for its page, to whoever may read the record: their state and the tasks
     /// they wait on, not what those tasks are about.
     pub async fn logic_runs_about(&self, ctx: &Ctx, entity: &str, record: Uuid) -> Result<Vec<Value>> {
-        self.get(ctx, entity, record, false).await?;
+        self.view(ctx, entity, record, false).await?;
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         let rows: Vec<Value> = sqlx::query_scalar(
             "select jsonb_build_object('id', l.id, 'solution', l.solution, 'process', l.process, 'status', l.status, 'accepted_at', l.accepted_at, \

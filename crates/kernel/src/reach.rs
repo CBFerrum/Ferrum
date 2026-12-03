@@ -1,7 +1,7 @@
 //! What decides who reaches a record (docs/guides/05; S9 §2.4): the fields of an entity whose values, changed or moved,
 //! change who reaches its records. A merge that moves such a link is for administrators only (R19, `crate::merge`).
 
-use crate::{Ctx, Result, Tx};
+use crate::{Ctx, Doc, Result, Tx};
 use ferrum_meta::via::{ViaStep, resolve};
 use ferrum_meta::{ApprovalPolicy, EffEntity, FieldType};
 use serde_json::Value;
@@ -68,5 +68,42 @@ pub async fn fields(ctx: &Ctx, tx: &mut Tx, ent: &EffEntity) -> Result<BTreeSet<
             routed(p);
         }
     }
+    // A declared reporting line's person and manager decide who is below whom (S9-1).
+    if let Some(line) = &ent.def.reporting_line {
+        out.insert(line.person.clone());
+        out.insert(line.manager.clone());
+    }
     Ok(out)
+}
+
+/// The record's reach key (S9 R4): the values of `fields` in a fixed order, emails and text trimmed and lower-cased, a
+/// table as the sorted list of its rows' values. Two equal keys: the save moved no one's reach.
+pub fn key(fields: &BTreeSet<String>, doc: &Doc) -> String {
+    fn norm(v: &Value) -> Value {
+        match v {
+            Value::String(s) => Value::String(s.trim().to_lowercase()),
+            Value::Null => Value::Null,
+            Value::Array(rows) => {
+                let mut rows: Vec<String> = rows
+                    .iter()
+                    .map(|r| match r.as_object() {
+                        Some(m) => {
+                            let kept: std::collections::BTreeMap<&String, Value> = m
+                                .iter()
+                                .filter(|(k, _)| !k.starts_with('_') && !["id", "parent_id", "idx", "created_at", "updated_at"].contains(&k.as_str()))
+                                .map(|(k, v)| (k, norm(v)))
+                                .collect();
+                            serde_json::to_string(&kept).unwrap_or_default()
+                        }
+                        None => norm(r).to_string(),
+                    })
+                    .collect();
+                rows.sort();
+                Value::from(rows)
+            }
+            other => other.clone(),
+        }
+    }
+    let values: Vec<Value> = fields.iter().map(|f| doc.get(f).map(norm).unwrap_or(Value::Null)).collect();
+    serde_json::to_string(&values).unwrap_or_default()
 }

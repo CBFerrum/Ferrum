@@ -20,7 +20,7 @@ use ferrum_kernel::ctx::RowScope;
 use ferrum_kernel::ddl::q;
 use ferrum_kernel::query::{Filter, parse_filters, push_filter};
 use ferrum_kernel::store::{SYSTEM_KEYS, entity_predicate, field_expr};
-use ferrum_kernel::{Action, Ctx, Error, FieldError, Result, row_scope};
+use ferrum_kernel::{Action, Ctx, Error, FieldError, Result, export_scope, view_scope};
 use ferrum_meta::{EffEntity, EntityKind, FieldDef, FieldType, Schema};
 use serde_json::{Map, Value, json};
 use sqlx::{Postgres, QueryBuilder};
@@ -312,7 +312,9 @@ pub async fn as_export<F: std::future::Future>(f: F) -> F::Output {
 /// The caller must be able to read `ent` (own records count): its scope for what the rows are for ([`as_export`]).
 pub(crate) fn readable(ctx: &Ctx, ent: &EffEntity, at: &str) -> Result<RowScope> {
     let action = ASKED.try_with(|a| *a).unwrap_or(Action::Read);
-    row_scope(ctx, ent, action).map_err(|_| Error::Forbidden(format!("{at}: you are not permitted to read {}", ent.def.label)))
+    // Read: what the person sees (rules, the line's `read`, shares); Export: rules and the line's `export` (S9 §2.4).
+    let scope = if action == Action::Export { export_scope(ctx, ent) } else { view_scope(ctx, ent, true) };
+    scope.map_err(|_| Error::Forbidden(format!("{at}: you are not permitted to read {}", ent.def.label)))
 }
 
 struct Join {
