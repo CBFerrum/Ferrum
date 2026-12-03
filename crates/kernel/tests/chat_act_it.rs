@@ -398,11 +398,22 @@ async fn scenario() {
     k.connection_inbound(chat, &h, &none, body.as_bytes()).await.unwrap();
     jobs(&k).await;
     assert_eq!(last_call(&k, chat).await.1.as_deref(), Some("the person who answered has not connected their account"), "one account, two people: none");
-    {
-        let mut tx = k.db.system_tx().await.unwrap();
-        sqlx::query("delete from conn_token where user_id = $1").bind(carol).execute(&mut *tx).await.unwrap();
-        tx.commit().await.unwrap();
-    }
+    // Her account now another person's sign-in alone: still not theirs to answer.
+    let disconnect = |user: Uuid| {
+        let k = k.clone();
+        async move {
+            let mut tx = k.db.system_tx().await.unwrap();
+            sqlx::query("delete from conn_token where user_id = $1").bind(user).execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+    disconnect(ann).await;
+    let (h, body) = answer(&token, "U_ANN", "Off Track", "", 31);
+    k.connection_inbound(chat, &h, &none, body.as_bytes()).await.unwrap();
+    jobs(&k).await;
+    assert_eq!(last_call(&k, chat).await.1.as_deref(), Some("this answer's token is another person's"), "her account in another's hands");
+    disconnect(carol).await;
+    sign_in(ann, "U_ANN").await;
 
     // ───────────── another connection than the one it went out on ─────────────
     let (h, body) = answer(&token, "U_ANN", "Off Track", "", 4);
