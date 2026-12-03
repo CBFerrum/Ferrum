@@ -335,13 +335,57 @@ async fn front(st: &AppState, value: &str, method: &Method, headers: &HeaderMap)
         st.door.shed("key_network");
         return Err(ApiError(Error::TooManyRequests("too many calls from here; slow down".into())));
     }
-    let version = match headers.get("ferrum-version").and_then(|v| v.to_str().ok()) {
-        None => API_VERSIONS[0],
-        Some(v) => {
-            *API_VERSIONS.iter().find(|s| **s == v).ok_or_else(|| refused("api_version", 400, format!("versions served: {}", API_VERSIONS.join(", "))))?
-        }
-    };
+    let version = envelope_version(headers)?;
     Ok(Front { key, ip, net, origin, version })
+}
+
+/// The envelope version a request asks for (`Ferrum-Version`; none: the newest), on both doors (A11 2.10): an unknown one
+/// is 400 `api_version` naming those served.
+pub fn envelope_version(headers: &HeaderMap) -> ApiResult<&'static str> {
+    match headers.get("ferrum-version").and_then(|v| v.to_str().ok()) {
+        None => Ok(API_VERSIONS[0]),
+        Some(v) => {
+            API_VERSIONS.iter().find(|s| **s == v).copied().ok_or_else(|| refused("api_version", 400, format!("versions served: {}", API_VERSIONS.join(", "))))
+        }
+    }
+}
+
+/// An app's title and version as its manifest names them (the per-app document's `info`), or its id.
+pub(crate) async fn app_named(st: &AppState, tenant: Uuid, app: &str) -> (String, String) {
+    let apps = st.apps.shell_apps(tenant).await.unwrap_or_default();
+    apps.into_iter().find(|a| a.id == app).map_or_else(|| (app.to_string(), "0.0.0".to_string()), |a| (a.manifest.name.clone(), a.version.clone()))
+}
+
+/// `GET /api/pk/{key}/openapi.json?app={app}` (A11 2.4): the app's operations a visitor (with a customer token: the
+/// customer) may call through this key, cut as the door cuts them.
+async fn document(
+    State(app): State<AppContext>,
+    Path(value): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let st = app_state(&app)?;
+    let f = front(&st, &value, &Method::GET, &headers).await?;
+    let origin = f.origin.clone();
+    answered(
+        origin,
+        async {
+            let id = q.get("app").cloned().ok_or_else(|| ApiError(Error::field("app", "the app whose operations to describe")))?;
+            if f.key.apps.as_ref().is_some_and(|apps| !apps.contains(&id)) {
+                return Err(refused("not_found", 404, format!("there is no app {id} here")));
+            }
+            let customer = customer_of(&st, &headers, &f.key).await?;
+            let audience = if customer.is_some() { ferrum_meta::api::Audience::Customer } else { ferrum_meta::api::Audience::Anyone };
+            let ctx = ferrum_kernel::Ctx::system(f.key.tenant_id, st.kernel.registry.schema(f.key.tenant_id).await?);
+            let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or_default();
+            let (title, version) = app_named(&st, f.key.tenant_id, &id).await;
+            let doc = crate::openapi::app_spec(&st.kernel, &ctx, &id, &title, &version, audience, &format!("https://{host}/api/pk/{}", f.key.key))
+                .await
+                .map_err(|_| refused("not_found", 404, format!("there is no app {id} here")))?;
+            Ok::<_, ApiError>(Json(doc).into_response())
+        }
+        .await,
+    )
 }
 
 /// The signed-in customer of the request (A11 2.7 "Tokens"), or none for a visitor: a customer access token of this key's
@@ -671,7 +715,7 @@ pub async fn turns(st: &AppState, tenant: Uuid, net: &str, lane: Lane) -> ApiRes
 
 /// `GET` input (A11 2.4): `id` and the action's params by name, typed as declared, in their one canonical form: `id`
 /// first, then the params in their declared order, none empty or twice, a whole number without leading zeros.
-fn get_input(pairs: &[(String, String)], params: &[ferrum_meta::ActionParam]) -> ApiResult<Value> {
+pub(crate) fn get_input(pairs: &[(String, String)], params: &[ferrum_meta::ActionParam]) -> ApiResult<Value> {
     let mut input = json!({"params": {}});
     let mut order: Vec<&str> = Vec::new();
     if let Some((_, id)) = pairs.iter().find(|(k, _)| k == "id") {
@@ -799,6 +843,10 @@ async fn invoke_with(
     body: Body,
     noted: &mut Noted,
 ) -> ApiResult<Response> {
+    // A dry run is the server door's, as a person or a key (A11 2.4): not offered here, so never run for real by mistake.
+    if query.iter().any(|(k, _)| k == "dry_run") {
+        return Err(refused("dry_run", 400, "a dry run is not offered through a publishable key"));
+    }
     let customer = customer_of(st, headers, &f.key).await?;
     noted.customer = customer.as_ref().map(|c| c.user);
     let handles: Vec<String> = headers
@@ -983,6 +1031,7 @@ pub fn routes() -> Routes {
     Routes::new()
         .prefix("/api/pk")
         .add("/{key}/capabilities", get(list).options(preflight))
+        .add("/{key}/openapi.json", get(document).options(preflight))
         .add("/{key}/capabilities/{id}", get(describe).options(preflight))
         .add("/{key}/capabilities/{id}/invoke", get(invoke).post(invoke).options(preflight))
         .add("/{key}/guard", get(guard).options(preflight))

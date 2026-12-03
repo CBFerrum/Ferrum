@@ -197,3 +197,129 @@ pub fn spec(ctx: &Ctx) -> Value {
         "components": {"schemas": schemas, "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer", "description": "Session token or API key (fk_...)"}}},
     })
 }
+
+// ── One app's API, for one audience (gapclose/design/A11-app-apis.md 2.4 "Per-app OpenAPI"; API-7) ──
+
+/// The envelope version a per-app document names (`x-ferrum-api-version`).
+pub const API_VERSION: &str = "2026-12-01";
+
+/// Whether operation `c` is documented, and answered, as a `GET` for `audience`: a query, and for a caller outside only
+/// one that declares `cache` (the customer door takes no other `GET`; a customer always asks with `POST`).
+pub fn as_get(c: &ferrum_kernel::capability::Capability, audience: ferrum_meta::api::Audience, cache: Option<u16>) -> bool {
+    use ferrum_kernel::capability::Effect;
+    use ferrum_meta::api::Audience;
+    matches!(c.effect, Effect::Query | Effect::Pure)
+        && match audience {
+            Audience::Staff => true,
+            Audience::Anyone => cache.is_some(),
+            Audience::Customer => false,
+        }
+}
+
+/// `GET` query parameters for `input`: `id`, then each parameter by name, typed as declared (an object or array one as
+/// JSON text).
+fn query_parameters(input: &Value) -> Vec<Value> {
+    let required = |s: &Value, n: &str| s["required"].as_array().is_some_and(|r| r.iter().any(|x| x == n));
+    let one = |name: &str, s: &Value, req: bool| match s["type"].as_str() {
+        Some("object" | "array") => json!({"name": name, "in": "query", "required": req, "content": {"application/json": {"schema": s}}}),
+        _ => json!({"name": name, "in": "query", "required": req, "schema": s}),
+    };
+    let mut out = Vec::new();
+    if let Some(id) = input["properties"].get("id") {
+        out.push(one("id", id, required(input, "id")));
+    }
+    let params = &input["properties"]["params"];
+    for (n, s) in params["properties"].as_object().into_iter().flatten() {
+        out.push(one(n, s, required(params, n)));
+    }
+    // A list's input: its parts by name (`filters` as JSON text).
+    for part in ["filters", "sort", "limit", "cursor", "q"] {
+        if let Some(s) = input["properties"].get(part) {
+            out.push(one(part, s, false));
+        }
+    }
+    out
+}
+
+/// App `app`'s API for `audience` (A11 2.4): one path per operation the caller may call (`operationId` its id), a
+/// query as `GET` with one query parameter per input field where the door takes one, else `POST {input, version?}`; a
+/// change requires `Idempotency-Key`; `200` the receipt with `result` the operation's output (as cut for that audience),
+/// `304` for a cacheable one, `default` the error; `deprecated` with `x-ferrum-sunset`; `x-ferrum-capability`. Relative
+/// paths are the same under both doors; `base` is the door's.
+pub async fn app_spec(
+    k: &ferrum_kernel::Kernel,
+    ctx: &Ctx,
+    app: &str,
+    title: &str,
+    version: &str,
+    audience: ferrum_meta::api::Audience,
+    base: &str,
+) -> ferrum_kernel::Result<Value> {
+    use ferrum_meta::api::Audience;
+    let ops = k.app_operations(ctx, app, audience).await?;
+    let contract = |id: &str| -> Option<ferrum_meta::ActionContract> {
+        let mut parts = id.splitn(3, '.');
+        let (pkg, seg, op) = (parts.next()?, parts.next()?, parts.next()?);
+        let e = ctx.schema.entities.values().find(|e| e.package == pkg && ferrum_kernel::capability::snake(&e.def.name) == seg)?;
+        e.def.actions.iter().find(|a| a.name == op)?.contract.clone()
+    };
+    let mut paths = Map::new();
+    for (c, input, output) in ops {
+        let declared = contract(&c.id);
+        let cache = declared.as_ref().and_then(|d| d.cache);
+        let get = as_get(&c, audience, cache);
+        let receipt = json!({"allOf": [{"$ref": "#/components/schemas/Receipt"}, {"type": "object", "properties": {"result": output}}]});
+        let mut responses = Map::from_iter([("200".to_string(), json!({"description": "The receipt", "content": {"application/json": {"schema": receipt}}}))]);
+        if get && cache.is_some() {
+            responses.insert("304".into(), json!({"description": "Not modified: the caller holds this answer (If-None-Match)"}));
+        }
+        responses
+            .insert("default".into(), json!({"description": "A refusal", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}));
+        let mut op = json!({
+            "operationId": c.id,
+            "summary": c.label,
+            "responses": responses,
+            "x-ferrum-capability": {"effect": c.effect, "audience": audience, "cache": cache, "idempotency": c.idempotency},
+        });
+        if let Some(d) = c.description.as_ref() {
+            op["description"] = json!(d);
+        }
+        let mut parameters = Vec::new();
+        if get {
+            parameters.extend(query_parameters(&input));
+        } else {
+            op["requestBody"] = json!({"required": true, "content": {"application/json": {"schema": {
+                "type": "object", "required": ["input"], "properties": {"input": input, "version": {"type": "string"}}
+            }}}});
+        }
+        if c.effect.changes() {
+            parameters
+                .push(json!({"name": "Idempotency-Key", "in": "header", "required": true, "schema": {"type": "string", "minLength": 8, "maxLength": 100}}));
+        }
+        if audience != Audience::Staff {
+            parameters.push(json!({"name": "Ferrum-Handle", "in": "header", "required": false, "schema": {"type": "string"}}));
+        }
+        op["parameters"] = json!(parameters);
+        if let Some(d) = declared.as_ref().filter(|d| d.deprecated_since.is_some() || d.deprecated.is_some()) {
+            op["deprecated"] = json!(true);
+            op["x-ferrum-sunset"] = json!(d.sunset);
+        }
+        paths.insert(format!("/capabilities/{}/invoke", c.id), json!({if get { "get" } else { "post" }: op}));
+    }
+    Ok(json!({
+        "openapi": "3.1.0",
+        "info": {"title": format!("{title} API"), "version": version, "x-ferrum-api-version": API_VERSION},
+        "servers": [{"url": base}],
+        "paths": paths,
+        "components": {"schemas": {
+            "Receipt": {"type": "object", "required": ["capability", "version", "repeated", "result"], "properties": {
+                "capability": {"type": "string"}, "version": {"type": "string"}, "idempotency_key": {"type": "string"},
+                "repeated": {"type": "boolean"}, "result": {}, "answered_once": {"type": "string"},
+                "handle": {"type": "object"}, "next_cursor": {"type": ["string", "null"]}
+            }},
+            "Error": {"type": "object", "required": ["error", "message"], "properties": {
+                "error": {"type": "string"}, "message": {"type": "string"}, "pointer": {"type": "string"}, "fields": {"type": "array"}
+            }}
+        }},
+    }))
+}

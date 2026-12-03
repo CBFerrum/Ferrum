@@ -500,7 +500,7 @@ async fn moves_and_sandboxes() {
 
     // ── a sandbox: each kind through its secret's rule ──
     let until = chrono::Utc::now().date_naive() + chrono::Duration::days(10);
-    let copy = Copy { from: None, until, base_domain: None, not_sealed: vec![], resume: false, halt: None };
+    let copy = Copy { from: None, until, base_domain: None, not_sealed: vec![], resume: false, halt: None, without_personal: false };
     let said = std::sync::Mutex::new(Vec::new());
     a.k.copy_workspace("mover", "mover-try", &copy, &|line: &str| said.lock().unwrap().push(line.to_string())).await.unwrap();
     let s: Uuid = sql::<(Uuid,)>(&a.k, "select id from tenant where slug = 'mover-try'", &[]).await[0].0;

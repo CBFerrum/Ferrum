@@ -1472,6 +1472,28 @@ The gate's catalog over REST in every workspace, Studio or not (docs/logic/capab
 * `POST /api/capabilities/{id}/invoke` `{input, version?}`, with `Idempotency-Key` (required when it changes
   something) → its receipt; the same key and input again answers `repeated: true`; the gate's refusals otherwise.
 
+### The developer surface (A11 2.4, 2.10; API-7)
+
+* `GET /api/capabilities/openapi.json?app={app}&audience=staff|customer|anyone` → that app's OpenAPI 3.1 document: one
+  path per operation (`/capabilities/{id}/invoke`, `operationId` the id), a query as `GET` with one query parameter per
+  input field (for visitors only one that declares `cache`), anything else `POST {input, version?}`, a change requiring
+  `Idempotency-Key`; `staff` is what the caller may call, `customer` and `anyone` what the customer door offers (404 for
+  an app not open to customer apps). `GET /api/pk/{key}/openapi.json?app={app}`: the same paths for that key's callers.
+* `GET /api/capabilities/{id}/invoke?{input}`: a query, its input in its one canonical form (an action's `id` then its
+  params in their declared order; a list's `filters` as JSON text, `sort`, `limit`, `cursor`, `q`).
+* `POST /api/capabilities/{id}/invoke?dry_run=1` → `{capability, dry_run: true, result, changes, events, would_repeat}`:
+  what would change; nothing changes, nothing is claimed or sent. Not offered through a publishable key (400).
+* `GET /api/events/head?topics=` → `{cursor}`; `GET /api/events?cursor=&limit=&wait_ms=` → `{events, next_cursor}`: the
+  event feed. A key narrowed to apps or operations is refused (403): it works at `/api/capabilities` only.
+* `Ferrum-Version`: an unknown one is 400 `api_version`, naming those served (`2026-12-01`), on both doors.
+* `POST /api/admin/sandboxes {as, until: YYYY-MM-DD ≤ 30 days}` → 202 `{job}`; `GET /api/admin/sandboxes` → `{allowed,
+  sandboxes: [{slug, address, created_at, ends_at, state: copying|ready|ended}]}`; `DELETE /api/admin/sandboxes/{slug}`:
+  an administrator at a screen, where the operator's `workspace_sandboxes` allows any (else 404). The copy has every
+  declared personal field and every text field of entities holding personal data blank, and no files; its keys are
+  `pk_test_` and reach only it.
+* `scripts/api_compat.py --app <dir>` (in `scripts/app_ci.sh`): nothing removed or narrowed since the last release tag
+  before its sunset, unless the CHANGELOG cites an advisory.
+
 ### What keys did: usage, calls, recording (A11 2.10, 2.14.9; API-6)
 
 Every call of a secret key at `/api/capabilities/{id}/invoke` and every call through a publishable key's door is counted

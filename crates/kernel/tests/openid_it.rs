@@ -283,7 +283,7 @@ async fn copied_and_moved() {
 
     // This build's sandbox: none of its rows, no key and no client secret of the live workspace's.
     let until = chrono::Utc::now().date_naive() + chrono::Duration::days(10);
-    let copy = ferrum_kernel::sandbox::Copy { from: None, until, base_domain: None, not_sealed: vec![], resume: false, halt: None };
+    let copy = ferrum_kernel::sandbox::Copy { from: None, until, base_domain: None, not_sealed: vec![], resume: false, halt: None, without_personal: false };
     a.copy_workspace("acme", "acme-try", &copy, &|_: &str| {}).await.expect("a sandbox");
     let mut tx = a.db.system_tx().await.unwrap();
     let sandbox: Uuid = sqlx::query_scalar("select id from tenant where slug = 'acme-try'").fetch_one(&mut *tx).await.unwrap();

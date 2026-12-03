@@ -17,7 +17,9 @@ use crate::error::{Error, Result};
 use crate::vault::Vault;
 use crate::{Doc, Kernel};
 pub use ferrum_logic::capability::snake;
-use ferrum_logic::capability::{Capability, Effect, Idempotency, Limits, Operation, Profile, UnknownOutcome, object_schema};
+// The gate's own types, for the server's per-app documents (API-7).
+pub use ferrum_logic::capability::{Capability, Effect};
+use ferrum_logic::capability::{Idempotency, Limits, Operation, Profile, UnknownOutcome, object_schema};
 use ferrum_logic::refusal::{Code, Refusal};
 use ferrum_meta::{EffEntity, EntityKind};
 use serde_json::{Map, Value, json};

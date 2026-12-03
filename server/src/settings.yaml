@@ -371,6 +371,15 @@
     five seconds is refused with `429`. A response that waited says how long in `X-Ferrum-Waited-Ms`. Default half
     of `FERRUM_DB_MAX_CONNECTIONS`, at least 2, so a workspace that floods the server holds at most half its database
     connections and everyone else has the others; `0` turns it off.
+- key: workspace_sandboxes
+  env: FERRUM_WORKSPACE_SANDBOXES
+  type: int
+  default: "0"
+  path: settings.workspace_sandboxes
+  doc: >-
+    Test-mode sandboxes each workspace's administrator may ask for in Developers, live at once (at most 3); a sandbox is
+    a copy without personal data, free text of entities that hold personal data, or files, kept at most 30 days. `0`
+    (the default) offers none.
 - key: proxy_hops
   env: FERRUM_PROXY_HOPS
   type: int

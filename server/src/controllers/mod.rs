@@ -16,6 +16,7 @@ pub mod dav;
 pub mod docs;
 pub mod documents;
 pub mod domains;
+pub mod events;
 pub mod jobs;
 pub mod legacy;
 pub mod links;

@@ -1071,6 +1071,7 @@ impl Task for CopyWorkspace {
             not_sealed: vars.cli_arg("not_sealed").map(|v| v.split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect()).unwrap_or_default(),
             resume: vars.cli_arg("resume").is_ok_and(|v| v == "yes"),
             halt: None,
+            without_personal: false,
         };
         let say = |line: &str| println!("{line}");
         st.kernel.copy_workspace(slug, new_slug, &copy, &say).await.map_err(refused)?;

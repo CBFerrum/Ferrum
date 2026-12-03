@@ -67,6 +67,16 @@ pub const ITEMS: &str = r#"
       permission: read
       read_only: true
       contract: {effect: query, completion: "How many are left", audience: anyone, rate: [{per: address, max: 3, seconds: 60}], returns: {type: object, additionalProperties: false, properties: {left: {type: integer}}}}
+    - name: stock_v1
+      label: Stock (old)
+      permission: read
+      read_only: true
+      contract: {effect: query, completion: "How many are left", audience: anyone, deprecated: stock replaces it, deprecated_since: 2026-09-01, sunset: 2099-01-01, returns: {type: object, additionalProperties: false, properties: {left: {type: integer}}}}
+    - name: stock_v0
+      label: Stock (ended)
+      permission: read
+      read_only: true
+      contract: {effect: query, completion: "How many are left", audience: anyone, deprecated: stock replaces it, deprecated_since: 2026-01-01, sunset: 2026-04-01, returns: {type: object, additionalProperties: false, properties: {left: {type: integer}}}}
 - name: Cart
   label: Cart
   kind: master
@@ -199,7 +209,7 @@ impl ferrum_kernel::DocHook for Items {
             return Err(ferrum_kernel::Error::Unavailable("the database is not answering".into()));
         }
         Ok(match name {
-            "stock" => Some(json!({"left": 7})),
+            "stock" | "stock_v1" | "stock_v0" => Some(json!({"left": 7})),
             "quote" => Some(json!({"total": "19.00"})),
             _ => None,
         })
@@ -209,7 +219,7 @@ impl ferrum_kernel::DocHook for Items {
 fn packages_of(name: &str) -> Result<Vec<ferrum_meta::Package>, ferrum_meta::MetaError> {
     let (manifest, entities) = match name {
         "shop" => (
-            "package: shop\nversion: 0.1.0\ndepends: [core]\nroles:\n  - name: Shop Visitor\n    visitor: true\n    permissions:\n      - {entity: Item, read: true, actions: [quote, stock]}\n      - {entity: Cart, actions: [start]}\n  - name: Shop Customers\n    portal: true\n    portal_default: true\n    permissions:\n      - {entity: Cart, read: true, if_owner: true, actions: [view]}\n",
+            "package: shop\nversion: 0.1.0\ndepends: [core]\nroles:\n  - name: Shop Visitor\n    visitor: true\n    permissions:\n      - {entity: Item, read: true, actions: [quote, stock, stock_v1, stock_v0]}\n      - {entity: Cart, actions: [start]}\n  - name: Shop Customers\n    portal: true\n    portal_default: true\n    permissions:\n      - {entity: Cart, read: true, if_owner: true, actions: [view]}\npersonal_data:\n  - {entity: Cart, match: email, erase: [email]}\n",
             ITEMS,
         ),
         _ => ("package: other\nversion: 0.1.0\ndepends: [shop]\n", LEDGER),

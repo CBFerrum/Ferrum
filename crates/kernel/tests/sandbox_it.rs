@@ -334,7 +334,15 @@ async fn a_sandbox_copies_a_workspace_and_reaches_nothing_outside() {
     let before = rows_of(&a, t).await;
 
     let until = chrono::Utc::now().date_naive() + chrono::Duration::days(30);
-    let here = |halt: Option<Halt>, resume: bool| Copy { from: None, until, base_domain: Some("example.test".into()), not_sealed: vec![], resume, halt };
+    let here = |halt: Option<Halt>, resume: bool| Copy {
+        from: None,
+        until,
+        base_domain: Some("example.test".into()),
+        not_sealed: vec![],
+        resume,
+        halt,
+        without_personal: false,
+    };
 
     // Refused rather than guessed.
     refused(a.copy_workspace("acme", "acme-try", &Copy { until: until + chrono::Duration::days(90), ..here(None, false) }, &quiet).await, "90 days");

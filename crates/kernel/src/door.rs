@@ -671,6 +671,63 @@ impl Kernel {
         .await
     }
 
+    /// The operations of app `app` as its per-app document shows them to `audience` (A11 2.4 "Per-app OpenAPI", API-7),
+    /// each with the input and output it documents: for `staff`, what `ctx` may call, as the gate describes it; for
+    /// `customer`, what the workspace's default portal roles with its visitor roles reach through the customer door; for
+    /// `anyone`, what its visitor roles reach; those two cut to the `api` blocks as the door's catalog is. An app not open
+    /// to customer apps documents nothing for them: 404.
+    pub async fn app_operations(&self, ctx: &Ctx, app: &str, audience: Audience) -> Result<Vec<(ferrum_logic::capability::Capability, Value, Value)>> {
+        let levels = crate::api::levels(self, &ctx.schema);
+        let Some(level) = levels.get(app) else { return Err(Error::NotFound(format!("app {app}"))) };
+        let mine = |schema: &ferrum_meta::Schema, c: &ferrum_logic::capability::Capability| {
+            !c.id.starts_with("ferrum.") && crate::api::owner_app(self, schema, c.entity.as_deref(), &c.owner).as_deref() == Some(app)
+        };
+        if audience == Audience::Staff {
+            return Ok(self.catalog(ctx).into_iter().filter(|c| mine(&ctx.schema, c)).map(|c| (c.clone(), c.input.clone(), c.output.clone())).collect());
+        }
+        if *level != Level::Public {
+            return Err(Error::NotFound(format!("app {app} for customer apps")));
+        }
+        crate::api::own_scope(None, async {
+            let schema = ctx.schema.clone();
+            let mut roles = self.visitor_roles(ctx.tenant).await?;
+            let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+            if audience == Audience::Customer {
+                let portal: Vec<String> =
+                    sqlx::query_scalar("select name from role where tenant_id = $1 and portal_default").bind(ctx.tenant).fetch_all(&mut *tx).await?;
+                roles.extend(portal);
+            }
+            let perms = PermSet::load(&mut tx, ctx.tenant, &roles, false, &schema).await?.without_floor(&schema);
+            tx.commit().await?;
+            // A documentation context: no one's, outside, a program at the door (never used to read a record).
+            let doc = Ctx {
+                user: if audience == Audience::Customer { Uuid::max() } else { Uuid::nil() },
+                email: String::new(),
+                full_name: "Documentation".into(),
+                roles,
+                is_admin: false,
+                is_system: false,
+                made: Made::Key,
+                outside: true,
+                perms: Arc::new(perms),
+                proof: crate::controls::Proof::Machine,
+                ..Ctx::system(ctx.tenant, schema)
+            };
+            crate::api::mark_call(crate::api::ApiCall::program(audience));
+            let doc = crate::api::switched(self, doc, Level::Public);
+            Ok(self
+                .catalog(&doc)
+                .into_iter()
+                .filter(|c| mine(&doc.schema, c))
+                .map(|c| {
+                    let (input, output) = door_schemas(&doc, &c);
+                    (c, input, output)
+                })
+                .collect())
+        })
+        .await
+    }
+
     /// One call through the customer door: the key (live, of `tenant`), the caller's context (a visitor, or the signed-in
     /// customer), `admits`, the handles joined, the guard and the operation's rates, the key's prefix on the caller's
     /// `Idempotency-Key`, the gate, the handle given once, the answer shaped to what the operation declares, refusals in

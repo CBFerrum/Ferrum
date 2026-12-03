@@ -185,6 +185,43 @@ async fn api_calls(Auth(ctx): Auth, State(app): State<AppContext>, axum::extract
     Ok(Json(json!({"calls": calls})).into_response())
 }
 
+// ── Test-mode sandboxes (API-7, A11 2.10, 2.12) ──
+
+/// Live sandboxes a workspace may have: the operator's `workspace_sandboxes`, at most 3.
+fn sandboxes_allowed(st: &crate::state::AppState) -> u32 {
+    st.settings.workspace_sandboxes.min(3)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AskSandbox {
+    #[serde(rename = "as")]
+    name: String,
+    /// The last day, `YYYY-MM-DD`.
+    until: chrono::NaiveDate,
+}
+
+/// `POST /api/admin/sandboxes {as, until}` → `{job}` (an administrator at a screen; 404 where the operator offers none).
+async fn ask_sandbox(Auth(ctx): Auth, State(app): State<AppContext>, Json(b): Json<AskSandbox>) -> ApiResult<Response> {
+    let st = app_state(&app)?;
+    let base = crate::shell::base_domain(&st.settings);
+    let job = st.kernel.request_sandbox(&ctx, &b.name, b.until, sandboxes_allowed(&st), base).await?;
+    Ok((StatusCode::ACCEPTED, Json(job)).into_response())
+}
+
+/// `GET /api/admin/sandboxes` → `{allowed, sandboxes: [{slug, address, created_at, ends_at, state}]}`.
+async fn list_sandboxes(Auth(ctx): Auth, State(app): State<AppContext>) -> ApiResult<Response> {
+    let st = app_state(&app)?;
+    let base = crate::shell::base_domain(&st.settings);
+    Ok(Json(st.kernel.sandboxes(&ctx, sandboxes_allowed(&st), base.as_deref()).await?).into_response())
+}
+
+/// `DELETE /api/admin/sandboxes/{slug}` → 204.
+async fn delete_sandbox(Auth(ctx): Auth, State(app): State<AppContext>, Path(slug): Path<String>) -> ApiResult<Response> {
+    app_state(&app)?.kernel.delete_own_sandbox(&ctx, &slug).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 /// The routes of what keys did, outside `/api/admin`.
 pub fn usage_routes() -> Routes {
     use axum::routing::{get, post};
@@ -209,4 +246,6 @@ pub fn routes() -> Routes {
         .add("/publishable-keys/{id}", delete(revoke_publishable).patch(update_publishable))
         .add("/publishable-keys/{id}/renderer", post(renderer))
         .add("/publishable-keys/{id}/log", post(record_publishable))
+        .add("/sandboxes", get(list_sandboxes).post(ask_sandbox))
+        .add("/sandboxes/{slug}", delete(delete_sandbox))
 }

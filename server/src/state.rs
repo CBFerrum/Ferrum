@@ -78,6 +78,10 @@ pub struct Settings {
     /// refused after five seconds. Unset: half of `db_max_connections`, at least 2. 0: no limit.
     #[serde(default)]
     pub tenant_requests: Option<u32>,
+    /// Test-mode sandboxes a workspace's administrator may ask for at a screen, live at once (API-7, A11 2.10); 0 (the
+    /// default): none, and the sandbox routes answer 404.
+    #[serde(default)]
+    pub workspace_sandboxes: u32,
     /// Proxies in front that append to `X-Forwarded-For` (none: 0; the gateway: 1; a CDN or load
     /// balancer before it: 2): whose entry is the client's address, or with none the connection's.
     #[serde(default = "default_proxy_hops")]

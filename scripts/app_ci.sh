@@ -124,6 +124,8 @@ step parity
 python3 "$PLATFORM/scripts/agent_parity.py" --app "$APP_DIR" || fail=1
 # A portal rule's path ends at an identity field or is a row of the platform's shrinking list (A11 2.3.1 rule 12).
 python3 "$PLATFORM/scripts/identity_paths.py" --check --app "$APP_DIR" || fail=1
+# Its operations stay compatible with its previous release (A11 2.10): nothing removed or narrowed before its sunset.
+python3 "$PLATFORM/scripts/api_compat.py" --app "$APP_DIR" || fail=1
 
 clippy() {
   step clippy

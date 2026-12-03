@@ -188,6 +188,31 @@ pub(crate) fn served() -> Vec<Uuid> {
     all
 }
 
+/// Test mode's blanks (A11 2.10): by table, every field the workspace's `personal_data` declarations erase and every
+/// text field of each entity that declares personal data (its lines' too); and those entities, whose comments go too.
+fn personal_columns(schema: &ferrum_meta::Schema) -> (HashMap<String, BTreeSet<String>>, BTreeSet<String>) {
+    use ferrum_meta::FieldType;
+    let texty = |f: &ferrum_meta::FieldDef| matches!(f.ftype, FieldType::Data | FieldType::Text | FieldType::Markdown | FieldType::Email | FieldType::Phone);
+    let (mut out, mut entities): (HashMap<String, BTreeSet<String>>, BTreeSet<String>) = Default::default();
+    for d in &schema.personal_data {
+        let Some(e) = schema.entity(&d.entity) else { continue };
+        entities.insert(e.def.name.clone());
+        let mut add = |table: &str, cols: Vec<String>| out.entry(table.to_string()).or_default().extend(cols);
+        let own: Vec<String> =
+            d.erase.iter().filter(|f| !f.contains('.')).cloned().chain(e.def.fields.iter().filter(|f| texty(f)).map(|f| f.name.clone())).collect();
+        add(&e.table, own);
+        for f in e.def.fields.iter().filter(|f| f.ftype == FieldType::Table) {
+            let Some(child) = f.of.as_deref().and_then(|c| schema.entity(c)) else { continue };
+            let declared = d.erase.iter().filter_map(|x| x.split_once('.')).filter(|(t, _)| *t == f.name).map(|(_, c)| c.to_string());
+            let cols: Vec<String> = declared.chain(child.def.fields.iter().filter(|x| texty(x)).map(|x| x.name.clone())).collect();
+            if !child.table.is_empty() {
+                add(&child.table, cols);
+            }
+        }
+    }
+    (out, entities)
+}
+
 /// What `copy_workspace` is asked to do.
 pub struct Copy {
     /// The source's installation; `None`: this one (`from:here`).
@@ -202,6 +227,9 @@ pub struct Copy {
     pub resume: bool,
     /// Tests: stop as a crash would.
     pub halt: Option<Halt>,
+    /// A test-mode sandbox an administrator asked for (A11 2.10, API-7): every field declared personal blanked, every
+    /// text field of an entity that declares personal data blanked too (and its comments), no file copied.
+    pub without_personal: bool,
 }
 
 /// Where a test's copy stops, as a crash would.
@@ -490,6 +518,11 @@ impl Kernel {
         sqlx::query("insert into tenant select * from jsonb_populate_record(null::tenant, $1)").bind(Value::Object(workspace)).execute(&mut *tx).await?;
         let mut blanked: BTreeSet<String> = BTreeSet::new();
         let (mut carried, mut emptied) = (0u64, 0u64);
+        // Test mode: by table, the columns blanked (A11 2.10); the entities whose comments go too.
+        let (personal, personal_entities) = match c.without_personal {
+            true => personal_columns(&*self.registry.schema(tenant).await?),
+            false => Default::default(),
+        };
         let events = HashMap::new();
         let mut each = |t: &str, row: &mut Map<String, Value>| -> Result<()> {
             // A value sealed outside the vault (by code the platform does not know) is blanked, never carried.
@@ -504,6 +537,26 @@ impl Kernel {
             let Value::Object(r) = whole else { unreachable!("an object stays one") };
             *row = r;
             renumber_events(t, row, &events);
+            if let Some(columns) = personal.get(t) {
+                for col in columns {
+                    if row.get(col).is_some_and(|v| !v.is_null()) {
+                        row.insert(col.clone(), Value::Null);
+                        emptied += 1;
+                    }
+                    if let Some(Value::Object(ext)) = row.get_mut("ext")
+                        && ext.remove(col).is_some()
+                    {
+                        emptied += 1;
+                    }
+                }
+            }
+            if t == "comment" && row.get("entity").and_then(Value::as_str).is_some_and(|e| personal_entities.contains(e)) {
+                for col in ["body", "html", "text"] {
+                    if row.get(col).is_some_and(|v| !v.is_null()) {
+                        row.insert(col.into(), json!(""));
+                    }
+                }
+            }
             if t == "agent" && row.get("state") != Some(&json!("revoked")) {
                 row.insert("state".into(), json!("revoked"));
                 row.insert("revoked_at".into(), json!(chrono::Utc::now()));
@@ -621,6 +674,11 @@ impl Kernel {
         if c.halt == Some(Halt::BeforeFiles) {
             return Ok(json!({"workspace": new_slug, "sandbox": new, "halted": "before files"}));
         }
+        // Test mode copies no file: an attachment there opens as not in this copy.
+        if c.without_personal {
+            say("no file was copied: a test-mode sandbox holds no one's documents");
+            return Ok(json!({"workspace": new_slug, "sandbox": new, "of": from_where, "until": c.until, "rows": rows, "host": host, "files": false}));
+        }
         self.carry_files(new, store.as_ref(), Some(tenant), say).await?;
         Ok(json!({"workspace": new_slug, "sandbox": new, "of": from_where, "until": c.until, "rows": rows, "host": host, "blanked": blanked}))
     }
@@ -714,5 +772,158 @@ mod tests {
         assert_eq!(v["by"][fresh.to_string()], json!([b]), "keys too");
         assert_eq!(v["token"], json!(""));
         assert_eq!(v["note"], json!("plain"));
+    }
+}
+
+// ── Sandboxes an administrator asks for at a screen (A11 2.10 "Test mode is the sandbox"; API-7) ──
+
+/// The job that makes one.
+pub const SANDBOX_KIND: &str = "sandbox.copy";
+/// The longest a sandbox asked for at a screen lasts.
+pub const ASKED_DAYS: i64 = 30;
+
+/// Copies a workspace into a test-mode sandbox (`{from, as, until, base_domain}`), as its administrator asked.
+pub(crate) struct SandboxJob;
+
+#[async_trait::async_trait]
+impl crate::jobs::JobHandler for SandboxJob {
+    fn kind(&self) -> &'static str {
+        SANDBOX_KIND
+    }
+
+    fn title(&self) -> &'static str {
+        "Sandbox"
+    }
+
+    async fn run(&self, k: &Kernel, job: &crate::jobs::Job) -> Result<Value> {
+        let p = &job.payload;
+        let s = |key: &str| p[key].as_str().map(str::to_string).ok_or_else(|| Error::invalid(format!("a sandbox job without {key}")));
+        let until: NaiveDate = s("until")?.parse().map_err(|_| Error::invalid("a sandbox job's until"))?;
+        let copy = Copy {
+            from: None,
+            until,
+            base_domain: p["base_domain"].as_str().map(str::to_string),
+            not_sealed: vec![],
+            resume: false,
+            halt: None,
+            without_personal: true,
+        };
+        let quiet = |_: &str| {};
+        k.copy_workspace(&s("from")?, &s("as")?, &copy, &quiet).await
+    }
+
+    fn timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(3600)
+    }
+}
+
+impl Kernel {
+    /// Asks for a test-mode sandbox of the caller's workspace (A11 2.12 `POST /api/admin/sandboxes {as, until}`): an
+    /// administrator at a screen, where the operator lets a workspace have `allowed` live sandboxes (0: none, 404); `as`
+    /// a free workspace name, `until` a day after today and at most 30 days ahead. Queued as a job: `{job}`.
+    pub async fn request_sandbox(&self, ctx: &Ctx, name: &str, until: NaiveDate, allowed: u32, base_domain: Option<String>) -> Result<Value> {
+        ctx.person_only("asking for a sandbox")?;
+        if !ctx.is_admin {
+            return Err(Error::Forbidden("only administrators ask for a sandbox".into()));
+        }
+        if allowed == 0 {
+            return Err(Error::NotFound("sandboxes".into()));
+        }
+        let today = chrono::Utc::now().date_naive();
+        if until <= today || until > today + chrono::Duration::days(ASKED_DAYS) {
+            return Err(Error::field("until", format!("a day after today and at most {ASKED_DAYS} days ahead")));
+        }
+        let name = name.trim().to_lowercase();
+        crate::tenant::check_slug(&name).map_err(|_| Error::field("as", "a workspace name: small letters, digits and dashes"))?;
+        let mut tx = self.db.system_tx().await?;
+        let (slug, live, taken): (String, i64, bool) = sqlx::query_as(
+            "select t.slug, (select count(*) from tenant s where s.sandbox_of = t.id and s.sandbox_until >= current_date), \
+               exists (select 1 from tenant x where x.slug = $2) or exists (select 1 from tenant_slug_retired r where r.slug = $2) \
+             from tenant t where t.id = $1",
+        )
+        .bind(ctx.tenant)
+        .bind(&name)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if self.sandbox_mark(ctx.tenant).await?.is_some() {
+            return Err(Error::Conflict("a sandbox is not copied again: ask from the live workspace".into()));
+        }
+        if live >= i64::from(allowed) {
+            return Err(Error::Conflict(format!("this workspace has the {allowed} sandboxes it may have: delete one first")));
+        }
+        if taken {
+            return Err(Error::Conflict(format!("{name} is taken")));
+        }
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let job = crate::jobs::enqueue(
+            &mut tx,
+            ctx.tenant,
+            Some(ctx.user),
+            crate::jobs::NewJob::new(SANDBOX_KIND, json!({"from": slug, "as": name, "until": until, "base_domain": base_domain})),
+        )
+        .await?;
+        audit::record_admin(&mut tx, ctx, "Platform", Uuid::nil(), "platform.sandbox_asked", None, json!({"as": name, "until": until})).await?;
+        tx.commit().await?;
+        Ok(json!({"job": job}))
+    }
+
+    /// The caller's workspace's sandboxes (`GET /api/admin/sandboxes`): `{allowed, sandboxes: [{slug, address, created_at,
+    /// ends_at, state}]}`, `state` `copying` while its job runs, `ready`, or `ended` past its last day. Administrators.
+    pub async fn sandboxes(&self, ctx: &Ctx, allowed: u32, base_domain: Option<&str>) -> Result<Value> {
+        if !ctx.is_admin {
+            return Err(Error::Forbidden("only administrators see sandboxes".into()));
+        }
+        if allowed == 0 {
+            return Err(Error::NotFound("sandboxes".into()));
+        }
+        let mut tx = self.db.system_tx().await?;
+        let made: Vec<(String, chrono::DateTime<chrono::Utc>, NaiveDate)> =
+            sqlx::query_as("select slug, created_at, sandbox_until from tenant where sandbox_of = $1 order by created_at")
+                .bind(ctx.tenant)
+                .fetch_all(&mut *tx)
+                .await?;
+        let copying: Vec<(serde_json::Value, chrono::DateTime<chrono::Utc>)> =
+            sqlx::query_as("select payload, created_at from job where tenant_id = $1 and kind = $2 and status in ('queued', 'running')")
+                .bind(ctx.tenant)
+                .bind(SANDBOX_KIND)
+                .fetch_all(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        let address = |slug: &str| base_domain.map(|b| format!("https://{slug}.{}", b.trim_matches('.')));
+        let today = chrono::Utc::now().date_naive();
+        let mut out: Vec<Value> = made
+            .into_iter()
+            .map(|(slug, at, until)| {
+                json!({"slug": slug, "address": address(&slug), "created_at": at, "ends_at": until, "state": if until < today { "ended" } else { "ready" }})
+            })
+            .collect();
+        for (p, at) in copying {
+            let slug = p["as"].as_str().unwrap_or_default().to_string();
+            if !out.iter().any(|s| s["slug"] == slug.as_str()) {
+                out.push(json!({"slug": slug, "address": address(&slug), "created_at": at, "ends_at": p["until"], "state": "copying"}));
+            }
+        }
+        Ok(json!({"allowed": allowed, "sandboxes": out}))
+    }
+
+    /// Deletes sandbox `slug` of the caller's workspace (`DELETE /api/admin/sandboxes/{slug}`): an administrator at a
+    /// screen; only a sandbox of this workspace.
+    pub async fn delete_own_sandbox(&self, ctx: &Ctx, slug: &str) -> Result<()> {
+        ctx.person_only("deleting a sandbox")?;
+        if !ctx.is_admin {
+            return Err(Error::Forbidden("only administrators delete a sandbox".into()));
+        }
+        let mut tx = self.db.system_tx().await?;
+        let mine: bool = sqlx::query_scalar("select exists (select 1 from tenant where slug = $1 and sandbox_of = $2)")
+            .bind(slug)
+            .bind(ctx.tenant)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        if !mine {
+            return Err(Error::NotFound(format!("sandbox {slug}")));
+        }
+        self.delete_sandbox(slug).await.map(|_| ())
     }
 }

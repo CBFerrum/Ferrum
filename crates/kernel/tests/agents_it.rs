@@ -738,7 +738,8 @@ fn a_sandbox_copies_agents_revoked() {
         k.create_agent_key(&admin, id, "laptop", None).await.unwrap();
         as_agent(k, &asha, id).await.unwrap();
         let until = chrono::Utc::now().date_naive() + chrono::Duration::days(10);
-        let copy = ferrum_kernel::sandbox::Copy { from: None, until, base_domain: None, not_sealed: vec![], resume: false, halt: None };
+        let copy =
+            ferrum_kernel::sandbox::Copy { from: None, until, base_domain: None, not_sealed: vec![], resume: false, halt: None, without_personal: false };
         k.copy_workspace("sandboxed", "sandboxed-try", &copy, &|_: &str| {}).await.expect("a sandbox");
         let mut tx = k.db.system_tx().await.unwrap();
         let (state, client, revoked): (String, Option<String>, bool) = sqlx::query_as(

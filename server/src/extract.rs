@@ -432,7 +432,12 @@ async fn caller_with_app(
     if from_cookie && !crate::shell::may_change(method, headers) {
         return Err(ApiError(Error::Forbidden("this request did not come from this site's own pages".into())));
     }
-    let t = session_of(st, &token, &client_ip(headers), true, Door::Elsewhere).await?;
+    // The capability door is the one a narrowed key works at (BD-85): known by the request's path.
+    let door = match path.is_some_and(|p| p == "/api/capabilities" || p.starts_with("/api/capabilities/")) {
+        true => Door::Capabilities,
+        false => Door::Elsewhere,
+    };
+    let t = session_of(st, &token, &client_ip(headers), true, door).await?;
     let mismatch = if from_cookie { t.sid.is_none() || t.bound.is_some() } else { t.sid.is_some() };
     if mismatch {
         return Err(ApiError(Error::Unauthorized(

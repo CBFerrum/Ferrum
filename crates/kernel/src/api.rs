@@ -218,7 +218,7 @@ pub fn levels(k: &crate::Kernel, schema: &ferrum_meta::Schema) -> std::collectio
 }
 
 /// The app a package's capability belongs to: its owner, [`WORKSPACE_APP`] for a custom entity, none for the platform's.
-fn owner_app(k: &crate::Kernel, schema: &ferrum_meta::Schema, entity: Option<&str>, package: &str) -> Option<String> {
+pub(crate) fn owner_app(k: &crate::Kernel, schema: &ferrum_meta::Schema, entity: Option<&str>, package: &str) -> Option<String> {
     match entity.and_then(|e| schema.entity(e)) {
         Some(e) if e.custom => Some(WORKSPACE_APP.into()),
         _ => k.hooks.package_owner(package).map(str::to_string),

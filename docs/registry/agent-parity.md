@@ -342,6 +342,7 @@ Doors outside the kernel allowed: 310
 | `server/src/controllers/agents.rs` | POST | `/api/agents/{id}/revoke` | `revoke` | identity |
 | `server/src/controllers/api_admin.rs` | DELETE | `/api/admin/integrations/{id}` | `delete_integration` | administration |
 | `server/src/controllers/api_admin.rs` | DELETE | `/api/admin/publishable-keys/{id}` | `revoke_publishable` | administration |
+| `server/src/controllers/api_admin.rs` | DELETE | `/api/admin/sandboxes/{slug}` | `delete_sandbox` | administration |
 | `server/src/controllers/api_admin.rs` | PATCH | `/api/admin/publishable-keys/{id}` | `update_publishable` | administration |
 | `server/src/controllers/api_admin.rs` | POST | `/api/admin/integrations/{id}/keys` | `integration_key` | administration |
 | `server/src/controllers/api_admin.rs` | POST | `/api/admin/integrations` | `create_integration` | administration |
@@ -349,6 +350,7 @@ Doors outside the kernel allowed: 310
 | `server/src/controllers/api_admin.rs` | POST | `/api/admin/publishable-keys/{id}/renderer` | `renderer` | administration |
 | `server/src/controllers/api_admin.rs` | POST | `/api/auth/api_keys/{id}/log` | `record_api_key` | identity |
 | `server/src/controllers/api_admin.rs` | POST | `/api/admin/publishable-keys` | `create_publishable` | administration |
+| `server/src/controllers/api_admin.rs` | POST | `/api/admin/sandboxes` | `ask_sandbox` | administration |
 | `server/src/controllers/api_admin.rs` | PUT | `/api/admin/api/apps/{app}` | `set_level` | administration |
 | `server/src/controllers/apps.rs` | DELETE | `/api/admin/apps/store` | `uninstall` | administration |
 | `server/src/controllers/apps.rs` | DELETE | `/api/admin/apps/upload` | `uninstall` | administration |
