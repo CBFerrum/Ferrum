@@ -7,7 +7,8 @@
 //! (`user_email`, `reports_to`) and links a `deal` (a merge moves it). A backfill adds 100 to the amount of deals in
 //! region `bf`. Roles: `Lead` (own deals, `below: [read, write, export]`, the margin group), `Rep` (own
 //! deals, `below: [read]`), `Plain` (own deals, no `below`), `North` (deals in the north), `Open` (open deals, no
-//! hide), `Hider` (own deals, `amount` hidden), `People` (S9Person), `HR Manager` (S9Person; the workspace's keepers).
+//! hide), `Hider` (own deals, `amount` hidden), `Merger` (deletes own deals and any team), `People` (S9Person),
+//! `HR Manager` (S9Person; the workspace's keepers).
 #![allow(dead_code)]
 
 use async_trait::async_trait;
@@ -50,6 +51,10 @@ roles:
   - name: Hider
     permissions:
       - {entity: S9Deal, read: true, write: true, create: true, if_owner: true, hide: [amount]}
+  - name: Merger
+    permissions:
+      - {entity: S9Deal, read: true, write: true, create: true, delete: true, if_owner: true}
+      - {entity: S9Team, read: true, write: true, create: true, delete: true}
   - name: People
     permissions:
       - {entity: S9Person, read: true, write: true, create: true}
@@ -79,6 +84,7 @@ const ENTITIES: &str = r#"
   label: Team
   kind: master
   title_field: name
+  mergeable: true
   team: {members: [manager, members.person], off: disabled, for: [S9Deal]}
   fields:
     - {name: name, type: data, required: true}

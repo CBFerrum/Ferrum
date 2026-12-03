@@ -502,3 +502,37 @@ fn a_share_holder_reads_who_and_when_on_the_trail_never_a_value() {
         assert!(own["events"].as_array().unwrap().iter().any(|e| e["diff"]["amount"][1] == json!(41)), "the rules read values: {own}");
     });
 }
+
+#[test]
+fn a_merge_that_carries_shares_is_for_an_administrator_in_person() {
+    go(|| async {
+        let s = setup().await;
+        let (_, m) = s.w.person("merger@s9.test", &["Merger"]).await;
+        let keep = s.w.deal(&m, "keep", json!({})).await;
+        let dup = s.w.deal(&m, "dup", json!({})).await;
+        share(&s.w, &m, dup, Some(s.rep.user), None, "read", None).await.unwrap();
+        let e = s.w.k.merge_records(&m, "S9Deal", keep, dup, "same deal").await.unwrap_err();
+        assert!(matches!(&e, Error::Forbidden(t) if t.contains("an administrator merges them")), "a moved share counts (R19): {e:?}");
+        assert!(!s.w.sees(&s.rep, keep).await, "taken back whole");
+        let not_in_person = Ctx { in_person: false, made: Made::Key, ..s.w.admin.clone() };
+        assert!(matches!(s.w.k.merge_records(&not_in_person, "S9Deal", keep, dup, "same deal").await, Err(Error::Forbidden(_))), "an administrator in person");
+        let plain = s.w.deal(&m, "plain", json!({})).await;
+        s.w.k.merge_records(&m, "S9Deal", keep, plain, "same deal").await.unwrap();
+    });
+}
+
+#[test]
+fn merging_two_teams_moves_their_shares_only_for_an_administrator_in_person() {
+    go(|| async {
+        let s = setup().await;
+        let (_, m) = s.w.person("merger@s9.test", &["Merger"]).await;
+        let keep = id_of(&s.w.k.insert(&m, "S9Team", obj(json!({"name": "Keep"}))).await.unwrap());
+        let dup = id_of(&s.w.k.insert(&m, "S9Team", obj(json!({"name": "Dup", "manager": "bea@s9.test"}))).await.unwrap());
+        share(&s.w, &s.own, s.deal, None, Some(dup), "read", None).await.unwrap();
+        let e = s.w.k.merge_records(&m, "S9Team", keep, dup, "same team").await.unwrap_err();
+        assert!(matches!(&e, Error::Forbidden(t) if t.contains("an administrator merges them")), "{e:?}");
+        s.w.k.merge_records(&s.w.admin, "S9Team", keep, dup, "same team").await.unwrap();
+        let theirs = s.w.k.shares(&s.own, "S9Deal", s.deal).await.unwrap();
+        assert_eq!(theirs["shares"][0]["team"]["id"], json!(keep), "{theirs}");
+    });
+}
