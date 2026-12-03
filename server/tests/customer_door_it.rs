@@ -489,6 +489,25 @@ fn a_repeated_start_does_not_give_the_handle_again() {
             w.invoke(&pk, "shop.cart.start", json!({"params": {}}), &[("ferrum-guard", &guard), (STAFF_KEY, "again-0123456789abcdefghij")]).await;
         assert_eq!(status, StatusCode::OK, "{again}");
         assert!(again.get("handle").is_none() && again["answered_once"].is_string(), "given once: {again}");
+        // Guard: a visitor's key is kept per network (the door's `anon:{net}` prefix, review L3): the same key sent from
+        // another network starts another cart, with a handle of its own.
+        let guard = w.solved("shop.cart").await;
+        let (token, nonce) = guard.rsplit_once(':').unwrap();
+        let other =
+            w.k.customer_door(ferrum_kernel::api::DoorRequest {
+                tenant: w.tenant,
+                publishable_key: pk.clone(),
+                capability: "shop.cart.start".into(),
+                input: json!({"params": {}}),
+                idempotency_key: Some("again-0123456789abcdefghij".into()),
+                handles: vec![],
+                guard: Some((token.to_string(), nonce.to_string())),
+                customer: None,
+                client_ip: "198.51.100.9".into(),
+            })
+            .await
+            .expect("another network's start");
+        assert!(other.handle.is_some() && other.receipt["repeated"] != json!(true), "another visitor got the first one's answer: {:?}", other.receipt);
     });
 }
 

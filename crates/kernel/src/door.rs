@@ -752,7 +752,9 @@ impl Kernel {
                 let who = match (&handle, audience) {
                     (_, Audience::Customer) => ctx.user.to_string(),
                     (Some(h), _) => format!("h:{}", hex::encode(&h.digest[..8])),
-                    _ => "anon".to_string(),
+                    // A visitor's key is theirs within their network (review L3): another visitor sending the same key is
+                    // another caller, and gets nothing of the first one's answer.
+                    _ => format!("anon:{net}"),
                 };
                 Some(format!("pk:{}:{who}:{k}", key.id))
             }
