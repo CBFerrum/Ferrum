@@ -186,15 +186,14 @@ impl Kernel {
                 .bind(u)
                 .fetch_optional(&mut **tx)
                 .await?;
-                let Some(name) = member else { return Err(Error::field("user", "share with an active member of this workspace")) };
+                // One answer for every refusal about the grantee: the giver learns nothing of another person's account or
+                // rights (whether they are a member, what their roles and companies reach).
+                let refused = || Error::field("user", format!("this {} cannot be shared with them", ent.def.label.to_lowercase()));
+                let Some(name) = member else { return Err(refused()) };
                 let g = self.load_ctx(ctx.tenant, u, None, ctx.request_id.clone()).await?;
                 let needs = if s.access == "write" { Action::Write } else { Action::Read };
                 if g.perms.access(&s.entity, needs) == crate::ctx::Access::None || g.perms.access(&s.entity, Action::Read) == crate::ctx::Access::None {
-                    let plural = ent.def.plural_label().to_lowercase();
-                    return Err(Error::field(
-                        if needs == Action::Write { "access" } else { "user" },
-                        format!("{name} has no access to {plural} at all: give them a role that reaches {plural} first"),
-                    ));
+                    return Err(refused());
                 }
                 sqlx::query("select pg_advisory_xact_lock(hashtext('ferrum_share'), hashtext($1))")
                     .bind(format!("{}|{u}|{}", ctx.tenant, s.entity))
@@ -232,10 +231,7 @@ impl Kernel {
                 let mut scope = view_scope(&g, &ent, true)?;
                 scope.resolve(tx).await?;
                 if !scope.admits(tx, ctx.tenant, &doc).await? {
-                    return Err(Error::field(
-                        "user",
-                        format!("{name}'s access does not reach this {} (their companies, or what their rules leave out)", ent.def.label.to_lowercase()),
-                    ));
+                    return Err(refused());
                 }
                 (json!({"user": u}), Some(u))
             }

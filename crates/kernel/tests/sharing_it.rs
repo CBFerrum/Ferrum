@@ -70,7 +70,7 @@ fn a_share_never_reaches_someone_without_a_rule_for_the_entity() {
         let s = setup().await;
         let (nobody_id, nobody) = s.w.person("nobody@s9.test", &["People"]).await;
         let e = share(&s.w, &s.own, s.deal, Some(nobody_id), None, "read", None).await.unwrap_err();
-        assert!(matches!(&e, Error::Validation(v) if v[0].message.contains("has no access to")), "{e:?}");
+        assert!(matches!(&e, Error::Validation(v) if v[0].field == "user"), "{e:?}");
         // A row written behind the platform's back still gives nothing: no rule for the entity, 403 as before.
         let mut tx = s.w.k.db.system_tenant_tx(s.w.tenant).await.unwrap();
         sqlx::query("insert into record_share (tenant_id, id, entity, record_id, user_id, access, created_by) values ($1, gen_random_uuid(), 'S9Deal', $2, $3, 'write', $4)")
@@ -342,7 +342,7 @@ fn a_share_does_not_cross_the_grantee_s_company_scope() {
         tx.commit().await.unwrap();
         s.w.k.invalidate_tenant_users(s.w.tenant);
         let e = share(&s.w, &s.own, s.deal, Some(s.rep.user), None, "read", None).await.unwrap_err();
-        assert!(matches!(&e, Error::Validation(v) if v[0].message.contains("access does not reach")), "{e:?}");
+        assert!(matches!(&e, Error::Validation(v) if v[0].field == "user"), "{e:?}");
     });
 }
 
@@ -628,5 +628,36 @@ fn a_share_extends_reach_only_the_grantee_s_own_role_decides_fields() {
         let e = s.w.k.update(&hid, "S9Deal", s.deal, obj(json!({"amount": 6})), None).await.unwrap_err();
         assert!(matches!(&e, Error::Validation(v) if v[0].field == "amount"), "write: their own role: {e:?}");
         s.w.k.update(&hid, "S9Deal", s.deal, obj(json!({"title": "renamed"})), None).await.unwrap();
+    });
+}
+
+#[test]
+fn a_refused_share_tells_nothing_of_the_grantee_s_rights() {
+    go(|| async {
+        let s = setup().await;
+        let (guest, _) = s.w.person("guest@s9.test", &["Plain"]).await;
+        let (nobody, _) = s.w.person("nobody@s9.test", &["People"]).await;
+        let (scoped, _) = s.w.person("scoped@s9.test", &["Plain"]).await;
+        let other = s.w.deal(&s.own, "other", json!({})).await;
+        let mut tx = s.w.k.db.system_tenant_tx(s.w.tenant).await.unwrap();
+        sqlx::query("update app_user set kind = 'guest' where id = $1").bind(guest).execute(&mut *tx).await.unwrap();
+        sqlx::query("insert into user_scope (tenant_id, user_id, entity, value) values ($1, $2, 'S9Deal', $3)")
+            .bind(s.w.tenant)
+            .bind(scoped)
+            .bind(other)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        s.w.k.invalidate_tenant_users(s.w.tenant);
+        let mut said = std::collections::BTreeSet::new();
+        for (u, access) in [(guest, "read"), (nobody, "read"), (nobody, "write"), (scoped, "read")] {
+            match share(&s.w, &s.own, s.deal, Some(u), None, access, None).await.unwrap_err() {
+                Error::Validation(v) => said.insert((v[0].field.clone(), v[0].message.clone())),
+                e => panic!("{e:?}"),
+            };
+        }
+        assert_eq!(said.len(), 1, "one answer, whatever the reason: {said:?}");
+        assert!(!said.iter().next().unwrap().1.contains("nobody"), "{said:?}");
     });
 }
