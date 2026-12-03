@@ -141,6 +141,8 @@ pub(crate) async fn set_link(ctx: &Ctx, tx: &mut Tx, p: Uuid, m: Option<Uuid>, s
     if members != 1 + i64::from(m.is_some()) {
         return Err(Error::field("manager", "reporting lines join members of this workspace"));
     }
+    // The database refuses a loop (P0001); a savepoint keeps the caller's transaction usable to say whose.
+    sqlx::query("savepoint ferrum_line").execute(&mut **tx).await?;
     let moved = sqlx::query("update app_user set manager_id = $3, manager_source = $4 where tenant_id = $1 and id = $2")
         .bind(ctx.tenant)
         .bind(p)
@@ -151,9 +153,11 @@ pub(crate) async fn set_link(ctx: &Ctx, tx: &mut Tx, p: Uuid, m: Option<Uuid>, s
     if let Err(sqlx::Error::Database(e)) = &moved
         && e.code().as_deref() == Some("P0001")
     {
+        sqlx::query("rollback to savepoint ferrum_line").execute(&mut **tx).await?;
         return Err(Error::field("manager", format!("{} {LOOP}", name_of(tx, ctx.tenant, p).await?)));
     }
     moved?;
+    sqlx::query("release savepoint ferrum_line").execute(&mut **tx).await?;
     sqlx::query("delete from manager_change where tenant_id = $1 and user_id = $2").bind(ctx.tenant).bind(p).execute(&mut **tx).await?;
     crate::audit::record_admin(tx, ctx, "User", p, "set_manager", None, json!({"manager": m, "source": source, "asked_by": asked_by})).await
 }

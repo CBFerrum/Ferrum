@@ -337,7 +337,7 @@ fn an_administrator_s_records_key_changes_no_line() {
         let (a, _) = w.person("a@s9.test", &["Plain"]).await;
         let (b, _) = w.person("b@s9.test", &["Plain"]).await;
         // What the records door makes of the key's owner (server/src/extract.rs): narrowed, not in person.
-        let grants = BTreeMap::from([("S9Person".to_string(), BTreeSet::from(["read".to_string(), "write".to_string()]))]);
+        let grants = BTreeMap::from([("S9Person".to_string(), BTreeSet::from(["read".to_string(), "write".to_string(), "create".to_string()]))]);
         let mut key = w.admin.clone();
         key.perms = std::sync::Arc::new(key.perms.limited_to(&grants, &BTreeSet::new(), &key.schema));
         key.is_admin = false;

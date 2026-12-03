@@ -209,11 +209,23 @@ impl W {
         m
     }
 
-    /// A deal made by `by`.
+    /// A deal made by `by`, with its grouped `margin` `M-{title}`: written by `by` where their rules give the group,
+    /// else by the system just after (a person without the group writes none of it).
     pub async fn deal(&self, by: &Ctx, title: &str, extra: Value) -> Uuid {
-        let mut d = obj(json!({"title": title, "margin": format!("M-{title}")}));
+        let margin = format!("M-{title}");
+        let mut d = obj(json!({"title": title, "margin": margin}));
+        d.extend(obj(extra.clone()));
+        if let Ok(made) = self.k.insert(by, "S9Deal", d).await {
+            return id_of(&made);
+        }
+        let mut d = obj(json!({"title": title}));
         d.extend(obj(extra));
-        id_of(&self.k.insert(by, "S9Deal", d).await.unwrap())
+        let id = id_of(&self.k.insert(by, "S9Deal", d).await.unwrap());
+        let system = Ctx::system(self.tenant, by.schema.clone());
+        let mut tx = self.k.db.system_tenant_tx(self.tenant).await.unwrap();
+        self.k.set_values_tx(&system, &mut tx, "S9Deal", id, obj(json!({"margin": margin}))).await.unwrap();
+        tx.commit().await.unwrap();
+        id
     }
 
     pub async fn sees(&self, ctx: &Ctx, id: Uuid) -> bool {

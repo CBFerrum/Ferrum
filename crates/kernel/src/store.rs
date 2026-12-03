@@ -493,8 +493,9 @@ pub async fn bump_version(tx: &mut Tx, ent: &EffEntity, tenant: Uuid, id: Uuid) 
         q(&ent.table),
         entity_predicate(ent, "a")
     );
-    let v: Option<i64> = sqlx::query_scalar(AssertSqlSafe(sql)).bind(tenant).bind(id).fetch_optional(&mut **tx).await?;
-    v.ok_or_else(|| crate::Error::NotFound(ent.def.name.clone()))
+    // The column is an int4: read as it is, answered as the version type the record pipeline uses.
+    let v: Option<i32> = sqlx::query_scalar(AssertSqlSafe(sql)).bind(tenant).bind(id).fetch_optional(&mut **tx).await?;
+    v.map(i64::from).ok_or_else(|| crate::Error::NotFound(ent.def.name.clone()))
 }
 
 /// Like `set_values`, for a row of an explicit table (child tables live in per-parent tables). Inside an agent's request a
