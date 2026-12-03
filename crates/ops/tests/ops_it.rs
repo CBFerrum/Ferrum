@@ -544,6 +544,7 @@ async fn scenario() {
     assert!(silent.contains("unknown"), "a site gone quiet is a site nobody can speak for: {silent}");
     gw.sync(&t, gw.sync_request()).await;
     ops_propose_needs_the_grant_and_the_class(&t, &dispatcher, bot).await;
+    ops_decisions_are_a_persons(&t, &dispatcher).await;
     gw.sync(&t, gw.sync_request()).await;
 
     // ───── cancelling: what never left stops, the rest is a request ─────
@@ -1241,6 +1242,36 @@ async fn ops_propose_needs_the_grant_and_the_class(t: &T, dispatcher: &Ctx, bot:
         (json!("ops.device.propose_command"), json!("Proposed"), Value::Null),
         "an agent's proposal waits for a person or an envelope: {done}"
     );
+}
+
+/// Review M4, M10: approving or refusing a device command is a person's at a screen: inside an agent's call, as a key,
+/// the assistant, an automation, the system or a job run as the workspace, each is refused by name before anything is
+/// read (guards: ops-approve-person, ops-refuse-person).
+async fn ops_decisions_are_a_persons(t: &T, dispatcher: &Ctx) {
+    use ferrum_kernel::ctx::Made;
+    let screen = at_screen(t, dispatcher).await;
+    let raised = Ctx::system_for(&screen);
+    let agent = Some(Uuid::now_v7());
+    let contexts = [
+        ("an agent", screen.clone(), agent),
+        ("a key", Ctx { made: Made::Key, ..screen.clone() }, None),
+        ("the assistant", Ctx { made: Made::Assistant, ..screen.clone() }, None),
+        ("an automation", Ctx { made: Made::Automation, ..screen.clone() }, None),
+        ("the system", raised.clone(), None),
+        ("a job run as the workspace", Ctx { made: Made::Job, ..raised }, None),
+    ];
+    let at_screen_only = |r: Result<(), Error>, who: &str, what: &str| {
+        assert!(matches!(&r, Err(Error::Refused { code: "at_screen", .. })), "{what} as {who} is refused at_screen: {r:?}");
+    };
+    for (who, ctx, agent) in contexts {
+        let trace = ferrum_kernel::Trace { agent: Arc::new(agent.map(std::sync::OnceLock::from).unwrap_or_default()), ..Default::default() };
+        let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+        let approved = trace.clone().scope(commands::approve(&mut tx, &ctx, Uuid::now_v7())).await.map(|_| ());
+        at_screen_only(approved, who, "approving a device command");
+        let refused = trace.scope(commands::refuse(&mut tx, &ctx, Uuid::now_v7(), "no")).await;
+        at_screen_only(refused, who, "refusing a device command");
+        tx.rollback().await.unwrap();
+    }
 }
 
 async fn idle_free(t: &T, site: Uuid) -> Uuid {

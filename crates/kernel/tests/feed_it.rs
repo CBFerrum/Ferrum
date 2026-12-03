@@ -161,6 +161,15 @@ fn cursor_of_another_workspace_is_refused() {
         let cursor = kit.k.feed_head(&ws.admin, &[]).await.unwrap();
         refused(kit.k.poll(&other.admin, &cursor, None, None).await, "cursor expired", "of another workspace");
         refused(kit.k.poll(&ws.admin, &format!("{cursor}x"), None, None).await, "invalid", "not a cursor");
+        // Forged: its body rewritten (one second older) under the signature it was given (guard:
+        // cursor-signed). A cursor whose signature does not hold is not this feed's: `invalid`, as the code answers.
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let (body, signature) = cursor.split_once('.').expect("body.signature");
+        let mut c: Value = serde_json::from_slice(&b64.decode(body).unwrap()).unwrap();
+        c["at"] = json!(c["at"].as_i64().unwrap() - 1);
+        let forged = format!("{}.{signature}", b64.encode(serde_json::to_vec(&c).unwrap()));
+        refused(kit.k.poll(&ws.admin, &forged, None, None).await, "invalid", "not a cursor");
         kit.k.poll(&ws.admin, &cursor, None, None).await.expect("its own workspace reads it");
     });
 }

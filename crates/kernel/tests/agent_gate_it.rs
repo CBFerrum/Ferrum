@@ -1246,3 +1246,111 @@ fn an_agents_lists_keep_to_its_records_per_call_and_rows_per_minute() {
         assert_eq!(g.k().list(&g.owner, "GateNote", &q).await.unwrap().rows.len(), 3, "a person's as before");
     });
 }
+
+// ── Review M10: a test for each guard that had none ──
+
+/// `r` refused 403 `at_screen`, saying which context it was.
+#[track_caller]
+fn refused_at_screen<V: std::fmt::Debug>(r: Result<V>, who: &str, what: &str) {
+    assert!(matches!(&r, Err(ferrum_kernel::Error::Refused { code: "at_screen", .. })), "{what} as {who} is refused at_screen: {r:?}");
+}
+
+/// The contexts that are not a person deciding at a screen, by name: the agent, its owner's key, the assistant, an
+/// automation, the system, and a job run as the workspace.
+fn not_people(g: &Gate, screen: &Ctx) -> Vec<(&'static str, Ctx)> {
+    let raised = Ctx::system_for(screen);
+    vec![
+        ("an agent", g.actx.clone()),
+        ("a key", Ctx { made: Made::Key, ..screen.clone() }),
+        ("the assistant", Ctx { made: Made::Assistant, ..screen.clone() }),
+        ("an automation", Ctx { made: Made::Automation, ..screen.clone() }),
+        ("the system", raised.clone()),
+        ("a job run as the workspace", Ctx { made: Made::Job, ..raised }),
+    ]
+}
+
+/// An agent's change never runs inside another transaction, where no request could be made: `invoke_tx` and `call_tx`
+/// refuse its context when no run of the gate is open (guards: outside-gate-invoke-tx, outside-gate-call-tx).
+#[test]
+fn an_agents_change_never_runs_inside_another_transaction() {
+    run(async {
+        let g = gate("gate-outside-tx", json!({}), json!({})).await;
+        let inv = Invocation::new("gatetest.gate_note.create", json!({"values": {"body": "inside"}})).key("outside-tx-01");
+        let mut tx = g.k().db.tenant_tx(g.ws.tenant).await.unwrap();
+        refused(g.k().invoke_tx(&g.actx, &mut tx, &inv).await, "agent step", "runs through the gate");
+        refused(g.k().call_tx(&g.kit.vault("gatetest-hooks"), &g.actx, &mut tx, &inv).await, "agent step", "runs through the gate");
+        tx.commit().await.unwrap();
+        let made: i64 = g.scalar("select count(*) from e_gate_note where tenant_id = $1 and body = 'inside'").await;
+        assert_eq!(made, 0, "nothing written outside the gate");
+    });
+}
+
+/// Recalling an approval, deciding and delegating a task are a person's at a screen: each program's context is refused
+/// by name (review M4, M10; guards: recall-person, task-person, delegate-person). Ops' approve and refuse: ops_it.
+#[test]
+fn decisions_are_a_persons_whatever_the_context() {
+    run(async {
+        let g = gate("gate-decisions", json!({}), json!({})).await;
+        g.ws.user("lead@gate-decisions.test", &["Lead"]).await;
+        let note = uid(&g.k().insert(&g.owner, "GateNote", obj(json!({"body": "to stamp"}))).await.unwrap());
+        let stamp = Invocation::new("gatetest.gate_note.stamp", json!({"id": note, "params": {}})).key("decisions-stamp");
+        g.k().invoke(&g.owner, stamp).await.expect("its owner asks the lead");
+        let screen = at_screen(g.k(), &g.owner).await;
+        let task = Uuid::now_v7();
+        for (who, ctx) in not_people(&g, &screen) {
+            refused_at_screen(g.k().recall_approval(&ctx, "GateNote", note).await, who, "recalling an approval");
+            refused_at_screen(g.k().decide_logic_task(&ctx, task, true, "sha256:x", &json!({}), "fine").await, who, "deciding a task");
+            refused_at_screen(g.k().delegate_logic_task(&ctx, task, g.owner.user, "away").await, who, "delegating a task");
+        }
+        g.k().recall_approval(&screen, "GateNote", note).await.expect("its requester recalls it at a screen");
+    });
+}
+
+/// A dry run of an agent's call runs within the call's own classes, not all its table allows: a step inside it that
+/// moves money is refused in the dry run's answer (A2-A3 8; guard: dry-call-classes).
+#[test]
+fn an_agents_dry_run_stays_within_its_calls_classes() {
+    run(async {
+        let g = gate("gate-dry-classes", json!({"money": "allowed"}), eur("100", "1000")).await;
+        let invoice = g.invoice("Inside a dry run", "10.00").await;
+        let note = uid(&g.k().insert(&g.owner, "GateNote", obj(json!({"body": "tidy me"}))).await.unwrap());
+        let trace = Trace { agent: Arc::new(std::sync::OnceLock::from(g.agent)), ..Default::default() };
+        let dry = Invocation::new("gatetest.gate_note.tidy", json!({"id": note, "params": {"invoice": invoice}})).key("dry-classes-1");
+        let out = trace.scope(g.k().invoke_dry(&g.actx, dry)).await.expect("a dry run answers");
+        assert!(out.refused.as_deref().is_some_and(|r| r.contains("would be money")), "the call is transactional only: {:?}", out.refused);
+        assert_eq!((g.docstatus(invoice).await, g.spent("EUR").await), (0, 0.0));
+    });
+}
+
+/// A batch's run allows what the agent's table allows, no more: a step whose hook moves money the table does not allow
+/// refuses the batch (guard: batch-allowance). A batch of an agent paused while it ran writes nothing (guard: batch-still).
+#[test]
+fn an_agents_batch_keeps_to_its_table_and_its_state() {
+    run(async {
+        let g = gate("gate-batch-rules", json!({}), json!({})).await;
+        let trace = || Trace { agent: Arc::new(std::sync::OnceLock::from(g.agent)), ..Default::default() };
+        let invoice = g.invoice("Inside a batch", "10.00").await;
+        let note = uid(&g.k().insert(&g.owner, "GateNote", obj(json!({"body": "tidy me"}))).await.unwrap());
+        let steps = vec![("gatetest.gate_note.tidy".to_string(), json!({"id": note, "params": {"invoice": invoice}}))];
+        refused(trace().scope(g.k().invoke_batch(&g.actx, "batch-allow-1", &steps, false)).await, "agent step", "would be money");
+        assert_eq!(g.docstatus(invoice).await, 0, "not submitted");
+        g.k().set_agent_state(&g.admin, g.agent, "pause").await.expect("paused");
+        let steps = vec![("gatetest.gate_note.create".to_string(), json!({"values": {"body": "batched late"}}))];
+        refused(trace().scope(g.k().invoke_batch(&g.actx, "batch-pause-1", &steps, false)).await, "conflict", "paused, revoked or changed");
+        let made: i64 = g.scalar("select count(*) from e_gate_note where tenant_id = $1 and body = 'batched late'").await;
+        assert_eq!(made, 0, "nothing of the batch stayed");
+    });
+}
+
+/// Money the call moves inside, beyond what the gate read before it ran, is held to one call's ceiling: the sale's 80 is
+/// within 100, the other order's 30 inside it is not (guard: count-per-call).
+#[test]
+fn inner_money_over_one_calls_ceiling_refuses_the_call() {
+    run(async {
+        let g = gate("gate-inner-per-call", json!({"money": "allowed"}), eur("100", "1000")).await;
+        let sale = g.invoice("Sale", "80.00").await;
+        let other = g.invoice("Another order's refund", "30.00").await;
+        refused(g.call("gatetest.invoice.settle", json!({"id": sale, "params": {"other": other}}), "inner-call-01").await, "agent step", "a call");
+        assert_eq!((g.docstatus(sale).await, g.docstatus(other).await, g.spent("EUR").await), (0, 0, 0.0), "nothing of it stayed");
+    });
+}
