@@ -62,6 +62,7 @@ A Rust crate compiled into the server. It exposes the same entry points every na
 | `reports()` | its reports (`ReportSource`s) | none yet |
 | `maintenance(&Kernel, tenant)` | its upkeep of one workspace, run about every minute where its packages are, on any replica | expires acceptances, keeps controls' standing |
 | `UI` | its built interface (`ui/dist`), when it has one | embedded by `build.rs` |
+| `EXTRA_MANIFESTS: &[(&str, &str)]` | its connector and add-on manifests, `(requires, manifest)`: `requires` a comma list of the other apps that must be compiled in (`""` for none) | `&[("itsm", GRC_ITSM_MANIFEST)]`; `&[]` for none |
 
 The server registers each as itself: `hooks.app(id, &packages, |h| krate::register(h))`, then
 `hooks.own(id, &packages)` (`server/src/packages.rs`, `macro_rules! apps`). That registration is what gives the
@@ -109,7 +110,9 @@ Two kinds of add-on have categories of their own (`CATEGORIES` in `crates/apps/s
   one. CRM's `crm-erp` (`requires: {crm, erp}`, package `crm_erp`) adds ERP's taxes to quotations; its hooks
   register under `HookRegistry::scoped(&["crm_erp".to_string()], …)` so they run only where it is installed
   ([docs/plugins.md](../plugins.md), *Records other apps share*). The connector manifests that ship with their apps
-  are listed in `native_manifests()` in `server/src/packages.rs` (each app's `CONNECTOR_MANIFEST`: CRM, Helpdesk, HR,
+  are listed in `native_manifests()` in `server/src/packages.rs`: an app exports them in `EXTRA_MANIFESTS` and its
+  row of `apps!` is marked `+ extra`, so the server lists each pair whose required apps are compiled in, once by
+  `id`. Until an app's release exports the constant, its `CONNECTOR_MANIFEST` line there stands (CRM, Helpdesk, HR,
   Projects, Assets, Commerce, Bookings, LMS, ITSM, Control, Objectives).
 - **A suite** (`suite`) is a `meta` app with only the apps it requires: no packages, no interface, no
   contributions. Installing it installs them. The parser refuses a suite that is anything else, and an app in

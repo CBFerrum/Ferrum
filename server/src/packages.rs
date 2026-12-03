@@ -83,8 +83,17 @@ use ferrum_countries::vn as ferrum_vn;
 /// docs/plan/apps.md).
 macro_rules! apps {
     (
-        native { $($nfeature:literal => $nkrate:ident),* $(,)? }
+        native { $($nfeature:literal => $nkrate:ident $(+ $extra:ident)?),* $(,)? }
     ) => {
+        /// The apps compiled into this build, by feature (ERP always): what an app's `EXTRA_MANIFESTS` require.
+        pub const FEATURES: &[&str] = &[
+            "erp",
+            $(
+                #[cfg(feature = $nfeature)]
+                $nfeature,
+            )*
+        ];
+
         /// Registers every compiled app's hooks, reports and endpoints: ERP's first, so the apps
         /// that build on its documents see their totals, postings and open items.
         pub fn register(hooks: &mut HookRegistry) -> Result<(), String> {
@@ -207,6 +216,15 @@ macro_rules! apps {
             $(
                 #[cfg(feature = $nfeature)]
                 out.push($nkrate::MANIFEST);
+                // An app marked `+ extra` lists its own connector and add-on manifests (`EXTRA_MANIFESTS`); the
+                // explicit lines below stay only for apps not yet marked.
+                $(
+                    #[cfg(feature = $nfeature)]
+                    {
+                        let _ = stringify!($extra);
+                        out.extend(extras_in(FEATURES, $nkrate::EXTRA_MANIFESTS));
+                    }
+                )?
             )*
             // Drive's add-on Browser editors: a manifest without code, shipped with Drive.
             #[cfg(feature = "drive")]
@@ -248,7 +266,7 @@ macro_rules! apps {
             #[cfg(all(feature = "field-service", feature = "assets", feature = "helpdesk"))]
             out.push(include_str!("../apps/suites/field-operations.yaml"));
             out.extend(crate::extensions::all().iter().map(|app| app.manifest));
-            out
+            once_each(out)
         }
 
         /// The interfaces compiled in with their apps (an app crate's `ui/dist`, as `UI`): (app id,
@@ -433,6 +451,25 @@ apps! {
         "intranet" => ferrum_app_intranet,
         "website" => ferrum_app_website,
     }
+}
+
+/// Which of an app's extra manifests (its `EXTRA_MANIFESTS`, `(requires, manifest)` pairs) this build lists: those
+/// whose `requires`, a comma list of the other apps' features (`""` for none), are all in `features`.
+#[allow(dead_code)] // called by the rows of `apps!` marked `+ extra`, none until an app's release exports the constant
+fn extras_in(features: &[&str], extras: &[(&str, &'static str)]) -> Vec<&'static str> {
+    extras
+        .iter()
+        .filter(|(requires, _)| requires.split(',').map(str::trim).filter(|f| !f.is_empty()).all(|f| features.contains(&f)))
+        .map(|(_, manifest)| *manifest)
+        .collect()
+}
+
+/// Each manifest once, the first listing kept: one listed by its constant and by `EXTRA_MANIFESTS` too is the same
+/// app (by the manifest's `id`).
+fn once_each(out: Vec<&'static str>) -> Vec<&'static str> {
+    let id = |m: &str| serde_yaml::from_str::<serde_yaml::Value>(m).ok().and_then(|v| v.get("id")?.as_str().map(str::to_string));
+    let mut seen = std::collections::HashSet::new();
+    out.into_iter().filter(|m| seen.insert(id(m).unwrap_or_else(|| m.to_string()))).collect()
 }
 
 /// ERP's app manifest: its interface at /erp/, its packages and the records it shows (its
@@ -867,6 +904,34 @@ pub async fn state(k: &Kernel, ctx: &Ctx) -> ferrum_kernel::Result<Vec<Value>> {
 
 #[cfg(test)]
 mod tests {
+    /// A stand-in app crate exporting two extra manifests: one needs HR, one an app no build has.
+    mod stub {
+        pub const EXTRA_MANIFESTS: &[(&str, &str)] =
+            &[("hr", "id: stub_hr\nname: Stub HR\n"), ("hr,nowhere", "id: stub_nowhere\nname: Stub\n"), ("", "id: stub_editors\nname: Editors\n")];
+    }
+
+    #[test]
+    fn an_apps_extra_manifests_are_listed_when_their_features_are_in() {
+        let listed = super::extras_in(&["erp", "hr"], stub::EXTRA_MANIFESTS);
+        assert_eq!(listed, vec![stub::EXTRA_MANIFESTS[0].1, stub::EXTRA_MANIFESTS[2].1], "every required feature present, or none required");
+        assert_eq!(super::extras_in(&["erp"], stub::EXTRA_MANIFESTS), vec![stub::EXTRA_MANIFESTS[2].1], "without HR, only the one that needs nothing");
+        assert!(super::FEATURES.contains(&"erp"), "ERP is in every build");
+    }
+
+    #[test]
+    fn a_manifest_is_listed_once() {
+        let a = "id: stub_hr\nname: Stub HR\n";
+        let again = "# the same app, listed by its constant and by EXTRA_MANIFESTS\nid: stub_hr\nname: Stub HR\n";
+        let b = "id: other\nname: Other\n";
+        assert_eq!(super::once_each(vec![a, b, again]), vec![a, b]);
+        let all = super::native_manifests();
+        let mut ids: Vec<String> = all.iter().map(|m| ferrum_apps::AppManifest::parse(m).unwrap().id).collect();
+        let n = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), n, "no compiled manifest twice");
+    }
+
     /// Every compiled app's manifest is valid, and the platform's packages and every compiled
     /// app's load together as one catalog (no clashing entity names, valid overlays).
     #[test]

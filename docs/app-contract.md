@@ -96,6 +96,13 @@ transaction: a secret field written there first has them made on the vault's own
 on another connection before the caller commits never waits on it (an app's `ready()` that made its keys first on a
 connection of its own is not needed).
 
+## Connector and add-on manifests
+
+An app crate exports `pub const EXTRA_MANIFESTS: &[(&str, &str)]`: `(requires, manifest)` pairs, `manifest` an
+`app.yaml` text (`include_str!`), `requires` a comma list of the other apps' features that must be compiled in (`""`
+for none), as `("hr", HR_CONNECTOR_MANIFEST)` or `("", EDITORS_MANIFEST)`; `&[]` when it has none. The server lists
+every pair whose apps are present, each manifest once by its `id`. Existing `*_CONNECTOR_MANIFEST` constants stay.
+
 ## Using another app's operations
 
 **Offering one.** An app offers an operation to other apps as an action on one of its records, or on a record it
