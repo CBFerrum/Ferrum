@@ -252,14 +252,14 @@ async fn scenario() {
     // ── keep_file_from_counts_quota_and_hashes ──
     let path = std::env::temp_dir().join(format!("ferrum-keep-{}", Uuid::now_v7()));
     tokio::fs::write(&path, &data).await.unwrap();
-    let kept = k.keep_file_from(&admin, None, "derived.bin", "application/octet-stream", &path, Some("clean")).await.unwrap();
+    let kept = k.keep_file_from(&admin, None, "derived.bin", "application/octet-stream", &path, None).await.unwrap();
     assert_eq!(kept["sha256"], json!(hex::encode(Sha256::digest(&data))), "hashed as it was written");
     assert_eq!(kept["size"], json!(data.len()));
     let kept_id: Uuid = kept["id"].as_str().unwrap().parse().unwrap();
     assert_eq!(k.read_file(&admin, kept_id).await.unwrap().2, data, "stored whole");
     assert!(
-        k.keep_file_from(&admin, None, "x.bin", "application/octet-stream", &path, Some("infected")).await.is_err(),
-        "a derived file is clean or unscanned"
+        matches!(k.keep_file_from(&admin, None, "x.bin", "application/octet-stream", &path, Some(id)).await, Err(Error::Refused { code: "quarantined", .. })),
+        "a file made from a held-back file takes its state: refused"
     );
     let mut tx = k.db.system_tx().await.unwrap();
     sqlx::query("update tenant set quotas = jsonb_build_object('storage_bytes', 1000) where id = $1").bind(tenant).execute(&mut *tx).await.unwrap();

@@ -373,6 +373,7 @@ Doors outside the kernel allowed: 310
 | `server/src/controllers/auth.rs` | POST | `/api/auth/login/second-factor` | `login_second_factor` | identity |
 | `server/src/controllers/auth.rs` | POST | `/api/auth/logout` | `logout` | identity |
 | `server/src/controllers/auth.rs` | POST | `/api/auth/logout_all` | `logout_all` | identity |
+| `server/src/controllers/auth.rs` | POST | `/api/auth/native/session` | `native_session` | identity |
 | `server/src/controllers/auth.rs` | POST | `/api/auth/passkey` | `passkey_sign_in` | identity |
 | `server/src/controllers/auth.rs` | POST | `/api/auth/passkey/options` | `passkey_sign_in_options` | identity |
 | `server/src/controllers/auth.rs` | POST | `/api/auth/passkeys` | `add_passkey` | identity |

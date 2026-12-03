@@ -91,7 +91,7 @@ fn the_guard_passes_a_person_once() {
             async move { k.guard_check(t, "portal.sign_up", &Submission { address: Some("Ann@Client.test"), ..sub(&token, &nonce, ip) }).await }
         };
         assert!(at(&c[10], "192.0.2.10").await.is_ok());
-        assert!(matches!(at(&c[11], "192.0.2.11").await, Ok(_)), "the second");
+        assert!(at(&c[11], "192.0.2.11").await.is_ok(), "the second");
         let third = k.guard_challenge(t, "portal.sign_up").await.unwrap();
         tokio::time::sleep(Duration::from_millis(3200)).await;
         assert!(matches!(at(&third, "192.0.2.12").await, Err(Error::TooManyRequests(_))), "the third for that address");
