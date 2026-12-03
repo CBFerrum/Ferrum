@@ -522,7 +522,50 @@ fn s9_capabilities(version: &str) -> Vec<Capability> {
         }
         json!({"type": "array", "maxItems": 1000, "items": {"type": "object", "properties": item, "required": ["user", "requested_at"]}})
     };
+    let id = || json!({"type": "string", "format": "uuid"});
     vec![
+        cap(
+            "share",
+            "Share one record with a person or a team",
+            Effect::TransactionalAction,
+            vec![
+                ("entity", json!({"type": "string"})),
+                ("id", id()),
+                ("user", id()),
+                (
+                    "team",
+                    json!({"type": "object", "properties": {"entity": {"type": "string"}, "id": {"type": "string", "format": "uuid"}}, "required": ["entity", "id"]}),
+                ),
+                ("access", json!({"type": "string", "enum": ["read", "write"]})),
+                ("until", json!({"type": "string"})),
+            ],
+            &["entity", "id", "access"],
+            "The person, or the team's members, reach the record within their own rights from this commit until the end given",
+        ),
+        cap(
+            "unshare",
+            "End a share of one record",
+            Effect::TransactionalAction,
+            vec![("entity", json!({"type": "string"})), ("id", id()), ("share", id())],
+            &["entity", "id", "share"],
+            "Nobody reaches the record through that share from this commit",
+        ),
+        cap(
+            "shares",
+            "Who a record is shared with",
+            Effect::Query,
+            vec![("entity", json!({"type": "string"})), ("id", id())],
+            &["entity", "id"],
+            "Who the record is shared with, as the caller may see it",
+        ),
+        cap(
+            "shared_with_me",
+            "Records shared with me",
+            Effect::Query,
+            vec![("entity", json!({"type": "string"}))],
+            &[],
+            "The records shared with the caller that they still open, newest 200",
+        ),
         cap(
             "manager.changes",
             "List the reporting-line changes waiting",
@@ -923,7 +966,19 @@ impl Kernel {
                 .ok_or_else(|| refused(Code::SchemaInvalid, "requested_at must be a moment as the change listed it").into())
         };
         let changes = || input.get("changes").and_then(Value::as_array).cloned().unwrap_or_default();
+        let text = |k: &str| input.get(k).and_then(Value::as_str).map(str::to_string);
         match op {
+            "share" => {
+                let s: crate::share::ShareInput =
+                    serde_json::from_value(input.clone()).map_err(|e| refused(Code::SchemaInvalid, format!("a share: {e}")).into_pointer(""))?;
+                self.share_tx(ctx, tx, &s).await
+            }
+            "unshare" => {
+                let entity = text("entity").unwrap_or_default();
+                self.unshare_tx(ctx, tx, &entity, uuid(input.get("id"), "id")?, uuid(input.get("share"), "share")?).await
+            }
+            "shares" => self.shares(ctx, &text("entity").unwrap_or_default(), uuid(input.get("id"), "id")?).await,
+            "shared_with_me" => self.shared_with_me(ctx, text("entity").as_deref()).await,
             "manager.changes" => Ok(json!({"changes": self.manager_changes(ctx, input.get("state").and_then(Value::as_str)).await?})),
             "manager.set" => {
                 let manager = match input.get("manager") {

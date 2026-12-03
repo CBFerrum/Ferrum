@@ -392,6 +392,7 @@ const TABLES: &[(&str, &str, &str)] = &[
     ("collaboration/comments", "record_comment", "select to_jsonb(t) - 'tenant_id' from record_comment t where tenant_id = $1"),
     ("collaboration/tags", "record_tag", "select to_jsonb(t) - 'tenant_id' from record_tag t where tenant_id = $1"),
     ("collaboration/assignments", "record_assignment", "select to_jsonb(t) - 'tenant_id' from record_assignment t where tenant_id = $1"),
+    ("collaboration/shares", "record_share", "select to_jsonb(t) - 'tenant_id' from record_share t where tenant_id = $1"),
     ("collaboration/followers", "record_follower", "select to_jsonb(t) - 'tenant_id' from record_follower t where tenant_id = $1"),
     ("compliance/legal-holds", "legal_hold", "select to_jsonb(t) - 'tenant_id' from legal_hold t where tenant_id = $1"),
 ];

@@ -68,6 +68,13 @@ pub async fn fields(ctx: &Ctx, tx: &mut Tx, ent: &EffEntity) -> Result<BTreeSet<
             routed(p);
         }
     }
+    // A team's member paths and its off switch decide who a team share reaches (S9-2): the fields they cross on `ent`.
+    if let Some(team) = &ent.def.team {
+        for path in &team.members {
+            out.extend(path.split('.').next().filter(|f| ent.field(f).is_some()).map(str::to_string));
+        }
+        out.extend(team.off.iter().cloned());
+    }
     // A declared reporting line's person and manager decide who is below whom (S9-1).
     if let Some(line) = &ent.def.reporting_line {
         out.insert(line.person.clone());

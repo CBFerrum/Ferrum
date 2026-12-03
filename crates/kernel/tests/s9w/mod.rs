@@ -55,6 +55,8 @@ const ENTITIES: &str = r#"
   kind: document
   title_field: title
   owner_fields: [assigned_to]
+  submittable: true
+  mergeable: true
   shareable: true
   history: true
   fields:

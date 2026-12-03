@@ -1023,13 +1023,14 @@ impl Kernel {
 
     /// [`Kernel::delete_file`]'s checks and delete in `tx`; the storage key of what it deleted.
     async fn drop_file_in(&self, ctx: &Ctx, tx: &mut Tx, file: Uuid) -> Result<String> {
-        let row: Option<(Option<String>, Option<Uuid>, Option<Uuid>, String, String)> =
-            sqlx::query_as("select entity, record_id, created_by, storage_key, scan_status from file_object where tenant_id = $1 and id = $2 for update")
-                .bind(ctx.tenant)
-                .bind(file)
-                .fetch_optional(&mut **tx)
-                .await?;
-        let (entity, record, by, key, status) = row.ok_or_else(|| Error::NotFound("file".into()))?;
+        let row: Option<(Option<String>, Option<Uuid>, Option<Uuid>, String, String, bool)> = sqlx::query_as(
+            "select entity, record_id, created_by, storage_key, scan_status, document is not null from file_object where tenant_id = $1 and id = $2 for update",
+        )
+        .bind(ctx.tenant)
+        .bind(file)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let (entity, record, by, key, status, generated) = row.ok_or_else(|| Error::NotFound("file".into()))?;
         if entity.as_deref().is_some_and(crate::files::is_kind) {
             // A kind of file an app keeps for its own work is its app's to let go (crate::files::FileKind): not found here,
             // except to an administrator deleting one the malware scanner holds back (S7 review L5).
@@ -1044,6 +1045,7 @@ impl Kernel {
         // (an uploader who lost access must not delete evidence). Loose uploads are their uploader's.
         let allowed = match (&entity, record) {
             // The rules, or the line's `write` or a write share (S9 §2.2); never a generated document that way (R14).
+            (Some(e), Some(r)) if generated => ctx.require(e, Action::Write).is_ok() && self.get_tx(ctx, tx, e, r, false).await.is_ok(),
             (Some(e), Some(r)) => ctx.require(e, Action::Write).is_ok() && self.editable_tx(ctx, tx, e, r).await.is_ok(),
             _ => by == Some(ctx.user) || ctx.is_admin,
         };

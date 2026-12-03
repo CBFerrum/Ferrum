@@ -838,7 +838,8 @@ impl Kernel {
             crate::vault::kept::forget(tx, &crate::vault::kept::Place::field(ctx.tenant, &owner, &ent.def.name, id, &f.name)).await?;
         }
         // Collaboration on the record goes with it (followers are told by the deleted event first).
-        for table in ["record_comment", "record_assignment", "record_tag", "record_secret", "record_target"] {
+        // Its shares go with it (S9-2).
+        for table in ["record_comment", "record_assignment", "record_tag", "record_secret", "record_target", "record_share"] {
             sqlx::query(AssertSqlSafe(format!("delete from {table} where tenant_id = $1 and entity = $2 and record_id = $3")))
                 .bind(ctx.tenant)
                 .bind(&ent.def.name)
@@ -1127,6 +1128,21 @@ impl Kernel {
             }
             let input = copy_for_new(&ent, &ctx.schema, &src);
             let doc = self.insert_inner(ctx, &mut tx, entity, input, Some(id)).await?;
+            // The original's live shares follow the amended record (S9-2): the amender reached it by a rule.
+            if ent.def.shareable {
+                sqlx::query(
+                    "insert into record_share (tenant_id, id, entity, record_id, user_id, team_entity, team_id, access, expires_at, created_by, created_at) \
+                     select tenant_id, gen_random_uuid(), entity, $4, user_id, team_entity, team_id, access, expires_at, created_by, created_at \
+                     from record_share where tenant_id = $1 and entity = $2 and record_id = $3 and (expires_at is null or expires_at > now()) \
+                     on conflict do nothing",
+                )
+                .bind(ctx.tenant)
+                .bind(entity)
+                .bind(id)
+                .bind(uuid_of(doc.get("id")))
+                .execute(&mut *tx)
+                .await?;
+            }
             tx.commit().await?;
             Ok(doc)
         })
@@ -1518,7 +1534,7 @@ impl Kernel {
     }
 
     /// Loads a stored record and marks which of its secret fields are set.
-    async fn load_marked(&self, tx: &mut Tx, ctx: &Ctx, ent: &EffEntity, id: Uuid, lock: bool) -> Result<Option<Doc>> {
+    pub(crate) async fn load_marked(&self, tx: &mut Tx, ctx: &Ctx, ent: &EffEntity, id: Uuid, lock: bool) -> Result<Option<Doc>> {
         // To change or delete one, as opposed to reading it: it is gone, and says where.
         if lock && ent.def.mergeable && crate::merge::canonical(tx, ctx.tenant, &ent.def.name, id).await?.is_some() {
             return Err(Error::Conflict(format!("this {} was merged into another", ent.def.label.to_lowercase())));

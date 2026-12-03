@@ -92,6 +92,7 @@ pub mod scim;
 pub mod secret;
 pub mod service;
 pub mod settings;
+pub mod share;
 pub mod shell;
 pub mod signup;
 pub mod sso;
@@ -657,6 +658,7 @@ impl Kernel {
         step("queueing rescans of stored files", self.queue_rescans().await);
         // Once a day (S9-1, decided): what declared reporting lines say and the applied links do not, asked as pending
         // changes; never applied, never at boot (a restore runs it at its end).
+        step("ending shares", self.end_shares().await);
         if chrono::Timelike::hour(&chrono::Utc::now()) == 2 {
             step("asking for reporting-line changes", self.repair_reporting_lines().await);
         }

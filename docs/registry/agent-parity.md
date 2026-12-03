@@ -402,6 +402,8 @@ Doors outside the kernel allowed: 310
 | `server/src/controllers/collab.rs` | PUT | `/api/files/{id}/shared` | `share_file` | collaboration |
 | `server/src/controllers/collab.rs` | PUT | `/api/v1/{entity}/{id}/follow` | `set_following` | collaboration |
 | `server/src/controllers/collab.rs` | PUT | `/api/v1/{entity}/{id}/tags` | `set_tags` | collaboration |
+| `server/src/controllers/collab.rs` | DELETE | `/api/v1/{entity}/{id}/shares/{share}` | `unshare` | operation: ferrum.unshare |
+| `server/src/controllers/collab.rs` | PUT | `/api/v1/{entity}/{id}/shares` | `share` | operation: ferrum.share |
 | `server/src/controllers/connect.rs` | DELETE | `/api/admin/connector-instances/{id}` | `disconnect` | administration |
 | `server/src/controllers/connect.rs` | POST | `/api/admin/connection-drift/{id}/resolve` | `resolve` | administration |
 | `server/src/controllers/connect.rs` | POST | `/api/admin/connector-instances` | `create` | administration |

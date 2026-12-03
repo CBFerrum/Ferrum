@@ -957,6 +957,78 @@ pub struct Person {
     pub shared: bool,
     /// The people below the person (id, lower-cased email), when resolved.
     pub below: Option<Vec<(Uuid, String)>>,
+    /// The team entities whose `team.for` names this entity (S9-2, R7): how the person's live teams of each are found.
+    pub teams: Vec<TeamArm>,
+    /// The person's live teams per team entity, when resolved ([`RowScope::resolve`], never inside the arm).
+    pub team_ids: Option<Vec<(String, Vec<Uuid>)>>,
+    /// The ids shared with the person (and their teams) on this entity, when resolved and at most [`SHARED_LISTED`].
+    pub shared_ids: Option<Vec<Uuid>>,
+}
+
+/// Past this many shared ids the share arm probes `record_share` by its indexes rather than binding a list (S9 §2.4).
+pub const SHARED_LISTED: usize = 20_000;
+
+/// A team entity's members, compiled against the schema (S9 §2.3.2 `team`): its table, its `off` check and its member
+/// paths, each an SQL prefix and suffix the person's email is bound between (alias `t`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TeamArm {
+    pub entity: String,
+    table: String,
+    pred: String,
+    off: Option<String>,
+    members: Vec<(String, String)>,
+}
+
+impl TeamArm {
+    /// `select t.id from <team> t where …` of the person's live teams: listed, never off (R7).
+    pub(crate) fn push_ids(&self, qb: &mut QueryBuilder<Postgres>, tenant: Uuid, email: &str) {
+        qb.push(format!("select t.id from {} t where t.tenant_id = ", self.table)).push_bind(tenant).push(self.pred.clone());
+        if let Some(off) = &self.off {
+            qb.push(format!(" and {off} is not true"));
+        }
+        qb.push(" and (");
+        for (i, (p, s)) in self.members.iter().enumerate() {
+            if i > 0 {
+                qb.push(" or ");
+            }
+            qb.push(format!("({p}")).push_bind(email.to_string()).push(format!("{s})"));
+        }
+        qb.push(")");
+    }
+}
+
+/// The team arms of the team entities that may be shared on `ent` (S9 R7): none for a path the schema no longer holds.
+fn team_arms(schema: &Schema, ent: &EffEntity) -> Vec<TeamArm> {
+    arms_of(schema, |for_| for_.iter().any(|e| e == &ent.def.name))
+}
+
+/// Every team entity's arm in `schema` (what "my teams" means anywhere).
+pub(crate) fn all_team_arms(schema: &Schema) -> Vec<TeamArm> {
+    arms_of(schema, |_| true)
+}
+
+fn arms_of(schema: &Schema, wanted: impl Fn(&[String]) -> bool) -> Vec<TeamArm> {
+    let mut out = Vec::new();
+    for t in schema.entities.values() {
+        let Some(team) = t.def.team.as_ref().filter(|d| wanted(&d.entities)) else { continue };
+        if t.table.is_empty() {
+            continue;
+        }
+        let members: Vec<(String, String)> = team
+            .members
+            .iter()
+            .filter_map(|path| {
+                let steps = ferrum_meta::via::resolve(&t.def.name, path, |n| schema.entity(n).map(|e| &e.def)).ok()?;
+                via_sql(schema, t, &steps, "t", 0)
+            })
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        let off = team.off.as_deref().and_then(|f| crate::store::field_expr(t, f, "t"));
+        out.push(TeamArm { entity: t.def.name.clone(), table: crate::ddl::q(&t.table), pred: crate::store::entity_predicate(t, "t"), off, members });
+    }
+    out
 }
 
 /// How a person reaches one record (S9 §2.4, [`RowScope::reached_by`]): by a rule's own arms (its index), by a rule's
@@ -1214,6 +1286,9 @@ fn widened(ctx: &Ctx, ent: &EffEntity, action: Action, shares: bool) -> Result<R
             write: action == Action::Write,
             shared,
             below: None,
+            teams: if shared { team_arms(&ctx.schema, ent) } else { vec![] },
+            team_ids: None,
+            shared_ids: None,
         });
     }
     Ok(scope)
@@ -1478,7 +1553,16 @@ impl RowScope {
                 line = Some(Reach::Below(i));
             }
         }
-        Ok(line)
+        if line.is_some() {
+            return Ok(line);
+        }
+        if let Some(p) = self.person.as_ref().filter(|p| p.shared)
+            && let Some(id) = doc.get("id").and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok())
+            && crate::share::shared_with(tx, p, id).await?
+        {
+            return Ok(Some(Reach::Shared));
+        }
+        Ok(None)
     }
 
     /// Whether the record is within reach (BD-02): as [`RowScope::matches`], and where an owner path
@@ -1562,6 +1646,7 @@ impl RowScope {
             .await?;
             p.below = Some(rows);
         }
+        crate::share::resolve(tx, p).await?;
         // The planner sees the bound arrays' sizes, not a generic plan's guess.
         if self.widens() {
             sqlx::query("set local plan_cache_mode = force_custom_plan").execute(&mut **tx).await?;
@@ -1721,13 +1806,27 @@ impl RowScope {
 
     /// Appends ` and (...)` predicates for table alias `a`.
     pub fn push_sql(&self, qb: &mut QueryBuilder<Postgres>, alias: &str) {
-        match self.grants.as_slice() {
-            [] => {}
-            [one] => {
+        let shared = self.person.as_ref().filter(|p| p.shared && !self.grants.is_empty());
+        match (self.grants.as_slice(), shared) {
+            // The share arm beside the rules' (S9 R2): a flag on the scope, never a grant (an empty grant reaches all).
+            (many, Some(p)) => {
+                qb.push(" and (");
+                for (i, g) in many.iter().enumerate() {
+                    if i > 0 {
+                        qb.push(" or ");
+                    }
+                    self.push_grant(qb, g, alias);
+                }
+                qb.push(" or ");
+                crate::share::push_arm(qb, p, alias);
+                qb.push(")");
+            }
+            ([], None) => {}
+            ([one], None) => {
                 qb.push(" and ");
                 self.push_grant(qb, one, alias);
             }
-            many => {
+            (many, None) => {
                 qb.push(" and (");
                 for (i, g) in many.iter().enumerate() {
                     if i > 0 {
