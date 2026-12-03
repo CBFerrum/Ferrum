@@ -44,6 +44,24 @@ pub struct Step {
     pub action: AutomationAction,
 }
 
+/// What a `call`'s action token is asked for (S14-2, crate::action_token): `capability` a catalog id that changes
+/// something, `input` its fixed inputs as expressions (`id`, the one record, among them), `params` the inputs the answer
+/// may give (`values.x` of an update, `params.x` of an action), `for` the one person (an expression: their id or
+/// address), `days` 1 to 30 (7 unless said).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenAsk {
+    pub capability: String,
+    #[serde(default)]
+    pub input: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<String>,
+    #[serde(rename = "for")]
+    pub for_person: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days: Option<i64>,
+}
+
 /// Whether `copy_lines` adds to the lines there are or replaces them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -118,6 +136,9 @@ pub enum AutomationAction {
         /// Names of `values` that are secret: sent, but kept nowhere once handed over (`messages::Message::secret`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         secret: Vec<String>,
+        /// The in-app body as this notification kind with its default delivery (`messages::Message::notice`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notice: Option<crate::messages::Notice>,
     },
     /// A document from a template (BD-21) for the record, rendered as the workspace holds it, its secret fields left
     /// out; stored on the record in the run's transaction, named by `name` (an expression; else the template's label
@@ -209,6 +230,11 @@ pub enum AutomationAction {
         key: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         queue: bool,
+        /// An action token (S14-2, crate::action_token) for the one person `for` gives: made as the call goes, on a
+        /// connection that takes answers, bound to it and to that person's account there; the call is given `token` and
+        /// `account` (where to send it) as inputs. Never kept: not in a queued call's job, not in what the call gives.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<TokenAsk>,
     },
     /// Adds one line at the end of `table`, a table field of the record, through the record's ordinary save; each
     /// value an expression. Every other line keeps its id and values.
@@ -327,7 +353,9 @@ fn sources(a: &AutomationAction) -> Vec<&str> {
         }
         AutomationAction::ReportDocuments { values, params_from, .. } => values.values().chain(params_from.values()).collect(),
         AutomationAction::Invoke { input, key, .. } => input.values().chain(key.iter()).collect(),
-        AutomationAction::Call { inputs, key, .. } => inputs.values().chain(key.iter()).collect(),
+        AutomationAction::Call { inputs, key, token, .. } => {
+            inputs.values().chain(key.iter()).chain(token.iter().flat_map(|t| t.input.values().chain(std::iter::once(&t.for_person)))).collect()
+        }
         AutomationAction::Link { params, code_to, recipient, until, .. } => {
             params.values().chain(code_to.iter()).chain(recipient.iter()).chain(until.iter()).collect()
         }
@@ -1295,7 +1323,7 @@ pub(crate) async fn execute(
             };
             return Ok(serde_json::json!(crate::messages::send(k, tx, ctx, &m).await?));
         }
-        AutomationAction::Message { template, to, channels, all, values, attachments, secret } => {
+        AutomationAction::Message { template, to, channels, all, values, attachments, secret, notice } => {
             let mut given = Map::new();
             for (name, expr) in values {
                 given.insert(name, eval(&expr)?);
@@ -1319,6 +1347,7 @@ pub(crate) async fn execute(
                 values: given,
                 attachments: files,
                 secret,
+                notice,
             };
             return Ok(serde_json::json!(crate::messages::send(k, tx, ctx, &m).await?));
         }
@@ -1463,20 +1492,55 @@ pub(crate) async fn execute(
                 Err(e) => Err(e),
             };
         }
-        AutomationAction::Call { connection, operation, inputs, key: named, queue } => {
+        AutomationAction::Call { connection, operation, inputs, key: named, queue, token } => {
             let mut values = Map::new();
             for (name, expr) in inputs {
                 values.insert(name, eval(&expr)?);
             }
+            let token = match token {
+                None => None,
+                Some(t) => {
+                    let mut input = Map::new();
+                    for (name, expr) in t.input {
+                        input.insert(name, eval(&expr)?);
+                    }
+                    // `for`: a person of this workspace, by id or by address.
+                    let who = as_text(eval(&t.for_person)?);
+                    let for_user = match who.parse::<Uuid>() {
+                        Ok(id) => id,
+                        Err(_) => sqlx::query_scalar("select id from app_user where tenant_id = $1 and email = $2::citext")
+                            .bind(ctx.tenant)
+                            .bind(&who)
+                            .fetch_optional(&mut **tx)
+                            .await?
+                            .ok_or_else(|| Error::invalid("call: the token's for names no person of this workspace"))?,
+                    };
+                    Some(crate::action_token::TokenRequest {
+                        capability: t.capability,
+                        input,
+                        open_params: t.params,
+                        for_user,
+                        days: t.days.unwrap_or(7),
+                        call_key: key.to_string(),
+                    })
+                }
+            };
             let key = match named {
                 Some(src) => as_text(eval(&src)?),
                 None => key.to_string(),
             };
-            let c = crate::connections::Call { connection, operation, inputs: Value::Object(values), key: Some(key), entity: Some(entity.to_string()), record };
+            let mut c =
+                crate::connections::Call { connection, operation, inputs: Value::Object(values), key: Some(key), entity: Some(entity.to_string()), record };
             if queue {
-                return Ok(serde_json::json!({"queued": crate::connections::queue(tx, ctx, &c).await?}));
+                // The job holds what to ask for, never a token: it is made as the call goes.
+                return Ok(serde_json::json!({"queued": crate::connections::queue_with(tx, ctx, &c, token.as_ref()).await?}));
             }
-            return k.call_connection(ctx, None, &c).await.map_err(|e| crate::pack::about("call", e));
+            // A token goes out with the workspace's own sign-in, addressed to the person's account (S14-review M5).
+            if let Some(t) = &token {
+                k.mint_into(tx, ctx, &mut c, t).await.map_err(|e| crate::pack::about("call", e))?;
+            }
+            // What the service answers may echo the token: what later effects see never holds it.
+            return k.call_connection(ctx, None, &c).await.map(|v| crate::action_token::masked_value(&v)).map_err(|e| crate::pack::about("call", e));
         }
         AutomationAction::AppendLine { table, values } => {
             let id = record.ok_or_else(|| Error::invalid("append_line needs a record"))?;

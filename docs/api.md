@@ -1366,6 +1366,52 @@ and the apps' `shell.search` providers together; a provider answers `GET {endpoi
 `{results: [{title, subtitle?, url, icon?, updated_at?}]}`, each `url` a page of this site the caller
 may open.
 
+## Webhooks a person owns — `/api/webhooks` (S14-1)
+
+What Zapier, Make and n8n subscribe through with a member's key or token ("REST hooks"); the Developers app's Webhooks
+page uses the same routes. Not for an agent's credential, an app's screen, a portal person or a guest.
+
+| Route | In → out | Rules |
+|---|---|---|
+| `GET /api/webhooks/topics` | → `{topics: [{topic, entity, label, subscribable}]}` | each entity the caller reads: `{Entity}.created`, `.updated`, `.deleted`, `.opened` (and `.submitted`, `.cancelled`, `.transitioned` where they apply) and `{Entity}.*`, subscribable; the events packages declare, listed with `subscribable: false` |
+| `POST /api/webhooks` | `{name, url, topics[1..20]}` → `201 {id, secret}` | `https` (plain `http` only where the operator allows private addresses); only subscribable topics (never `*`, `audit.*` or a package's event); 25 active a person, 200 a workspace; the secret is kept in the vault and shown this once |
+| `GET /api/webhooks?all=1` | → `{webhooks: [{id, name, url, topics, is_active, owner, app, created_at, pending, dead}]}` | the caller's own; `all` (administrators) every webhook of the workspace |
+| `DELETE /api/webhooks/{id}` | → `204` | its owner's, or an administrator's; its deliveries and secret go with it |
+| `GET /api/webhooks/{id}/deliveries?status=&limit=` | → `{deliveries: [{id, topic, status, attempts, response_code, last_error, created_at, updated_at}]}` | `status` one of `pending`, `delivered`, `dead`, `skipped`; `limit` at most 200; never a payload |
+| `POST /api/webhooks/{id}/deliveries/{delivery}/replay` | → `204` | a delivered, dead or skipped one, from the first attempt, under the same `X-Ferrum-Delivery`; `409` when its record was erased since or the webhook is off |
+| `GET /api/webhooks/sample?topic=&limit=` | → `{samples: [delivery body]}` | up to 3 of the newest records of the topic's entity the caller reads, each shaped as a delivery; `[]` when none |
+
+**A delivery** is `{entity, id, event, actor, request_id, at, doc}` with the headers every webhook has (`X-Ferrum-Event`,
+`X-Ferrum-Delivery`, `X-Ferrum-Signature`). `doc` is the record **read as the owner when the delivery is sent**, with
+their row scope and field groups; a `deleted` event carries none, and `was` is never sent. The delivery's row keeps
+which record and what happened, never the record. An owner who may not read the record then: the delivery is
+`skipped`, nothing is sent. A deletion is queued only for an owner who could read the record as it was deleted (decided
+in the deleter's transaction) and goes only if they may still read its entity. An owner who can no longer sign in:
+`dead`. A receiver answering `410` turns the webhook off
+and every delivery waiting for it gives up. `/api/openapi.json` describes each topic under `webhooks`.
+
+## Capabilities — `/api/capabilities` (S14-1)
+
+The gate's catalog over REST in every workspace, Studio or not (docs/logic/capabilities.md), as MCP's
+`list_capabilities`, `describe_capability` and `invoke_capability`. An agent's credential reaches these too.
+
+* `GET /api/capabilities?q=&app=&entity=&effect=&limit=&cursor=` → `{capabilities, next_cursor}`: what the caller may
+  use, sorted by id, at most 100 a page.
+* `GET /api/capabilities/{id}` → the capability with its `input` and `output` JSON Schemas.
+* `POST /api/capabilities/{id}/invoke` `{input, version?}`, with `Idempotency-Key` (required when it changes
+  something) → its receipt; the same key and input again answers `repeated: true`; the gate's refusals otherwise.
+
+## Installation-wide callbacks — `POST /api/callbacks/{package}/{name}` (S14-3)
+
+For a service that calls one address whichever workspace it is about (a phone provider's events, a media server's
+webhooks). No session. An app registers what answers it with `HookRegistry::add_callback(package, name,
+Arc<dyn Callback>)` (`crates/kernel/src/hooks.rs`); the `Callback` verifies the call itself (a signature, a token from the
+vault) and acts only in a workspace the call names that has its package (`Kernel::has_package`). Limited per network as
+the connections' inbound address is; a body past the callback's `max_body` (64 KB unless it says, at most 1 MB) is
+`413` before it is read; anything else refused, an unknown package or name and every error of the handler alike, is
+`401 this call was not accepted`, counted (`hooks::callbacks_refused`), its reason logged by kind only. Accepted:
+`{accepted: true}`. Served on every host, the hooks host (`FERRUM_HOOKS_HOST`) among them.
+
 ## Connections
 
 (An older framework, connectors written as code or as plugins, has its own routes under `/api/admin/connectors` and
@@ -1503,6 +1549,47 @@ delivery id named, the same body is taken again once that many seconds have pass
 `sha256(body):{now / repeats_after_secs}`). Operations' templates read `connection.inbound_url`: the inbound address
 (the public address + `/api/connections/inbound/{id}`), with `?{param}={secret}` for a `query` connection, masked as
 every secret value is in the call log and captures.
+
+**Answers from chat** (S14-2, [BD-95](builder/decisions.md#bd-95-answers-from-chat-action-tokens)) are **built and
+off**: saving a connection that takes answers, making a token and taking an answer are each refused ("answers from chat
+are not available in this build") unless the kernel turns them on, which only the test kit does. Why: the automation's
+author still picks the operation and destination of the call that carries a token, so the token can go where an
+administrator who knows the signing secret reads it, and editing `operations` resets nothing. S14-2b (a declared send,
+`act.send`, its destination the platform's; `operations` in the reset list; an identity-only sign-in for members' links)
+turns them on. What follows is what is built. A signature may
+say what is signed, `base` (a template of `{timestamp}` and `{body}`, the body exactly once; Slack's
+`"v0:{timestamp}:{body}"`; default `{timestamp}.{body}` with a timestamp, `{body}` without). `inbound.json_in` names a
+form field whose value is the JSON payload (Slack's `payload`), read once the call is verified; one that is not JSON is
+refused as an unsigned call is. `inbound.act` (in place of `map` and `handler`) runs one operation as the person who
+answered: `{token_at, who_at, accounts, params?}`, pointers to the **action token** the answer carries and to the
+provider's id of who answered, the name of a connection each person signs in to with their own account (`auth.owner:
+person`, whose sign-ins say whose an account is), and `{input: pointer}` for what the answer gives. The job that
+processes the call takes the token's one use first; maps who answered through their own sign-in; refuses anyone but
+the token's person; then runs the token's capability as them, with their rights then, through the gate under the key
+`chat:{token}`. Any refusal (used, expired, unknown, another account, another connection, not connected, no right) marks
+the call `failed` with why and gives the use back. The token is never kept: the call is stored with its SHA-256 in its place.
+
+**Action tokens** (`crates/kernel/src/action_token.rs`): `fat_` and 43 characters, made only by the platform as it sends
+a message to one person: an automation's `call` to a connection that takes answers (`inbound.act`) with `"token":
+{"capability": ID, "input": {name: CEL}, "params"?: [names], "for": CEL, "days"?: 1-30}`. The person (`for`: an id or
+address of the workspace) must have linked their own account to that same connection themselves (a connection that
+takes answers has `auth: {type: oauth, owner: workspace}`, connected by an administrator, and `act.accounts` naming itself;
+another connection is refused when it is saved, when a token is made and when an answer comes; a member's link keeps
+their account's id and never a token of theirs); the message goes with the workspace's own sign-in, addressed to that
+account; the token is bound to that connection and that account, and the call is given `token` and `account` (where to send it) as inputs. No other way
+makes one: not on request, not for someone else. A queued call's job keeps only what to ask for and makes the token as
+the call goes. The capability is one of the workspace's that changes something; `input.id` names the one record;
+`params` are the inputs the answer may give (`values.x` in an update's input, `params.x` in an action's), none fixed and
+none an id. Used once, at most 30 days (7 unless said); kept as a digest, deleted once expired; masked by its shape in
+connections' logs, captures and what a call gives back; a call sent again (a queued call's retry) makes a new token and
+the one before it is dead, so one call has one live token. An answer is taken only on the connection the token went out
+on, signed with a timestamp, from the account it was sent to, which must still be that one person's own sign-in to that
+connection, made by them; it runs in
+the workspace's own transaction as that person, its audit line's request id `chat:{connection}:{delivery}` and its
+events' `origin` `chat:{connection}`. Changing such a connection's hosts or address, how answers are verified, its secrets
+or its provider uses up every live token and removes every member's link in the same transaction: members link again.
+What remains trusted: an administrator who changes the connection and then gets a member to link their account again can
+answer as that member; the change is on the administration trail and every answer names the connection on its audit line.
 
 **Pulling**: `"pulls": [{"name": "orders", "operation": "list_orders", "every_minutes": 15, "items_at": "/data",
 "cursor": "token", "next_at": "/next", "cursor_input": "cursor", "max_pages": 5, "map": {…}}]` (`cursor: "time"` gives
@@ -1856,7 +1943,7 @@ it delivers into the log only. Two worked examples, with placeholder addresses:
    "headers": {"Authorization": "Bearer {{ secret.key }}"}, "from": "Acme", "id_at": "/message_id", "error_at": "/error",
    "inbound": {"auth": "token", "secret": "hook", "id_at": "/message_id", "status_at": "/status",
      "statuses": {"DELIVRD": "delivered", "UNDELIV": "failed", "REJECTD": "failed"}, "from_at": "/from", "text_at": "/text",
-     "stop": ["STOP", "UNSUBSCRIBE"], "start": ["START"]}}}
+     "reply_id_at": "/message_id", "stop": ["STOP", "UNSUBSCRIBE"], "start": ["START"]}}}
 ```
 
 ```json
@@ -1867,7 +1954,7 @@ it delivers into the log only. Two worked examples, with placeholder addresses:
    "id_at": "/messages/0/id", "error_at": "/error/message",
    "inbound": {"auth": "hmac", "header": "X-Signature", "secret": "hook", "id_at": "/status/id", "status_at": "/status/state",
      "statuses": {"sent": "sent", "delivered": "delivered", "read": "delivered", "failed": "failed"},
-     "from_at": "/message/from", "text_at": "/message/text", "stop": ["STOP"], "start": ["START"]}}}
+     "from_at": "/message/from", "text_at": "/message/text", "reply_id_at": "/message/id", "stop": ["STOP"], "start": ["START"]}}}
 ```
 
 **Delivery reports and replies**: `POST /api/messages/inbound/{channel}` (no session; the address the channel listing
@@ -1877,10 +1964,50 @@ or a form. A report (`status_at` present, the status mapped by `statuses`, and t
 provider's id at `id_at`) moves the send forward only (`sent`, then `delivered`; `failed` is final); one naming the
 send by `send_at` is applied even before the provider's answer is recorded, and adds the provider's id. `true` at
 `simulated_at` marks the send simulated (never taken back; the message log shows `simulated`). A reply (`from_at`,
-`text_at`) with a `stop` or `start` word records the number's choice for that channel (source "a reply to a message",
-or "a simulated reply" when `simulated_at` says so), once: the same body sent again is refused as an unsigned call is, so a captured reply
-cannot undo a later choice. Unknown, unsigned or wrongly signed calls are refused (404, 401) and counted (the channel's
-`refused`).
+`text_at`) is kept beside the sends (S2-P1, BD-94): a row of the message log with `direction` `in` and state `received`,
+its sender's number in international form (`from_prefix` taken off; `from_plus` for a provider writing it without the
+`+`), its words (none for a picture), filed on the record of the latest send to that number on that channel kind in
+the last 30 days (else unfiled). It is kept once by the provider's id at `reply_id_at` (a retry, or a call captured
+and sent again, is a duplicate and changes nothing), and its consent word applied in the order replies arrive; a
+channel with `stop` or `start` words must give `reply_id_at` (refused when saved otherwise); a stop word is honoured
+with or without an id, a start word only with one. Without an id, the same item is a repeat only of the number's latest reply within 60 minutes. A
+STOP skips the promotional sends and replies still waiting for that number (not one a delivery has claimed, whose
+provider call may be in flight), and delivery asks the opt-out and required consent again. A claim older than 15
+minutes (an attempt that died mid-call) fails the send, outcome unknown; it is never sent again on its own. A `stop` or `start` word records the
+number's choice for that channel (source "a reply to a message", or "a simulated reply"). Each reply kept commits the
+event `ferrum.message.received` (`entity`, `record_id` when filed; payload `{send, channel, thread, sent_by,
+simulated}`, never a number or words); an app's sink reads it with `Kernel::received_message` and files an unfiled one
+with `Kernel::file_message`. `reports_at` and `replies_at` point at arrays of items (one call, many reports and
+replies), the other pointers read in each item; a status `statuses` does not map is not a report. At most 1 MB and
+100 items (413), all applied in one transaction or none. Answers `{reports, replies, duplicates}`. Unknown, unsigned
+or wrongly signed calls are refused (404, 401) and counted (the channel's `refused`).
+
+`GET /api/messages/inbound/{channel}` answers a provider's check (`inbound.handshake`: `{token, challenge, secret,
+expect}`, Meta's `hub.verify_token`, `hub.challenge`, `hub.mode=subscribe`) with the challenge as text, else 404,
+counted. Requests may use the `b64` filter (`Authorization: Basic {{ (secret.sid ~ ':' ~ secret.token) | b64 }}`) and
+`{{ inbound }}`, the channel's public address; a form field that renders empty is not sent. A description's `price`
+(`{each, currency}`) estimates each send (`units`: a text's segments, a chat template 1, free chat text 0); `cost_at`
+and `currency_at` in the answer, or in a report, replace it with the provider's charge; a send that fails without a
+charge drops its estimate. `GET /api/admin/messages/costs?from=&to=` sums sent, delivered and failed sends by channel,
+currency and source. The `messages` setting's
+`consent_required` (`text`, `chat`) makes a promotional message there need a recorded consent; apps record one with
+`Kernel::record_message_consent`. A message's `notice` (`{kind, default}`, also on the `message` effect) sends its
+in-app body as that notification kind with that default delivery (`push` for a page).
+
+**Channels packages offer** (S2-P2): a package's `message_channels:` (`{kind, name, label, description}`, never a
+secret) are listed by `GET /api/admin/messages/channels/offered` (those not taken) and taken by `POST
+/api/admin/messages/channels/offered/{package}/{name}` (administrators; installed turned off, without secrets; a wrong
+description refused then).
+
+**Sending through the gate** (S2-P3): the capability `ferrum.message` `{template, entity?, record?, to: [address,
+number or {email, phone, user, language, time_zone}] (1-50), channels?, all?, values? (texts)}`, with a key, answers
+`{sends: [{id, channel, state, reason?}]}`. With a record: someone who reads it and may change it (no one outside),
+sending a template about that record's entity or `core.reply` (a template about no record is an administrator's);
+without: an administrator. Template `core.reply` (`values.text`, a person's own words) needs a record and goes only to
+a number that wrote in on it or is one of its phone fields, and not after that number's stop. One sender sends at
+most 100 messages an hour this way (429; with `all`, one per channel tried); a caller who is no person, the system, is
+not counted (apps cannot declare `ferrum.*` in `uses`, so none calls it through `call_tx`). Each send
+records `sent_by`, the caller.
 
 ## Documents
 

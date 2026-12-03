@@ -7,6 +7,7 @@
 pub mod access;
 pub mod account;
 pub mod action_link;
+pub mod action_token;
 pub mod actions;
 pub mod agent;
 pub mod approvals;
@@ -102,6 +103,7 @@ pub mod upkeep;
 pub mod value;
 pub mod vault;
 pub mod views;
+pub mod webhooks;
 pub mod webpush;
 pub mod window;
 pub mod workspace_move;
@@ -372,6 +374,8 @@ pub struct Kernel {
     pub(crate) background: tokio::sync::Semaphore,
     /// The event sinks at work on this replica, and their share of those turns (outbox.rs).
     pub(crate) sinks: outbox::Sinks,
+    /// Answers from chat (S14-2), off unless the test kit turns them on (crate::action_token).
+    pub(crate) chat_answers: std::sync::atomic::AtomicBool,
     /// Agents shut out of this kernel as a build without them shuts them out (crate::agent::Kernel::close_agents).
     pub(crate) agents_closed: std::sync::atomic::AtomicBool,
 }
@@ -557,6 +561,7 @@ impl Kernel {
             marker: Default::default(),
             background,
             sinks: Default::default(),
+            chat_answers: Default::default(),
             agents_closed: Default::default(),
         });
         kernel.notice_restore().await?;
@@ -644,6 +649,7 @@ impl Kernel {
         step("removing ended role grants", self.expire_roles().await);
         step("starting backfills", self.start_backfills().await.map(|n| n as u64));
         step("telling administrators of narrowed field groups", self.tell_of_narrowed_groups().await);
+        step("settling message deliveries that stopped mid-call", self.settle_stalled_messages().await);
         step("the vault's upkeep", vault::upkeep(self).await.map(|_| 0));
         step("queueing rescans of stored files", self.queue_rescans().await);
         let purged = step("purging events", self.purge_old_events(self.settings.event_retention_days).await)
