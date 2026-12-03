@@ -2146,6 +2146,10 @@ impl Kernel {
         let more = i32::try_from(more).unwrap_or(i32::MAX);
         let calls = self.db.count_hits(&format!("agent|{}|{}", ctx.tenant, a.id), Duration::from_secs(60), more).await?;
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        // Its owner's agents together too, as each request counts (re-read): only what its own limit lets through.
+        let owners = settings(&mut tx, ctx.tenant).await?.caps.owner_calls_per_minute;
+        let owner_over = calls <= i64::from(a.limits.calls_per_minute)
+            && self.db.count_hits(&format!("agent-owner|{}|{}", ctx.tenant, a.owner), Duration::from_secs(60), more).await? > i64::from(owners);
         sqlx::query(
             "insert into agent_day (tenant_id, agent_id, day, calls) values ($1, $2, $3, $4) \
              on conflict (tenant_id, agent_id, day) do update set calls = agent_day.calls + excluded.calls",
@@ -2157,7 +2161,7 @@ impl Kernel {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        if calls > i64::from(a.limits.calls_per_minute) {
+        if calls > i64::from(a.limits.calls_per_minute) || owner_over {
             return Err(Error::TooManyRequests("this agent made too many calls this minute (a poll that waits and a batch's steps count as calls)".into()));
         }
         Ok(())

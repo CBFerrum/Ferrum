@@ -1558,3 +1558,17 @@ fn bulk_changes_are_not_for_agents() {
             .expect("a person's");
     });
 }
+
+/// Re-read (low): a batch's steps count toward its owner's agents' calls a minute together, not only the agent's own.
+#[test]
+fn a_batch_counts_toward_its_owners_calls_a_minute() {
+    run(async {
+        let g = gate("gate-owner-calls", json!({}), json!({})).await;
+        let caps = obj(json!({"agents": {"enabled": true, "caps": {"owner_calls_per_minute": 3}}}));
+        g.k().update_tenant_settings(&g.admin, &caps).await.expect("an owner's agents: 3 calls a minute");
+        let steps: Vec<(String, Value)> = (0..5).map(|n| ("gatetest.gate_note.create".to_string(), json!({"values": {"body": format!("b{n}")}}))).collect();
+        refused(g.k().invoke_batch(&g.actx, "owner-calls-1", &steps, false).await, "too many requests", "too many calls");
+        let made: i64 = g.scalar("select count(*) from e_gate_note where tenant_id = $1").await;
+        assert_eq!(made, 0, "refused before it ran (guard: batch-counts-owner)");
+    });
+}
