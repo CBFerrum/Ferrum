@@ -695,29 +695,27 @@ impl Kernel {
 
     async fn agent_request_tx(&self, ctx: &Ctx, id: Uuid) -> Result<Value> {
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
-        let row: Option<Value> = sqlx::query_scalar(
-            "select jsonb_build_object('id', r.id, 'status', r.status, 'agent', jsonb_build_object('id', a.id, 'name', a.name), \
-               'owner', r.owner_id, 'capability', r.capability, 'version', r.version, 'classes', r.classes, \
-               'amount', case when r.amount is null then null else jsonb_build_object('value', r.amount::text, 'currency', r.currency) end, \
-               'record', case when r.record_id is null then null else jsonb_build_object('entity', r.record_entity, 'id', r.record_id) end, \
-               'input', case when r.input_gone then null else r.input end, 'reason', r.reason, 'approver_role', r.approver_role, \
-               'runs_as', case when 'decides' = any(r.classes) then 'approver' else 'agent' end, 'spent', r.spent::text, \
-               'created_at', r.created_at, 'expires_at', r.expires_at, 'decided_by', r.decided_by, 'on_behalf_of', r.on_behalf_of, \
-               'comment', r.comment, 'failure', r.failure, 'result', case when r.result_id is null then null else \
-               jsonb_build_object('entity', r.result_entity, 'id', r.result_id) end, 'digest', r.digest) \
-             from agent_request r join agent a on a.tenant_id = r.tenant_id and a.id = r.agent_id where r.tenant_id = $1 and r.id = $2",
-        )
-        .bind(ctx.tenant)
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let row: Option<Value> =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select {VIEW} from agent_request r {VIEW_JOINS} where r.tenant_id = $1 and r.id = $2")))
+                .bind(ctx.tenant)
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
         let mut row = row.ok_or_else(|| Error::NotFound("agent request".into()))?;
-        let owner: Option<Uuid> = row["owner"].as_str().and_then(|s| s.parse().ok());
+        let owner: Option<Uuid> = row["owner"]["id"].as_str().and_then(|s| s.parse().ok());
         let agent: Option<Uuid> = row["agent"]["id"].as_str().and_then(|s| s.parse().ok());
         let role = row["approver_role"].as_str().map(str::to_string);
         let approvers = approvers(&mut tx, ctx.tenant, owner.unwrap_or_default(), role.as_deref()).await?;
         let stands = crate::approvals::standing_for(&mut tx, ctx).await?;
+        let named: Vec<Value> = sqlx::query_scalar(
+            "select jsonb_build_object('id', id, 'name', coalesce(full_name, email)) from app_user where tenant_id = $1 and id = any($2) order by full_name",
+        )
+        .bind(ctx.tenant)
+        .bind(&approvers)
+        .fetch_all(&mut *tx)
+        .await?;
         tx.commit().await?;
+        // Who reads it (2.5): its approvers and their stand-ins, its owner, administrators; an agent its own only.
         let mine = match &ctx.agent {
             Some(a) => Some(a.id) == agent,
             None => ctx.is_admin || Some(ctx.user) == owner || approvers.contains(&ctx.user) || stands.iter().any(|p| approvers.contains(p)),
@@ -725,15 +723,160 @@ impl Kernel {
         if !mine {
             return Err(Error::NotFound("agent request".into()));
         }
-        // The input as the reader may read it: a record's values masked by their field rights (2.9.1).
-        if let (Some(entity), Some(values)) =
-            (row["record"]["entity"].as_str().map(str::to_string), row["input"].get("values").and_then(Value::as_object).cloned())
-            && let Ok(ent) = self.entity(ctx, &entity)
-        {
-            row["input"]["values"] = Value::Object(self.mask(ctx, &ent, values));
+        // The input as the reader may read it: the values of the record's entity (or the entity a create makes) masked by
+        // the reader's field rights (2.9.1).
+        let capability = row["capability"]["id"].as_str().unwrap_or_default().to_string();
+        let entity = row["record"]["entity"].as_str().map(str::to_string).or_else(|| cap_entity(&capability, ctx));
+        if let (Some(entity), Some(values)) = (entity, row["input"].get("values").and_then(Value::as_object).cloned()) {
+            row["input"]["values"] = match self.entity(ctx, &entity) {
+                Ok(ent) => Value::Object(self.mask(ctx, &ent, values)),
+                Err(_) => json!({}),
+            };
         }
-        row["approvers"] = json!(approvers);
+        row["capability"]["label"] = json!(self.capability(ctx, &capability).map(|c| c.label).unwrap_or(capability));
+        row["approvers"] = json!(named);
         Ok(row)
+    }
+
+    /// Agent requests `ctx` may read (2.5, 2.11), newest first, at most `limit` (1 to 200): an agent its own; a person
+    /// those `whose` says: `decide` (theirs to decide, or of whom they stand in for), `owned` (their agents'), `all`
+    /// (administrators only). Of `status` and `agent` where given.
+    pub async fn agent_requests(&self, ctx: &Ctx, status: Option<&str>, agent: Option<Uuid>, whose: Option<&str>, limit: u32) -> Result<Vec<Value>> {
+        if !(1..=200).contains(&limit) {
+            return Err(Error::field("limit", "1 to 200"));
+        }
+        if let Some(s) = status
+            && !["pending", "done", "failed", "rejected", "expired", "cancelled"].contains(&s)
+        {
+            return Err(Error::field("status", "pending, done, failed, rejected, expired or cancelled"));
+        }
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let people: Vec<Uuid> = std::iter::once(ctx.user).chain(crate::approvals::standing_for(&mut tx, ctx).await?).collect();
+        // Whose: an agent's own, whatever it asks; a person's as `whose` says.
+        let (which, own) = match (&ctx.agent, whose.unwrap_or("decide")) {
+            (Some(a), _) => ("r.agent_id = $5", Some(a.id)),
+            (None, "decide") => (
+                "((r.approver_role is null and r.owner_id = any($4)) or (r.approver_role is not null and exists (select 1 from user_role ur \
+                   join app_user u on u.tenant_id = ur.tenant_id and u.id = ur.user_id where ur.tenant_id = r.tenant_id and ur.role = r.approver_role \
+                   and ur.user_id = any($4) and ur.user_id <> r.owner_id and u.is_active)))",
+                None,
+            ),
+            (None, "owned") => ("r.owner_id = $6", None),
+            (None, "all") if ctx.is_admin => ("true", None),
+            (None, "all") => return Err(Error::Forbidden("every agent's requests are an administrator's to list".into())),
+            (None, _) => return Err(Error::field("for", "decide, owned or all")),
+        };
+        let rows: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select {VIEW} from agent_request r {VIEW_JOINS} where r.tenant_id = $1 and ($2::text is null or r.status = $2) \
+             and ($3::uuid is null or r.agent_id = $3) and {which} order by r.created_at desc limit $7"
+        )))
+        .bind(ctx.tenant)
+        .bind(status)
+        .bind(agent)
+        .bind(&people)
+        .bind(own)
+        .bind(ctx.user)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(rows
+            .into_iter()
+            .map(|mut r| {
+                let id = r["capability"]["id"].as_str().unwrap_or_default().to_string();
+                r["capability"]["label"] = json!(self.capability(ctx, &id).map(|c| c.label).unwrap_or(id));
+                // A list names what is asked; the input is read on the request itself, masked for its reader.
+                r.as_object_mut().map(|o| o.remove("input"));
+                r
+            })
+            .collect())
+    }
+
+    /// An administrator at a screen takes over approved request `id` whose approver is no longer an active member (2.5,
+    /// C:U8): they become its approver of record, so its held work goes on. 409 while its approver is active.
+    pub async fn take_over_agent_request(&self, ctx: &Ctx, id: Uuid, comment: &str) -> Result<Value> {
+        ctx.person_only("taking over an agent's request")?;
+        if !ctx.is_admin {
+            return Err(Error::Forbidden("an administrator takes over an agent's approved work".into()));
+        }
+        let comment = comment.trim();
+        if comment.is_empty() {
+            return Err(Error::field("comment", "say why you take it over"));
+        }
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let row: Option<(String, Option<Uuid>, Option<bool>)> = sqlx::query_as(
+            "select r.status, r.decided_by, (select u.is_active and u.kind = 'member' from app_user u where u.tenant_id = r.tenant_id and u.id = r.decided_by) \
+             from agent_request r where r.tenant_id = $1 and r.id = $2 for update",
+        )
+        .bind(ctx.tenant)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (status, was, active) = row.ok_or_else(|| Error::NotFound("agent request".into()))?;
+        if status != "done" {
+            return Err(Error::Conflict(format!("this request is {status}: only approved work is taken over")));
+        }
+        if active == Some(true) {
+            return Err(Error::Conflict("its approver is an active member: the work is theirs".into()));
+        }
+        sqlx::query("update agent_request set decided_by = $3 where tenant_id = $1 and id = $2")
+            .bind(ctx.tenant)
+            .bind(id)
+            .bind(ctx.user)
+            .execute(&mut *tx)
+            .await?;
+        // What it left waiting and the stop rule held goes on at its sender's next restore.
+        crate::agent::release_request(&mut tx, &ctx.schema, ctx.tenant, id).await?;
+        let line = json!({"from": was, "comment": comment.chars().take(2000).collect::<String>()});
+        crate::audit::record_admin(&mut tx, ctx, "AgentRequest", id, "taken_over", None, line).await?;
+        tx.commit().await?;
+        self.agent_request_tx(ctx, id).await
+    }
+
+    /// Ends the approved work of revoked agent `agent` (2.5, C:U8), at a screen, by its owner or an administrator: its done
+    /// requests' work marked ended with `reason`, so every job, event, delivery and process run of theirs ends at its
+    /// stop rule, saying why; the waiting records they left ended now. A second call ends nothing more.
+    pub async fn end_approved_work(&self, ctx: &Ctx, agent: Uuid, reason: &str) -> Result<Value> {
+        ctx.person_only("ending an agent's approved work")?;
+        let reason: String = reason.trim().chars().take(500).collect();
+        if reason.is_empty() {
+            return Err(Error::field("reason", "say why its approved work ends"));
+        }
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let state: Option<String> = sqlx::query_scalar("select state from agent where tenant_id = $1 and id = $2 and (owner_id = $3 or $4) for update")
+            .bind(ctx.tenant)
+            .bind(agent)
+            .bind(ctx.user)
+            .bind(ctx.is_admin)
+            .fetch_optional(&mut *tx)
+            .await?;
+        match state.as_deref() {
+            None => return Err(Error::NotFound("agent".into())),
+            Some("revoked") => {}
+            Some(_) => return Err(Error::Conflict("revoke the agent first: its approved work is ended only once it is revoked".into())),
+        }
+        let requests: Vec<Uuid> = sqlx::query_scalar(
+            "update agent_request set work_ended_at = now(), work_ended_why = $3 where tenant_id = $1 and agent_id = $2 and status = 'done' \
+             and work_ended_at is null returning id",
+        )
+        .bind(ctx.tenant)
+        .bind(agent)
+        .bind(&reason)
+        .fetch_all(&mut *tx)
+        .await?;
+        let records = crate::agent::end_waiting(&mut tx, ctx, agent, &format!("its approved work was ended: {reason}"), true).await?;
+        crate::audit::record_admin(
+            &mut tx,
+            ctx,
+            "Agent",
+            agent,
+            "end_approved_work",
+            None,
+            json!({"reason": reason, "requests": requests, "records": records}),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(json!({"agent": agent, "requests": requests, "records": records, "reason": reason}))
     }
 
     /// Cancels agent request `id` while it waits: the agent (its own), its owner or an administrator.
@@ -782,6 +925,29 @@ impl Kernel {
         Ok(n)
     }
 }
+
+/// An agent request as its readers see it (2.11), as one JSON object of `r` (and [`VIEW_JOINS`]): who asked for whom,
+/// what, why, until when, who decided; `approver_gone` when approved work's approver is no longer an active member (an
+/// administrator may then take it over); `work_ended` when its approved work was ended. The label and the approvers'
+/// names are added by the reader's code.
+const VIEW: &str = "jsonb_build_object('id', r.id, 'status', r.status, 'agent', jsonb_build_object('id', a.id, 'name', a.name), \
+   'owner', jsonb_build_object('id', o.id, 'name', coalesce(o.full_name, o.email)), \
+   'capability', jsonb_build_object('id', r.capability, 'version', r.version), 'classes', r.classes, \
+   'amount', case when r.amount is null then null else jsonb_build_object('value', r.amount::text, 'currency', r.currency) end, \
+   'record', case when r.record_id is null then null else jsonb_build_object('entity', r.record_entity, 'id', r.record_id) end, \
+   'input', case when r.input_gone then null else r.input end, 'reason', r.reason, 'approver_role', r.approver_role, \
+   'runs_as', case when 'decides' = any(r.classes) then 'approver' else 'agent' end, 'same_as', '[]'::jsonb, 'spent', r.spent::text, \
+   'created_at', r.created_at, 'expires_at', r.expires_at, \
+   'decided_by', case when r.decided_by is null then null else jsonb_build_object('id', d.id, 'name', coalesce(d.full_name, d.email)) end, \
+   'on_behalf_of', r.on_behalf_of, 'comment', r.comment, 'failure', r.failure, \
+   'approver_gone', r.status = 'done' and not coalesce(d.is_active and d.kind = 'member', false), \
+   'work_ended', case when r.work_ended_at is null then null else jsonb_build_object('at', r.work_ended_at, 'why', r.work_ended_why) end, \
+   'result', case when r.result_id is null then null else jsonb_build_object('entity', r.result_entity, 'id', r.result_id) end, 'digest', r.digest)";
+
+/// The rows [`VIEW`] reads beside the request: its agent, owner and approver of record.
+const VIEW_JOINS: &str = "join agent a on a.tenant_id = r.tenant_id and a.id = r.agent_id \
+   join app_user o on o.tenant_id = r.tenant_id and o.id = r.owner_id \
+   left join app_user d on d.tenant_id = r.tenant_id and d.id = r.decided_by";
 
 /// The entity a capability id names (`{package}.{entity}.…`), where the workspace has it.
 fn cap_entity(id: &str, ctx: &Ctx) -> Option<String> {

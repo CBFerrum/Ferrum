@@ -618,6 +618,11 @@ impl HookRegistry {
     }
 
     /// The app that owns `package`, when one claimed it ([`HookRegistry::own`]).
+    /// The job kinds handlers are registered for (what readiness asks of each, AG-10).
+    pub fn job_kinds(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.job_handlers.keys().copied()
+    }
+
     pub fn package_owner(&self, package: &str) -> Option<&str> {
         self.package_owners.get(package).map(String::as_str)
     }

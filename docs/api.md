@@ -2412,8 +2412,8 @@ these). Off unless the server has `FERRUM_ASSISTANT_API_KEY`.
 ## Agents — `/api/agents`
 
 An agent is a record one member owns; every request it makes is its owner's as they stand now, narrowed by its grants:
-never more than its owner, never an administrator. Agents do not sign in yet (the build refuses every agent credential
-until their checks have landed); their records, keys and settings are managed here. Every change is a person's at a
+never more than its owner, never an administrator. Agents work where the workspace's `agents` setting turns them on (off
+by default); their records, keys and settings are managed here. Every change is a person's at a
 screen: the browser's session, never a key or a token (the owner's own included) → `403` with `"error": "at_screen"`. An
 administrator sees and manages every agent; anyone else their own (another's answers `404`).
 
@@ -2443,6 +2443,39 @@ administrator sees and manages every agent; anyone else their own (another's ans
 * `GET /api/agents/{id}/usage?days=30` (1 to 400) → `{"days": [{day, calls, refused, asked, upload_bytes}]}`, newest first.
 * `GET /api/agents/{id}/activity?before=&limit=50` (1 to 200) → `{"items": [{kind: "audit", at, action, by, details}],
   "next_before"}`, newest first.
+* `POST /api/agents/{id}/end-approved-work {reason}` → `{agent, requests: [ids], records, reason}`: a revoked agent's
+  approved work ended (its owner or an administrator, at a screen; `409` while the agent is not revoked). Every job,
+  event, delivery and process run of those requests ends when it next runs, saying why; the waiting records they left
+  end now. A second call ends nothing more.
+* `GET /api/agents/readiness` (administrators) → `[{app, unclassified_operations, undeclared: {entities, actions, sinks,
+  job_kinds, tables}, follows}]`: per installed package, what it has not declared for agents and what follows (agents'
+  changes to its records need a person until it does).
+
+### Agents' requests — `/api/agent-requests`
+
+A change an agent may not make alone waits here for a person (its receipt says `request: {id, status: "pending", reason,
+expires_at}`). Its approvers are its owner, or the holders of its approver role but the owner; their stand-ins decide too.
+
+* `GET /api/agent-requests?status=&agent=&for=decide|owned|all&limit=50` → `{"requests": [...]}` (each as below, without
+  `input`), newest first: `decide` (the default) those the caller decides, `owned` their agents', `all` an
+  administrator's. An agent's key lists nothing here (it reads its own one by one, or with MCP `get_request`).
+* `GET /api/agent-requests/{id}` → `{id, status, agent: {id, name}, owner: {id, name}, capability: {id, label, version},
+  classes, amount: {value, currency}|null, record: {entity, id}|null, input (its values masked by the reader's fields),
+  reason, approvers: [{id, name}], runs_as: "agent"|"approver", spent, created_at, expires_at, decided_by: {id, name}|null,
+  comment, failure, result, approver_gone, work_ended: {at, why}|null, digest}`, to its approvers and their stand-ins, its
+  owner, administrators and the agent itself; anyone else `404`. `approver_gone`: approved work whose approver is no longer
+  an active member (it waits until an administrator takes it over).
+* `POST /api/agent-requests/{id}/decide {approve, shown, comment?}` → the request now: rejected (a comment needed), or run
+  in the deciding transaction (`done`, or `failed` saying why). A person at a screen only: any key, the owner's own
+  included → `403 at_screen`; `shown` (the `digest` the page showed) differing, or the request already decided → `409`.
+* `POST /api/agent-requests/{id}/take-over {comment}` → the request, the administrator its approver of record (an
+  administrator at a screen; `409` while its approver is an active member): its held work goes on.
+* `POST /api/agent-requests/{id}/cancel` → the request `cancelled` (the agent its own, its owner, an administrator; `409`
+  when it no longer waits).
+
+`GET /api/work` lists agents' requests the caller decides under "Waiting for your approval" (kind `agent_request`, url
+`/agent-requests/{id}`); `GET /api/approvals` adds them as `agent_requests`. The meta index says `agents: {open,
+members_may_create}`.
 
 The workspace's `agents` setting (`PUT /api/admin/settings {"agents": …}`, an administrator at a screen):
 `{"enabled": true, "members_may_create": true, "classes": {"transactional": "allowed", …: "needs_person"},

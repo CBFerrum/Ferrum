@@ -773,14 +773,21 @@ pub(crate) async fn stop_rule(tx: &mut Tx, tenant: Uuid, agent: Uuid, frozen: &s
         // Approved work: the approver's decision, not the agent's state (C:U8). Held while agents are off or its approver
         // of record is no longer an active member (until an administrator takes it over); ended when its work was ended or
         // a class of it is forbidden now.
-        let found: Option<(String, Vec<String>, Option<Uuid>, Option<bool>)> = sqlx::query_as(
-            "select r.status, r.classes, r.decided_by, (select u.is_active and u.kind = 'member' from app_user u where u.tenant_id = r.tenant_id and u.id = r.decided_by)              from agent_request r where r.tenant_id = $1 and r.id = $2",
+        type Found = (String, Vec<String>, Option<Uuid>, Option<bool>, Option<String>);
+        let found: Option<Found> = sqlx::query_as(
+            "select r.status, r.classes, r.decided_by, (select u.is_active and u.kind = 'member' from app_user u where u.tenant_id = r.tenant_id and u.id = r.decided_by), \
+                    case when r.work_ended_at is not null then coalesce(r.work_ended_why, '') end \
+             from agent_request r where r.tenant_id = $1 and r.id = $2",
         )
         .bind(tenant)
         .bind(request)
         .fetch_optional(&mut **tx)
         .await?;
-        let Some((status, classes, approver, active)) = found else { return Ok(Stop::End("its request is gone".into())) };
+        let Some((status, classes, approver, active, ended)) = found else { return Ok(Stop::End("its request is gone".into())) };
+        // Its work ended by a person (end-approved-work, AG-10): ended whatever else holds, saying why.
+        if let Some(why) = ended {
+            return Ok(Stop::End(format!("its approved work was ended: {why}")));
+        }
         let ws = settings(tx, tenant).await?;
         if !ws.enabled {
             return Ok(Stop::Wait("waiting: agents are off in this workspace".into()));
@@ -867,6 +874,27 @@ pub(crate) async fn release_held(tx: &mut Tx, schema: &ferrum_meta::Schema, tena
         )))
         .bind(tenant)
         .bind(agent)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+    }
+    sqlx::query("select set_config('ferrum.agent_hold', '', true)").execute(&mut **tx).await?;
+    Ok(n)
+}
+
+/// The held waiting records approved request `request`'s run left released, in `tx` (AG-10 take-over): their senders'
+/// next restore lets them go under the approver who took it over.
+pub(crate) async fn release_request(tx: &mut Tx, schema: &ferrum_meta::Schema, tenant: Uuid, request: Uuid) -> Result<u64> {
+    sqlx::query("select set_config('ferrum.agent_hold', 'on', true)").execute(&mut **tx).await?;
+    let mut n = 0;
+    for ent in crate::ddl::managed(schema).into_iter().filter(|e| ferrum_meta::agents::sends_of(&e.def).is_some()) {
+        n += sqlx::query(AssertSqlSafe(format!(
+            "/* ferrum:write */ update {} set agent_stamp = jsonb_set(agent_stamp, '{{held}}', 'false') where tenant_id = $1 \
+             and coalesce((agent_stamp ->> 'held')::boolean, false) and split_part(agent_stamp ->> 'run', ';', 3) = $2::text",
+            crate::ddl::q(&ent.table)
+        )))
+        .bind(tenant)
+        .bind(request)
         .execute(&mut **tx)
         .await?
         .rows_affected();
@@ -1535,6 +1563,87 @@ impl Kernel {
         }
         let may_make = member == Some(("member".into(), true)) && (ctx.is_admin || ws.members_may_create);
         Ok(Offer::Open { agents: bound, may_make })
+    }
+
+    /// The meta index's `agents` (AG-3a, AG-11): whether agents may connect here now, and whether members make their own.
+    pub async fn agents_index(&self, tenant: Uuid) -> Result<Value> {
+        let mut tx = self.db.tenant_tx(tenant).await?;
+        let ws = settings(&mut tx, tenant).await?;
+        tx.commit().await?;
+        Ok(json!({"open": self.agents_admitted().is_ok() && ws.enabled, "members_may_create": ws.members_may_create}))
+    }
+
+    /// What each installed package has not declared for agents, and what follows (2.11 `readiness`, C:T7): entities
+    /// without a complete `agent` block, actions without `contract.agent`, its app's event sinks that answer nothing for
+    /// its own topics, its job kinds left at the default, and tables its SQL makes that are neither money nor plain. An
+    /// administrator's, at the console.
+    pub async fn agents_readiness(&self, ctx: &Ctx) -> Result<Vec<Value>> {
+        no_agent(ctx)?;
+        if !ctx.is_admin {
+            return Err(Error::Forbidden("what apps have not declared for agents is an administrator's".into()));
+        }
+        let installed = ctx.schema.packages.clone();
+        let mut out = Vec::new();
+        for p in &installed {
+            let own: Vec<&ferrum_meta::EffEntity> = ctx.schema.entities.values().filter(|e| &e.package == p && !e.custom).map(|e| e.as_ref()).collect();
+            let entities: Vec<String> = own
+                .iter()
+                .filter(|e| e.def.kind != ferrum_meta::EntityKind::Child)
+                .filter(|e| e.def.agent.is_none() || ferrum_meta::agents::entity_problem(&e.def, None).is_some())
+                .map(|e| e.def.name.clone())
+                .collect();
+            let actions: Vec<String> = own
+                .iter()
+                .flat_map(|e| e.def.actions.iter().map(move |a| (e, a)))
+                .filter(|(_, a)| a.origin.as_deref().is_none_or(|o| o == p.as_str()))
+                .filter(|(e, a)| match a.contract.as_ref().and_then(|c| c.agent.as_ref()) {
+                    None => true,
+                    Some(agent) => ferrum_meta::agents::contract_problem(&e.def, a, agent).is_some(),
+                })
+                .map(|(e, a)| format!("{}.{}", e.def.name, a.name))
+                .collect();
+            let app = self.hooks.package_owner(p).unwrap_or(p.as_str()).to_string();
+            let mut sinks = Vec::new();
+            if let Some(first) = own.iter().find(|e| e.def.kind != ferrum_meta::EntityKind::Child) {
+                let topic = format!("{}.created", first.def.name);
+                for (name, sink) in self.hooks.event_sinks(&installed).filter(|(n, _)| n.starts_with(&format!("{app}."))) {
+                    if sink.agent_classes(self, ctx.tenant, &topic).await.is_none() {
+                        sinks.push(name.to_string());
+                    }
+                }
+            }
+            let default = [Class::External, Class::Unclassified];
+            let job_kinds: Vec<String> = self
+                .hooks
+                .job_kinds()
+                .filter(|k| k.starts_with(&format!("{p}.")) || k.starts_with(&format!("{app}.")))
+                .filter(|k| crate::jobs::kind_classes(k) == default)
+                .map(str::to_string)
+                .collect();
+            let tables: Vec<String> = match self.registry.catalog().package(p) {
+                Some(pkg) => {
+                    let named: BTreeSet<&str> = pkg
+                        .manifest
+                        .money_tables
+                        .iter()
+                        .map(|m| m.table.as_str())
+                        .chain(pkg.manifest.plain_tables.iter().map(String::as_str))
+                        .chain(ctx.schema.entities.values().map(|e| e.table.as_str()))
+                        .collect();
+                    ferrum_meta::agents::sql_tables(&pkg.sql).into_keys().filter(|t| !named.contains(t.as_str())).collect()
+                }
+                None => vec![],
+            };
+            let missing = entities.len() + actions.len() + sinks.len() + job_kinds.len() + tables.len();
+            let follows = if missing == 0 {
+                format!("Agents work with {p} as each operation's classes say.")
+            } else {
+                format!("Agents' changes to {p}'s records need a person until {p} declares these.")
+            };
+            out.push(json!({"app": p, "unclassified_operations": entities.len() + actions.len(),
+                "undeclared": {"entities": entities, "actions": actions, "sinks": sinks, "job_kinds": job_kinds, "tables": tables}, "follows": follows}));
+        }
+        Ok(out)
     }
 
     /// Whether agents may connect here now (the meta index's `agents.open`): the build lets them in, and the workspace
