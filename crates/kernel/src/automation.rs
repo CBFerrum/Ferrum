@@ -1134,6 +1134,9 @@ async fn run_one(
         let transition = ev.payload.get("transition").cloned().unwrap_or(Value::Null);
         // Where the change came from (`outside`: a record a connection fetched, BD-50); empty for any other.
         let came_from = ev.payload.get("origin").cloned().unwrap_or_else(|| Value::String(String::new()));
+        // A save made through the reporting line or a share: this run's writes to its record keep the record's reach,
+        // whatever they set (S9 R4, `Kernel::update_keeping_reach`); its effects on other records act with their rights.
+        let ctx = if ev.payload.get("widened") == Some(&Value::Bool(true)) { Ctx { keep_reach: record, ..ctx } } else { ctx };
         let pass = match condition {
             Some(c) => {
                 matches!(eval(c, cel_doc, cel_old, &user, &[("links", &links), ("transition", &transition), ("origin", &came_from)])?, Value::Bool(true))

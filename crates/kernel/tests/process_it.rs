@@ -1294,6 +1294,14 @@ async fn scenario() {
     assert_eq!(code(&k.read_task_evidence(&requester, task17, evidence).await.unwrap_err()), "not_found", "the requester may not decide it");
     assert_eq!(code(&k.attach_task_evidence(&outsider, task17, "x.txt", "text/plain", b"x").await.unwrap_err()), "not_found");
     assert!(k.read_file(&admin, evidence).await.is_err(), "the ordinary file route does not reach it");
+    // an_infected_file_is_not_in_task_evidence (S7-P1's filter): once the scanner holds it back, the task does not serve it.
+    let mut tx = k.db.system_tx().await.unwrap();
+    sqlx::query("update file_object set scan_status = 'infected', scan_finding = 'Test.Sig' where id = $1").bind(evidence).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(code(&k.read_task_evidence(&admin, task17, evidence).await.unwrap_err()), "not_found", "task evidence");
+    let mut tx = k.db.system_tx().await.unwrap();
+    sqlx::query("update file_object set scan_status = 'clean', scan_finding = null where id = $1").bind(evidence).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
     let listed = k.logic_task(&reviewer, task17).await.unwrap();
     assert!(listed["evidence"].as_array().unwrap().iter().any(|e| e["id"] == json!(evidence) && e["file_name"] == "quote.pdf"), "{listed}");
     assert!(k.logic_task(&reviewer, task19).await.unwrap()["evidence"].as_array().unwrap().is_empty(), "nor listed on another");

@@ -352,8 +352,8 @@ impl Kernel {
                 for p in &role.permissions {
                     sqlx::query(
                         "insert into role_permission (tenant_id, role, entity, can_read, can_write, can_create, can_delete, can_submit, \
-                         can_cancel, can_export, can_import, if_owner, read_groups, write_groups, match_rule, rule_key, via, actions, shared, hide, packaged, package) \
-                         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, true, $21) \
+                         can_cancel, can_export, can_import, if_owner, read_groups, write_groups, match_rule, rule_key, via, actions, shared, hide, packaged, package, below) \
+                         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, true, $21, $22) \
                          on conflict (tenant_id, role, entity, if_owner, rule_key) do update set \
                          can_read = case when role_permission.packaged and role_permission.package = excluded.package then excluded.can_read else role_permission.can_read end, \
                          can_write = case when role_permission.packaged and role_permission.package = excluded.package then excluded.can_write else role_permission.can_write end, \
@@ -369,7 +369,8 @@ impl Kernel {
                          via = case when role_permission.packaged and role_permission.package = excluded.package then excluded.via else role_permission.via end, \
                          actions = case when role_permission.packaged and role_permission.package = excluded.package then excluded.actions else role_permission.actions end, \
                          shared = case when role_permission.packaged and role_permission.package = excluded.package then excluded.shared else role_permission.shared end, \
-                         hide = case when role_permission.packaged and role_permission.package = excluded.package then excluded.hide else role_permission.hide end",
+                         hide = case when role_permission.packaged and role_permission.package = excluded.package then excluded.hide else role_permission.hide end, \
+                         below = case when role_permission.packaged and role_permission.package = excluded.package then excluded.below else role_permission.below end",
                     )
                     .bind(tenant)
                     .bind(&role.name)
@@ -392,6 +393,7 @@ impl Kernel {
                     .bind(&p.shared)
                     .bind(&p.hide)
                     .bind(name)
+                    .bind((!p.below.is_empty()).then_some(&p.below))
                     .execute(&mut *tx)
                     .await?;
                 }
@@ -594,6 +596,8 @@ impl Kernel {
             // Entities whose work needs a recent step-up, and whose reads are recorded (crate::controls); null: off.
             "step_up": settings.get("step_up").cloned().unwrap_or(Value::Null),
             "record_reads": settings.get("record_reads").cloned().unwrap_or(Value::Null),
+            // Roles whose holders keep reporting lines besides administrators (S9); null: administrators only.
+            "reporting_lines": settings.get("reporting_lines").cloned().unwrap_or(Value::Null),
             // What agents may do here (crate::agent), each default filled in.
             "agents": serde_json::to_value(crate::agent::Settings::of(settings.get("agents"))).map_err(Error::internal)?,
             // What the workspace's entities declare (their definitions' `record_reads`), in force for each one
@@ -739,6 +743,29 @@ impl Kernel {
                     }
                     let empty = crate::controls::named(&kept, step_up).is_empty();
                     clean.insert(k.clone(), if empty { Value::Null } else { kept });
+                }
+                // Roles whose holders change reporting lines besides administrators (S9 §2.3.1): each a role of the
+                // workspace. Who keeps the lines decides who reaches whose records, so it is a person's, at a screen.
+                "reporting_lines" => {
+                    ctx.person_only("choosing who keeps reporting lines")?;
+                    let keepers: Vec<String> = match v.get("keepers") {
+                        _ if v.is_null() => vec![],
+                        Some(Value::Array(a)) if v.as_object().is_some_and(|o| o.len() == 1) => {
+                            a.iter().map(|r| r.as_str().map(str::to_string)).collect::<Option<Vec<_>>>().unwrap_or_else(|| vec![String::new()])
+                        }
+                        _ => return Err(Error::field(k.clone(), "must be {\"keepers\": [role names]}")),
+                    };
+                    let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+                    let known: Vec<String> = sqlx::query_scalar("select name from role where tenant_id = $1 and name = any($2)")
+                        .bind(ctx.tenant)
+                        .bind(&keepers)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                    tx.commit().await?;
+                    if let Some(r) = keepers.iter().find(|r| !known.contains(r)) {
+                        return Err(Error::field(k.clone(), format!("{r:?} is not a role of this workspace")));
+                    }
+                    clean.insert(k.clone(), if keepers.is_empty() { Value::Null } else { serde_json::json!({"keepers": keepers}) });
                 }
                 // What agents may do here (crate::agent): an administrator's, at a screen, checked whole.
                 "agents" => {

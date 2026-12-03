@@ -1085,10 +1085,14 @@ impl Kernel {
             zone,
             proof,
             app: None,
+            // The signed-in person with their whole rights at a screen (S9 §2.4 "In person"): a key, an app's screen,
+            // an agent and a guest clear it where they narrow the context; `elevated` and `system_for` keep it.
+            in_person: made == crate::ctx::Made::Screen && !core.outside && core.kind != "service",
             made,
             effect_key: None,
             reads: Default::default(),
             agent: None,
+            keep_reach: None,
         })
     }
 
@@ -1619,6 +1623,10 @@ impl Kernel {
             }
         }
         let p = &PermissionDef { if_owner: p.if_owner || via.is_some(), via, ..p.clone() };
+        // S9 R10: `below` lists read, write or export, among the rule's own verbs, on an own-record rule.
+        if let Some(why) = p.below_problem() {
+            return Err(Error::field("below", why));
+        }
         // A rule naming a collection action reaches no record, so it narrows to none (API-2, as packages are checked).
         let scoped = !p.condition.is_empty() || p.via.is_some() || p.if_owner || p.shared.is_some();
         if scoped
@@ -1643,12 +1651,12 @@ impl Kernel {
         }
         sqlx::query(
             "insert into role_permission (tenant_id, role, entity, can_read, can_write, can_create, can_delete, can_submit, can_cancel, \
-             can_export, can_import, if_owner, read_groups, write_groups, match_rule, rule_key, via, actions, shared, hide, packaged) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, false) \
+             can_export, can_import, if_owner, read_groups, write_groups, match_rule, rule_key, via, actions, shared, hide, below, packaged) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, false) \
              on conflict (tenant_id, role, entity, if_owner, rule_key) do update set can_read = excluded.can_read, can_write = excluded.can_write, \
              can_create = excluded.can_create, can_delete = excluded.can_delete, can_submit = excluded.can_submit, can_cancel = excluded.can_cancel, \
              can_export = excluded.can_export, can_import = excluded.can_import, read_groups = excluded.read_groups, write_groups = excluded.write_groups, \
-             via = excluded.via, actions = excluded.actions, shared = excluded.shared, hide = excluded.hide, packaged = false",
+             via = excluded.via, actions = excluded.actions, shared = excluded.shared, hide = excluded.hide, below = excluded.below, packaged = false",
         )
         .bind(ctx.tenant)
         .bind(role)
@@ -1670,6 +1678,7 @@ impl Kernel {
         .bind(&p.actions)
         .bind(&p.shared)
         .bind(&p.hide)
+        .bind((!p.below.is_empty()).then_some(&p.below))
         .execute(&mut **tx)
         .await?;
         notify_users(tx, ctx.tenant, None).await

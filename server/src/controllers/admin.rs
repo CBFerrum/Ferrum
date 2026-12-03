@@ -42,6 +42,7 @@ async fn list_users(Auth(ctx): Auth, State(app): State<AppContext>) -> ApiResult
         "select jsonb_build_object('id', u.id, 'email', u.email, 'full_name', u.full_name, 'is_active', u.is_active, \
          'is_admin', u.is_admin, 'last_login_at', u.last_login_at, 'locked', coalesce(u.locked_until > now(), false), \
          'two_factor', u.totp_enabled_at is not null, 'sso', u.sso_subject is not null, 'kind', u.kind, \
+         'manager', u.manager_id, 'manager_source', u.manager_source, \
          'roles', coalesce((select jsonb_agg(r.role order by r.role) from user_role r where r.tenant_id = u.tenant_id and r.user_id = u.id \
                    and (r.expires_at is null or r.expires_at > now())), '[]'::jsonb), \
          'role_until', coalesce((select jsonb_object_agg(r.role, r.expires_at) from user_role r where r.tenant_id = u.tenant_id and r.user_id = u.id \

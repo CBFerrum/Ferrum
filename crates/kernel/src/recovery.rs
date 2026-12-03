@@ -564,6 +564,22 @@ impl Kernel {
         .await?;
         tx.commit().await?;
         let went_out: Vec<Value> = since.into_iter().map(|(topic, count)| json!({"topic": topic, "count": count})).collect();
+        // The copy's newest trail moment, and access taken away here since (S9-2): ended and removed shares and changed
+        // reporting links, done again after the copy comes back, in order, so removed access stays removed.
+        let mut tx = source.system_tx().await?;
+        let restored_to: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("select max(at) from audit_event where tenant_id = $1").bind(tenant).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        let mut tx = self.db.system_tx().await?;
+        let redo: Vec<(String, Uuid, Option<Value>)> = sqlx::query_as(
+            "select action, record_id, diff from audit_event where tenant_id = $1 and at > coalesce($2, '-infinity'::timestamptz) \
+             and action in ('unshare', 'share_ended', 'set_manager') order by id",
+        )
+        .bind(tenant)
+        .bind(restored_to)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
         if !apply {
             return Ok(json!({"applied": false, "tables": tables, "kept": kept, "went_out_since": went_out}));
         }
@@ -651,13 +667,45 @@ impl Kernel {
         for erasure in &erasures {
             erased_again += self.erase_again(&mut tx, &system, erasure).await?.0;
         }
-        let done = json!({"note": note, "tables": tables, "kept": kept, "erasures": erasures.len(), "erased_again": erased_again, "went_out_since": went_out});
+        for (action, record, diff) in &redo {
+            let diff = diff.clone().unwrap_or(Value::Null);
+            match action.as_str() {
+                "set_manager" => {
+                    let manager = diff.get("manager").and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok());
+                    // A loop the copy's links would make with this one is left to the repair's pending change.
+                    sqlx::query("savepoint ferrum_redo").execute(&mut *tx).await?;
+                    match sqlx::query("update app_user set manager_id = $3, manager_source = $4 where tenant_id = $1 and id = $2")
+                        .bind(tenant)
+                        .bind(record)
+                        .bind(manager)
+                        .bind(diff.get("source").and_then(Value::as_str).unwrap_or(crate::reporting::ADMIN))
+                        .execute(&mut *tx)
+                        .await
+                    {
+                        Ok(_) => sqlx::query("release savepoint ferrum_redo").execute(&mut *tx).await?,
+                        Err(_) => sqlx::query("rollback to savepoint ferrum_redo").execute(&mut *tx).await?,
+                    };
+                }
+                _ => {
+                    let share = diff.pointer("/share/share").and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok());
+                    sqlx::query("delete from record_share where tenant_id = $1 and id = $2").bind(tenant).bind(share).execute(&mut *tx).await?;
+                }
+            }
+        }
+        // `restored_to`: what the copy recorded last; "as of" refuses the interval this restore undid (S9-3).
+        let done = json!({"note": note, "tables": tables, "kept": kept, "erasures": erasures.len(), "erased_again": erased_again,
+            "went_out_since": went_out, "restored_to": restored_to, "access_removed_again": redo.len()});
         audit::record_admin(&mut tx, ctx, "Tenant", tenant, "platform.tenant_restored", None, done).await?;
         sqlx::query("update tenant set status = $2 where id = $1").bind(tenant).bind(&was).execute(&mut *tx).await?;
         notify_users(&mut tx, tenant, None).await?;
         tx.commit().await?;
         from.rollback().await?;
         self.invalidate_tenant_users(tenant);
+        // A line that now differs from the declaring app's records waits as a pending change (S9-1): asked, never applied.
+        // ponytail: walks every workspace's line; one workspace's when restores of many are measured slow.
+        if let Err(e) = self.repair_reporting_lines().await {
+            tracing::warn!(%tenant, "reporting lines after a restore: {e}");
+        }
         let files = self.check_restored_files(ctx, tenant, &stored).await?;
         Ok(json!({
             "applied": true, "status": was, "tables": tables, "kept": kept, "erasures": erasures.len(), "erased_again": erased_again, "files": files,

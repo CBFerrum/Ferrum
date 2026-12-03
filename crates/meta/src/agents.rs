@@ -455,6 +455,9 @@ impl Consumers for Alone {
 /// How deep classes are followed through effects, invocations and consumers before what is left is unclassified.
 pub const MAX_DEPTH: u8 = 8;
 
+/// The platform's capabilities that change who reaches a record or who reports to whom (S9 §2.8): `decides`.
+pub const PERSON_DECIDES: &[&str] = &["ferrum.share", "ferrum.unshare", "ferrum.manager.set", "ferrum.manager.apply", "ferrum.manager.refuse"];
+
 /// The classes of a call of `cap` with `input` (§2.3, §2.7.2): its effect's, its entity's block for a record operation
 /// (unclassified without a complete one), its contract's for an app action (unclassified without `agent`), its
 /// effects', and its events' consumers'.
@@ -470,6 +473,10 @@ fn classes_at(schema: &Schema, cap: &Capability, input: &Value, consumers: &dyn 
         return BTreeSet::new();
     }
     let mut out = BTreeSet::from([if cap.effect == Effect::TransactionalAction { Class::Transactional } else { Class::External }]);
+    // Who reaches a record and who reports to whom are a person's decisions (S9 §2.8): never an agent's alone.
+    if PERSON_DECIDES.contains(&cap.id.as_str()) {
+        out.insert(Class::Decides);
+    }
     let Some(e) = cap.entity.as_deref().and_then(|n| schema.entity(n)) else { return out };
     match &cap.operation {
         Operation::Action(name) => match e.def.actions.iter().find(|a| &a.name == name) {

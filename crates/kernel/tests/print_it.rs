@@ -547,6 +547,18 @@ async fn scenario() {
         assert!(warnings.iter().any(|w| w.contains(url.as_str()) && w.contains(why)), "{why}: {warnings:?}");
     }
     inert(&page);
+    // an_infected_file_is_not_in_a_print_image (S7-P1's filter): the uploaded logo (the company's and the format's own
+    // image), once the scanner holds it back; the record's image still prints.
+    let held: uuid::Uuid = logo_url.trim_start_matches("/files/").parse().unwrap();
+    let mut tx = k.db.system_tx().await.unwrap();
+    sqlx::query("update file_object set scan_status = 'infected', scan_finding = 'Test.Sig' where id = $1").bind(held).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let (page, warnings) = html_of(k.preview_print(&admin, &ask(serde_json::to_value(&def).unwrap())).await.unwrap());
+    assert_eq!(page.matches("<img src=\"data:image/png;base64,").count(), 1, "a print image: {page}");
+    assert!(warnings.iter().any(|w| w.contains(logo_url.as_str()) && w.contains("no such file here")), "{warnings:?}");
+    let mut tx = k.db.system_tx().await.unwrap();
+    sqlx::query("update file_object set scan_status = 'clean', scan_finding = null where id = $1").bind(held).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
     // The ERP's old way: an attach field printed by a template, now through image().
     let logo_t: DocumentDef =
         serde_json::from_value(json!({"key": "logo_t", "entity": "SalesInvoice", "languages": {"en": {"body": "<img src=\"{{ image(company.acc_logo) }}\">{{ image('https://x.test/a.png') }}"}}}))

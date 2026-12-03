@@ -404,6 +404,8 @@ Doors outside the kernel allowed: 310
 | `server/src/controllers/collab.rs` | PUT | `/api/files/{id}/shared` | `share_file` | collaboration |
 | `server/src/controllers/collab.rs` | PUT | `/api/v1/{entity}/{id}/follow` | `set_following` | collaboration |
 | `server/src/controllers/collab.rs` | PUT | `/api/v1/{entity}/{id}/tags` | `set_tags` | collaboration |
+| `server/src/controllers/collab.rs` | DELETE | `/api/v1/{entity}/{id}/shares/{share}` | `unshare` | operation: ferrum.unshare |
+| `server/src/controllers/collab.rs` | PUT | `/api/v1/{entity}/{id}/shares` | `share` | operation: ferrum.share |
 | `server/src/controllers/connect.rs` | DELETE | `/api/admin/connector-instances/{id}` | `disconnect` | administration |
 | `server/src/controllers/connect.rs` | POST | `/api/admin/connection-drift/{id}/resolve` | `resolve` | administration |
 | `server/src/controllers/connect.rs` | POST | `/api/admin/connector-instances` | `create` | administration |
@@ -501,6 +503,9 @@ Doors outside the kernel allowed: 310
 | `server/src/controllers/prefs.rs` | POST | `/api/views/{entity}` | `share` | collaboration |
 | `server/src/controllers/prefs.rs` | PUT | `/api/prefs/{scope}` | `set` | collaboration |
 | `server/src/controllers/prefs.rs` | PUT | `/api/views/{entity}/{id}` | `change` | collaboration |
+| `server/src/controllers/reporting.rs` | POST | `/api/reporting-lines/apply` | `apply` | operation: ferrum.manager.apply |
+| `server/src/controllers/reporting.rs` | POST | `/api/reporting-lines/refuse` | `refuse` | operation: ferrum.manager.refuse |
+| `server/src/controllers/reporting.rs` | PUT | `/api/reporting-lines/{user}` | `set` | operation: ferrum.manager.set |
 | `server/src/controllers/scim.rs` | DELETE | `/api/scim/v2/Groups/{id}` | `delete_group` | identity |
 | `server/src/controllers/scim.rs` | DELETE | `/api/scim/v2/Users/{id}` | `delete_user` | identity |
 | `server/src/controllers/scim.rs` | PATCH | `/api/scim/v2/Groups/{id}` | `patch_group` | identity |

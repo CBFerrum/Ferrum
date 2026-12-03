@@ -379,6 +379,21 @@ impl Kernel {
     /// they uploaded it, or when a field of the record as they read it names it (BD-22); otherwise it is not found,
     /// the same as a file that is not there.
     pub async fn may_download_file(&self, ctx: &Ctx, file: Uuid, entity: Option<&str>, record: Option<Uuid>, by: Option<Uuid>, shared: bool) -> Result<()> {
+        // A generated document is the workspace's view of its record: downloaded only through a rule reach, never a share
+        // or the reporting line (S9 R14).
+        if let (Some(e), Some(r)) = (entity.filter(|e| !is_kind(e)), record) {
+            let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+            let generated: bool = sqlx::query_scalar("select document is not null from file_object where tenant_id = $1 and id = $2")
+                .bind(ctx.tenant)
+                .bind(file)
+                .fetch_optional(&mut *tx)
+                .await?
+                .unwrap_or(false);
+            tx.commit().await?;
+            if generated && !ctx.outside {
+                return self.get(ctx, e, r, false).await.map(drop).map_err(|_| Error::NotFound("file".into()));
+            }
+        }
         let (Some(e), Some(r), true) = (entity.filter(|e| !is_kind(e)), record, ctx.outside) else { return self.may_download(ctx, entity, record, by).await };
         let doc = self.read_record(ctx, e, r, false).await.map_err(|_| Error::NotFound("file".into()))?;
         let seen = (shared && ctx.perms.shared(e).is_some())

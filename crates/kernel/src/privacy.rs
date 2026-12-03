@@ -589,6 +589,10 @@ async fn erase_account(tx: &mut Tx, ctx: &Ctx, id: Uuid, reason: &str) -> Result
     .await?;
     // Their second factor goes from the vault with it.
     crate::vault::kept::forget(tx, &crate::vault::kept::Place::totp(tenant, id)).await?;
+    // What was shared with them goes, and their waiting line changes (S9-2); their reporting links stay, pointing at the
+    // anonymised account.
+    sqlx::query("delete from record_share where tenant_id = $1 and user_id = $2").bind(tenant).bind(id).execute(&mut **tx).await?;
+    sqlx::query("delete from manager_change where tenant_id = $1 and (user_id = $2 or manager_id = $2)").bind(tenant).bind(id).execute(&mut **tx).await?;
     // Their agents are revoked for good, under names that name no one (A2-A3 F9); their keys go with theirs below.
     sqlx::query(
         "update agent set state = 'revoked', revoked_at = coalesce(revoked_at, now()), revoked_by = coalesce(revoked_by, $3), paused_by = null, \

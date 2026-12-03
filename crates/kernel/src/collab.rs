@@ -102,10 +102,58 @@ impl Kernel {
         Ok((self.get(ctx, entity, id, false).await?, Some(add)))
     }
 
+    /// [`Kernel::readable`] for the listing sites S9 §2.4 opts in (assignments, tags and follow state as lists, following
+    /// oneself): a member who sees the record through the rules, the line's `read` or a share. Nothing else uses it.
+    async fn readable_view(&self, ctx: &Ctx, entity: &str, id: Uuid) -> Result<Doc> {
+        if ctx.outside {
+            return Err(Error::Forbidden("a record's comments, files and people are for the workspace's members".into()));
+        }
+        self.view(ctx, entity, id, false).await
+    }
+
+    /// [`Kernel::conversation`] for the listing sites S9 §2.4 opts in (comments, attachments) and an internal comment: a
+    /// member sees the record through the rules, the line's `read` or a share; outside people as before.
+    async fn conversation_view(&self, ctx: &Ctx, entity: &str, id: Uuid) -> Result<(Doc, Option<bool>)> {
+        if !ctx.outside {
+            return Ok((self.view(ctx, entity, id, false).await?, None));
+        }
+        self.conversation(ctx, entity, id).await
+    }
+
+    /// Whether `ctx` may edit what is attached to record `id` (tags, assignments, a file someone uploaded, S9 §2.2): today's
+    /// check by the rules (`Write` on the entity and the record read), or else the record within [`edit_scope`] (the
+    /// line's `write`, a write share). Not found when neither reaches it.
+    async fn editable_tx(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid) -> Result<Doc> {
+        if ctx.outside {
+            return Err(Error::Forbidden("a record's comments, files and people are for the workspace's members".into()));
+        }
+        ctx.require(entity, Action::Write)?;
+        match self.get_tx(ctx, tx, entity, id, false).await {
+            Err(Error::NotFound(_)) => {}
+            other => return other,
+        }
+        let ent = self.entity(ctx, entity)?;
+        let mut scope = crate::ctx::edit_scope(ctx, &ent)?;
+        let doc = self.view_tx(ctx, tx, entity, id, false).await?;
+        scope.resolve(tx).await?;
+        if scope.reached_by(tx, ctx.tenant, &doc).await?.is_none() {
+            return Err(Error::NotFound(ent.def.label.clone()));
+        }
+        Ok(doc)
+    }
+
+    /// [`Kernel::editable_tx`] in a transaction of its own.
+    async fn editable(&self, ctx: &Ctx, entity: &str, id: Uuid) -> Result<Doc> {
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let doc = self.editable_tx(ctx, &mut tx, entity, id).await?;
+        tx.commit().await?;
+        Ok(doc)
+    }
+
     /// Whether `user` (another member of the tenant) can read the record.
     async fn can_user_read(&self, ctx: &Ctx, user: Uuid, entity: &str, id: Uuid) -> bool {
         match self.load_ctx(ctx.tenant, user, None, ctx.request_id.clone()).await {
-            Ok(other) => self.get(&other, entity, id, false).await.is_ok(),
+            Ok(other) => self.view(&other, entity, id, false).await.is_ok(),
             Err(_) => false,
         }
     }
@@ -115,7 +163,7 @@ impl Kernel {
     async fn may_be_told(&self, ctx: &Ctx, user: Uuid, entity: &str, id: Uuid, shared: bool) -> bool {
         match self.load_ctx(ctx.tenant, user, None, ctx.request_id.clone()).await {
             Ok(other) if other.outside && (!shared || other.perms.shared(entity).is_none()) => false,
-            Ok(other) => self.get(&other, entity, id, false).await.is_ok(),
+            Ok(other) => self.view(&other, entity, id, false).await.is_ok(),
             Err(_) => false,
         }
     }
@@ -190,7 +238,7 @@ impl Kernel {
     /// member who can read it; the shared ones to an outside person whose portal rule says so (BD-22), without the
     /// authors' addresses.
     pub async fn comments(&self, ctx: &Ctx, entity: &str, id: Uuid) -> Result<Vec<Value>> {
-        let (_, outside) = self.conversation(ctx, entity, id).await?;
+        let (_, outside) = self.conversation_view(ctx, entity, id).await?;
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         #[allow(clippy::type_complexity)]
         let rows: Vec<(
@@ -241,7 +289,9 @@ impl Kernel {
         if ctx.user.is_nil() {
             return Err(Error::Forbidden("comments need a signed-in user".into()));
         }
-        let (doc, outside) = self.conversation(ctx, entity, id).await?;
+        // An internal comment is the person's own beside the record they see (S9 §2.2); publishing one to outside people
+        // is the rules' alone.
+        let (doc, outside) = if shared { self.conversation(ctx, entity, id).await? } else { self.conversation_view(ctx, entity, id).await? };
         if outside == Some(false) {
             return Err(Error::Forbidden("you may read this record's shared comments, not add to them".into()));
         }
@@ -430,7 +480,7 @@ impl Kernel {
     // ───────────── assignments ─────────────
 
     pub async fn assignments(&self, ctx: &Ctx, entity: &str, id: Uuid) -> Result<Vec<Value>> {
-        self.readable(ctx, entity, id).await?;
+        self.readable_view(ctx, entity, id).await?;
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         let rows = assignment_rows(&mut tx, ctx.tenant, "a.entity = $2 and a.record_id = $3", Some((entity, id)), None).await?;
         tx.commit().await?;
@@ -458,7 +508,12 @@ impl Kernel {
         if note.is_some_and(|n| n.chars().count() > 2000) {
             return Err(Error::field("note", "at most 2000 characters"));
         }
-        let doc = self.readable(ctx, entity, id).await?;
+        // The rules, or the line's `write` or a write share (S9 §2.2): reading it is not enough to give someone work on it.
+        let doc = match self.readable(ctx, entity, id).await {
+            Ok(doc) => doc,
+            Err(Error::NotFound(_)) => self.editable(ctx, entity, id).await?,
+            Err(e) => return Err(e),
+        };
         if !self.can_user_read(ctx, user, entity, id).await {
             return Err(Error::field("user", "this user cannot open this record (inactive, or no permission)"));
         }
@@ -555,7 +610,7 @@ impl Kernel {
             let (Some(entity), Some(id)) = (r["entity"].as_str().map(str::to_string), r["record_id"].as_str().and_then(|s| s.parse::<Uuid>().ok())) else {
                 continue;
             };
-            if let Ok(doc) = self.get(ctx, &entity, id, false).await {
+            if let Ok(doc) = self.view(ctx, &entity, id, false).await {
                 r["title"] = json!(record_title(ctx, &entity, &doc));
                 r["entity_label"] = json!(label(ctx, &entity));
                 out.push(r);
@@ -645,7 +700,7 @@ impl Kernel {
     pub async fn card(&self, ctx: &Ctx, entity: &str, id: Uuid) -> Result<Value> {
         use ferrum_meta::FieldType as T;
         let ent = ctx.schema.entity(entity).ok_or_else(|| Error::NotFound(entity.to_string()))?.clone();
-        let doc = self.get(ctx, entity, id, true).await?;
+        let doc = self.view(ctx, entity, id, true).await?;
         let titles = doc.get("_titles").and_then(Value::as_object);
         let columns: Vec<&str> = if ent.def.list.columns.is_empty() {
             ent.def.fields.iter().filter(|f| f.in_list).map(|f| f.name.as_str()).collect()
@@ -687,7 +742,7 @@ impl Kernel {
     // ───────────── tags ─────────────
 
     pub async fn tags(&self, ctx: &Ctx, entity: &str, id: Uuid) -> Result<Vec<String>> {
-        self.readable(ctx, entity, id).await?;
+        self.readable_view(ctx, entity, id).await?;
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         let tags = tags_tx(&mut tx, ctx.tenant, entity, id).await?;
         tx.commit().await?;
@@ -697,7 +752,7 @@ impl Kernel {
     /// Replaces a record's tags (needs write access to the entity and the record).
     pub async fn set_tags(&self, ctx: &Ctx, entity: &str, id: Uuid, tags: &[String]) -> Result<Vec<String>> {
         ctx.require(entity, Action::Write)?;
-        self.readable(ctx, entity, id).await?;
+        self.editable(ctx, entity, id).await?;
         let mut clean: Vec<String> = Vec::new();
         for t in tags {
             let t = normalize_tag(t).ok_or_else(|| Error::field("tags", "tags have 1 to 60 characters"))?;
@@ -739,8 +794,7 @@ impl Kernel {
         if ctx.outside {
             return Err(Error::Forbidden("a record's comments, files and people are for the workspace's members".into()));
         }
-        ctx.require(entity, Action::Write)?;
-        self.get_tx(ctx, tx, entity, id, false).await?;
+        self.editable_tx(ctx, tx, entity, id).await?;
         let clean = |tags: &[String]| -> Result<Vec<String>> {
             tags.iter().map(|t| normalize_tag(t).ok_or_else(|| Error::field("tags", "tags have 1 to 60 characters"))).collect()
         };
@@ -785,10 +839,13 @@ impl Kernel {
             return Err(Error::Forbidden("tags are for the workspace's members".into()));
         }
         let ent = self.entity(ctx, entity)?;
-        let scope = crate::ctx::row_scope(ctx, &ent, Action::Read)?;
+        // Tags of what the person sees (S9 §2.4): the rules, the line's `read`, shares.
+        let mut scope = crate::ctx::view_scope(ctx, &ent, true)?;
         if ent.table.is_empty() {
             return Ok(vec![]);
         }
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        scope.resolve(&mut tx).await?;
         let mut qb = sqlx::QueryBuilder::new(format!(
             "select t.tag, count(*) from record_tag t join {} a on a.tenant_id = t.tenant_id and a.id = t.record_id",
             crate::ddl::q(&ent.table)
@@ -797,7 +854,6 @@ impl Kernel {
         qb.push(crate::store::entity_predicate(&ent, "a"));
         scope.push_sql(&mut qb, "a");
         qb.push(" group by t.tag order by count(*) desc, t.tag limit 200");
-        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         let rows: Vec<(String, i64)> = qb.build_query_as().fetch_all(&mut *tx).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(|(t, n)| json!({"tag": t, "count": n})).collect())
@@ -806,7 +862,7 @@ impl Kernel {
     // ───────────── followers ─────────────
 
     pub async fn following(&self, ctx: &Ctx, entity: &str, id: Uuid) -> Result<bool> {
-        self.readable(ctx, entity, id).await?;
+        self.readable_view(ctx, entity, id).await?;
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         let on: bool =
             sqlx::query_scalar("select exists (select 1 from record_follower where tenant_id = $1 and entity = $2 and record_id = $3 and user_id = $4)")
@@ -825,7 +881,7 @@ impl Kernel {
         if ctx.user.is_nil() {
             return Err(Error::Forbidden("following needs a signed-in user".into()));
         }
-        self.readable(ctx, entity, id).await?;
+        self.readable_view(ctx, entity, id).await?;
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         if on {
             follow_tx(&mut tx, ctx.tenant, entity, id, ctx.user).await?;
@@ -885,7 +941,7 @@ impl Kernel {
     /// Files attached to a record, each saying whether it is `shared` with outside people: all of them to a member
     /// who can read it; to an outside person whose portal rule says so, the shared ones and their own (BD-22).
     pub async fn attachments(&self, ctx: &Ctx, entity: &str, id: Uuid) -> Result<Vec<Value>> {
-        let (_, outside) = self.conversation(ctx, entity, id).await?;
+        let (_, outside) = self.conversation_view(ctx, entity, id).await?;
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         #[allow(clippy::type_complexity)]
         let rows: Vec<(Uuid, String, String, i64, Option<Uuid>, chrono::DateTime<chrono::Utc>, Option<String>, bool)> = sqlx::query_as(
@@ -967,13 +1023,14 @@ impl Kernel {
 
     /// [`Kernel::delete_file`]'s checks and delete in `tx`; the storage key of what it deleted.
     async fn drop_file_in(&self, ctx: &Ctx, tx: &mut Tx, file: Uuid) -> Result<String> {
-        let row: Option<(Option<String>, Option<Uuid>, Option<Uuid>, String, String)> =
-            sqlx::query_as("select entity, record_id, created_by, storage_key, scan_status from file_object where tenant_id = $1 and id = $2 for update")
-                .bind(ctx.tenant)
-                .bind(file)
-                .fetch_optional(&mut **tx)
-                .await?;
-        let (entity, record, by, key, status) = row.ok_or_else(|| Error::NotFound("file".into()))?;
+        let row: Option<(Option<String>, Option<Uuid>, Option<Uuid>, String, String, bool)> = sqlx::query_as(
+            "select entity, record_id, created_by, storage_key, scan_status, document is not null from file_object where tenant_id = $1 and id = $2 for update",
+        )
+        .bind(ctx.tenant)
+        .bind(file)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let (entity, record, by, key, status, generated) = row.ok_or_else(|| Error::NotFound("file".into()))?;
         if entity.as_deref().is_some_and(crate::files::is_kind) {
             // A kind of file an app keeps for its own work is its app's to let go (crate::files::FileKind): not found here,
             // except to an administrator deleting one the malware scanner holds back (S7 review L5).
@@ -987,7 +1044,9 @@ impl Kernel {
         // An attachment belongs to its record: only someone who can edit the record removes it
         // (an uploader who lost access must not delete evidence). Loose uploads are their uploader's.
         let allowed = match (&entity, record) {
-            (Some(e), Some(r)) => ctx.require(e, Action::Write).is_ok() && self.get_tx(ctx, tx, e, r, false).await.is_ok(),
+            // The rules, or the line's `write` or a write share (S9 §2.2); never a generated document that way (R14).
+            (Some(e), Some(r)) if generated => ctx.require(e, Action::Write).is_ok() && self.get_tx(ctx, tx, e, r, false).await.is_ok(),
+            (Some(e), Some(r)) => ctx.require(e, Action::Write).is_ok() && self.editable_tx(ctx, tx, e, r).await.is_ok(),
             _ => by == Some(ctx.user) || ctx.is_admin,
         };
         if !allowed {

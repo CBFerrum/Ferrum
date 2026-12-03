@@ -35,6 +35,12 @@ pub struct Grant {
     pub ranges: Vec<(String, ConditionRange)>,
     /// Own records reached through this path to the person's email (BD-02), not by who made them.
     pub via: Option<String>,
+    /// This action's verb is in the rule's `below` (S9 R10): its own-record arm also reaches the records of everyone
+    /// below the holder in the reporting line, in [`view_scope`], [`edit_scope`] and [`export_scope`] only.
+    pub below: bool,
+    /// Loaded from a role, so records shared with the holder count beside it (S9 §2.4); false for a grant
+    /// [`PermSet::limited_to`] narrows to own records.
+    pub shares: bool,
 }
 
 impl Grant {
@@ -259,6 +265,7 @@ struct PermRow {
     actions: Vec<String>,
     shared: Option<String>,
     hide: Vec<String>,
+    below: Vec<String>,
 }
 
 impl PermSet {
@@ -282,7 +289,8 @@ impl PermSet {
         }
         let rows: Vec<PermRow> = sqlx::query_as(
             "select role, entity, can_read, can_write, can_create, can_delete, can_submit, can_cancel, can_export, can_import, \
-             if_owner, read_groups, write_groups, match_rule, via, actions, shared, hide from role_permission where tenant_id = $1 and role = any($2)",
+             if_owner, read_groups, write_groups, match_rule, via, actions, shared, hide, coalesce(below, '{}') as below \
+             from role_permission where tenant_id = $1 and role = any($2)",
         )
         .bind(tenant)
         .bind(roles)
@@ -318,7 +326,8 @@ impl PermSet {
             let Some((condition, ranges)) = condition else { continue };
             // A path makes a rule an own-record rule whatever its flag says.
             let via = r.via.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-            let grant = Grant { owner: r.if_owner || via.is_some(), condition, ranges, via };
+            let owner = r.if_owner || via.is_some();
+            let grant = Grant { owner, condition, ranges, via, below: false, shares: true };
             let level = if grant.is_whole() { Access::All } else { Access::Own };
             let e = set.entities.entry(r.entity.clone()).or_default();
             let allowed = [r.can_read, r.can_write, r.can_create, r.can_delete, r.can_submit, r.can_cancel, r.can_export, r.can_import];
@@ -328,8 +337,12 @@ impl PermSet {
                     if level > *cur {
                         *cur = level;
                     }
+                    // S9 R10: only `read`, `write` and `export`, each only on an own-record rule.
+                    let verb = ACTIONS[i].1;
+                    let below = owner && matches!(verb, "read" | "write" | "export") && r.below.iter().any(|b| b == verb);
+                    let grant = Grant { below, ..grant.clone() };
                     if !e.grants[i].contains(&grant) {
-                        e.grants[i].push(grant.clone());
+                        e.grants[i].push(grant);
                     }
                 }
             }
@@ -372,6 +385,14 @@ impl PermSet {
                 && let Some(add) = r.shared.as_deref().map(|s| s == "add")
             {
                 e.shared = Some(e.shared.unwrap_or(false) || add);
+            }
+        }
+        // Where the line may reach a record (a reading rule lists `below: [read]`), or a share may (S9-2), every grouped
+        // field is left out of sets unless a rule reading every record shows it: the line and shares lift no group (R13).
+        for (name, e) in set.entities.iter_mut() {
+            let widens = e.grants[0].iter().any(|g| g.below || (g.shares && schema.entity(name).is_some_and(|x| x.def.shareable)));
+            if widens && let Some(ent) = schema.entity(name) {
+                e.hidden.extend(ent.def.fields.iter().filter(|f| f.perm_group.is_some()).map(|f| f.name.clone()));
             }
         }
         // A field a rule reading every record shows is shown everywhere: such a rule reaches each record.
@@ -539,10 +560,14 @@ impl PermSet {
                 let level = user.min(plugin);
                 // Partial access keeps every limit: the user's grants, each narrowed to their own
                 // records when the app is limited to those.
+                // Narrowed to own records, a grant reaches no one below and nothing shared (S9 §2.4); declared whole, the
+                // person's grants stand as they are, within what the person reaches.
                 e.grants[i] = match (level, user, plugin) {
                     (Access::Own, Access::All, _) => vec![Grant { owner: true, ..Default::default() }],
                     (Access::Own, _, Access::All) => self.grants(name, action).unwrap_or_default(),
-                    (Access::Own, ..) => self.grants(name, action).unwrap_or_default().into_iter().map(|g| Grant { owner: true, ..g }).collect(),
+                    (Access::Own, ..) => {
+                        self.grants(name, action).unwrap_or_default().into_iter().map(|g| Grant { owner: true, below: false, shares: false, ..g }).collect()
+                    }
                     _ => vec![],
                 };
                 e.set(action, level);
@@ -648,6 +673,13 @@ pub struct Ctx {
     /// The agent this request is (A2-A3, crate::agent), set only by `agent::as_agent`: its owner's context,
     /// narrowed. None everywhere else, the system acting inside an agent's call included.
     pub agent: Option<Arc<crate::agent::AgentCtx>>,
+    /// The signed-in person with their whole rights (S9 §2.4 "In person", N10): set by `ctx_of` for a screen's request;
+    /// cleared by records keys, app screens, agents and link guests; kept by [`Ctx::elevated`] and [`Ctx::system_for`].
+    /// Changing a reporting line (R12) and an administrator's merge of reach (R19) read it.
+    pub in_person: bool,
+    /// Set for an automation reacting to a save made through the reporting line or a share (S9 R4): its writes to this
+    /// record keep the record's reach ([`crate::Kernel::update_keeping_reach`]). None everywhere else.
+    pub keep_reach: Option<Uuid>,
 }
 
 /// How a context was made (BD-83, `gapclose/design/S1-payments.md` 2.21): what is acting behind it.
@@ -787,6 +819,8 @@ impl Ctx {
             effect_key: None,
             reads: Default::default(),
             agent: None,
+            in_person: false,
+            keep_reach: None,
         }
     }
 
@@ -798,6 +832,7 @@ impl Ctx {
         // What it changes for the person needs what the person would need (crate::controls).
         sys.proof = ctx.proof;
         sys.perms = Arc::new(PermSet { admin: true, limit: ctx.perms.limit.clone(), ..Default::default() });
+        sys.in_person = ctx.in_person;
         sys
     }
 
@@ -915,7 +950,119 @@ pub struct RowScope {
     /// Partial access: a record qualifies through any one of these (none: every record).
     pub grants: Vec<ScopeGrant>,
     pub conds: Vec<ScopeCond>,
+    /// The person's widened arms (S9 §2.4): set only by [`view_scope`], [`edit_scope`] and [`export_scope`], never by
+    /// [`row_scope`], so every other function keyed by a record sees the rules alone and fails closed.
+    pub person: Option<Person>,
 }
+
+/// Who a widened scope's arms are for (S9 §2.4), and what was looked up for them before a statement
+/// ([`RowScope::resolve`]); unresolved, the arms ask the database inside the statement, the same answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Person {
+    pub tenant: Uuid,
+    pub user: Uuid,
+    /// Lower-cased.
+    pub email: String,
+    pub entity: String,
+    /// [`edit_scope`]: only write shares count.
+    pub write: bool,
+    /// Records shared with the person (or their teams) count (S9-2); never for [`export_scope`] or outside people.
+    pub shared: bool,
+    /// The people below the person (id, lower-cased email), when resolved.
+    pub below: Option<Vec<(Uuid, String)>>,
+    /// The team entities whose `team.for` names this entity (S9-2, R7): how the person's live teams of each are found.
+    pub teams: Vec<TeamArm>,
+    /// The person's live teams per team entity, when resolved ([`RowScope::resolve`], never inside the arm).
+    pub team_ids: Option<Vec<(String, Vec<Uuid>)>>,
+    /// The ids shared with the person (and their teams) on this entity, when resolved and at most [`SHARED_LISTED`].
+    pub shared_ids: Option<Vec<Uuid>>,
+}
+
+/// Past this many shared ids the share arm probes `record_share` by its indexes rather than binding a list (S9 §2.4).
+pub const SHARED_LISTED: usize = 20_000;
+
+/// A team entity's members, compiled against the schema (S9 §2.3.2 `team`): its table, its `off` check and its member
+/// paths, each an SQL prefix and suffix the person's email is bound between (alias `t`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TeamArm {
+    pub entity: String,
+    table: String,
+    pred: String,
+    off: Option<String>,
+    members: Vec<(String, String)>,
+}
+
+impl TeamArm {
+    /// `select t.id from <team> t where …` of the person's live teams: listed, never off (R7).
+    pub(crate) fn push_ids(&self, qb: &mut QueryBuilder<Postgres>, tenant: Uuid, email: &str) {
+        qb.push(format!("select t.id from {} t where t.tenant_id = ", self.table)).push_bind(tenant).push(self.pred.clone());
+        if let Some(off) = &self.off {
+            qb.push(format!(" and {off} is not true"));
+        }
+        qb.push(" and (");
+        for (i, (p, s)) in self.members.iter().enumerate() {
+            if i > 0 {
+                qb.push(" or ");
+            }
+            qb.push(format!("({p}")).push_bind(email.to_string()).push(format!("{s})"));
+        }
+        qb.push(")");
+    }
+}
+
+/// The team arms of the team entities that may be shared on `ent` (S9 R7): none for a path the schema no longer holds.
+fn team_arms(schema: &Schema, ent: &EffEntity) -> Vec<TeamArm> {
+    arms_of(schema, |for_| for_.iter().any(|e| e == &ent.def.name))
+}
+
+/// Every team entity's arm in `schema` (what "my teams" means anywhere).
+pub(crate) fn all_team_arms(schema: &Schema) -> Vec<TeamArm> {
+    arms_of(schema, |_| true)
+}
+
+fn arms_of(schema: &Schema, wanted: impl Fn(&[String]) -> bool) -> Vec<TeamArm> {
+    let mut out = Vec::new();
+    for t in schema.entities.values() {
+        let Some(team) = t.def.team.as_ref().filter(|d| wanted(&d.entities)) else { continue };
+        if t.table.is_empty() {
+            continue;
+        }
+        let members: Vec<(String, String)> = team
+            .members
+            .iter()
+            .filter_map(|path| {
+                let steps = ferrum_meta::via::resolve(&t.def.name, path, |n| schema.entity(n).map(|e| &e.def)).ok()?;
+                via_sql(schema, t, &steps, "t", 0)
+            })
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        let off = team.off.as_deref().and_then(|f| crate::store::field_expr(t, f, "t"));
+        out.push(TeamArm { entity: t.def.name.clone(), table: crate::ddl::q(&t.table), pred: crate::store::entity_predicate(t, "t"), off, members });
+    }
+    out
+}
+
+/// How a person reaches one record (S9 §2.4, [`RowScope::reached_by`]): by a rule's own arms (its index), by a rule's
+/// line arm, or through a share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "by", content = "rule")]
+pub enum Reach {
+    Rule(usize),
+    Below(usize),
+    Shared,
+}
+
+impl Reach {
+    /// Reached by a rule's own arms, not through the reporting line or a share.
+    pub fn by_rule(self) -> bool {
+        matches!(self, Reach::Rule(_))
+    }
+}
+
+/// Past this many people below, the line arm asks by correlated probes rather than bound lists (S9 §2.4).
+pub const BELOW_LISTED: usize = 2_000;
 
 /// A rule's reach, ready to test: the user's own records and/or fields holding given values or
 /// falling in given ranges.
@@ -926,6 +1073,8 @@ pub struct ScopeGrant {
     pub ranges: Vec<GrantRange>,
     /// Ownership through a path rather than by creator and owner fields.
     pub via: Option<ViaScope>,
+    /// Its own-record arm also reaches the records of everyone below the person, when the scope has a [`Person`].
+    pub below: bool,
 }
 
 /// An owner path compiled against the schema in force (BD-02): its SQL from the record (`{a}`, the
@@ -1113,6 +1262,51 @@ pub fn row_scope(ctx: &Ctx, ent: &EffEntity, action: Action) -> Result<RowScope>
     scope_of(ctx, ent, ctx.perms.grants(&ent.def.name, action))
 }
 
+/// What `ctx` sees of `ent` (S9 §2.4): the Read rules, their line arms (`below: [read]`), and, when `shares`, the records
+/// shared with the person, read or write. Only the call sites §2.4 lists build it.
+pub fn view_scope(ctx: &Ctx, ent: &EffEntity, shares: bool) -> Result<RowScope> {
+    widened(ctx, ent, Action::Read, shares)
+}
+
+/// What `ctx` may edit of `ent` (S9 §2.4): the Write rules, their line arms (`below: [write]`) and write shares. A save
+/// reached only by the line or a share keeps the record's reach ([`crate::reach`]).
+pub fn edit_scope(ctx: &Ctx, ent: &EffEntity) -> Result<RowScope> {
+    widened(ctx, ent, Action::Write, true)
+}
+
+/// What `ctx` may send out of the workspace of `ent` (S9 §2.4): the Export rules and their line arms (`below: [export]`),
+/// never a share.
+pub fn export_scope(ctx: &Ctx, ent: &EffEntity) -> Result<RowScope> {
+    widened(ctx, ent, Action::Export, false)
+}
+
+/// The rules for `action` with the person's arms (S9 §2.4): only after [`Ctx::require`] (a share or the line never gives
+/// an entity, R1); none for administrators, the system, outside people (R8) or a scope reaching every record.
+fn widened(ctx: &Ctx, ent: &EffEntity, action: Action, shares: bool) -> Result<RowScope> {
+    ctx.require(&ent.def.name, action)?;
+    let grants = ctx.perms.grants(&ent.def.name, action);
+    let shared = shares && action != Action::Export && ent.def.shareable && !ctx.outside && grants.as_ref().is_some_and(|gs| gs.iter().any(|g| g.shares));
+    let mut scope = scope_of(ctx, ent, grants)?;
+    if ctx.is_admin || ctx.is_system || ctx.outside || scope.grants.is_empty() {
+        return Ok(scope);
+    }
+    if shared || scope.grants.iter().any(|g| g.below) {
+        scope.person = Some(Person {
+            tenant: ctx.tenant,
+            user: ctx.user,
+            email: ctx.email.trim().to_lowercase(),
+            entity: ent.def.name.clone(),
+            write: action == Action::Write,
+            shared,
+            below: None,
+            teams: if shared { team_arms(&ctx.schema, ent) } else { vec![] },
+            team_ids: None,
+            shared_ids: None,
+        });
+    }
+    Ok(scope)
+}
+
 /// The records action `name` of `ent` may run on (BD-02): those of the rules naming it when some
 /// rule does, else those of the action's own permission `perm`, as [`row_scope`] gives them.
 pub fn action_scope(ctx: &Ctx, ent: &EffEntity, name: &str, perm: Action) -> Result<RowScope> {
@@ -1262,13 +1456,13 @@ fn scope_of(ctx: &Ctx, ent: &EffEntity, grants: Option<Vec<Grant>>) -> Result<Ro
             // A condition on a field the entity no longer has, or a path it no longer holds, reaches
             // nothing (never more).
             if let (Some(fields), Some(ranges), Some(via)) = (fields, ranges, via) {
-                scope.grants.push(ScopeGrant { owner: g.owner, fields, ranges, via });
+                scope.grants.push(ScopeGrant { owner: g.owner, fields, ranges, via, below: g.owner && g.below });
             }
         }
         if scope.grants.is_empty() {
             // Every grant pointed at a missing field: nothing qualifies.
             let nothing = GrantField { field: "id".into(), values: vec![], expr: "{a}.id".into(), check: false };
-            scope.grants.push(ScopeGrant { owner: false, fields: vec![nothing], ranges: vec![], via: None });
+            scope.grants.push(ScopeGrant { owner: false, fields: vec![nothing], ranges: vec![], via: None, below: false });
         }
     }
     for (scope_entity, ids) in &ctx.scopes {
@@ -1344,12 +1538,18 @@ impl RowScope {
         self.conds_hold(doc)
     }
 
-    /// The index of the first grant reaching the record, looking up owner paths past a link (for
-    /// explaining access), or `None`.
-    pub async fn reached_by(&self, tx: &mut Tx, tenant: Uuid, doc: &Doc) -> Result<Option<usize>> {
+    /// How the record is reached (S9 §2.4), looking up owner paths past a link, the line and shares in `tx` (never a
+    /// cache, so a move or an ended share counts at the next statement): the first grant reaching it by its own arms, else
+    /// by its line arm, else a share; `None` when nothing reaches it. A scope with no grant reaches every record that
+    /// holds its conditions, as [`Reach::Rule`] `0`.
+    pub async fn reached_by(&self, tx: &mut Tx, tenant: Uuid, doc: &Doc) -> Result<Option<Reach>> {
         if !self.conds_hold(doc) {
             return Ok(None);
         }
+        if self.grants.is_empty() {
+            return Ok(Some(Reach::Rule(0)));
+        }
+        let mut line = None;
         for (i, g) in self.grants.iter().enumerate() {
             if !Self::holds(g, doc) {
                 continue;
@@ -1360,23 +1560,111 @@ impl RowScope {
                 None => self.owns_past_link(tx, tenant, g, doc).await?,
             };
             if owned {
-                return Ok(Some(i));
+                return Ok(Some(Reach::Rule(i)));
             }
+            if line.is_none() && g.below && self.person.is_some() && self.below_owns(tx, g, doc).await? {
+                line = Some(Reach::Below(i));
+            }
+        }
+        if line.is_some() {
+            return Ok(line);
+        }
+        if let Some(p) = self.person.as_ref().filter(|p| p.shared)
+            && let Some(id) = doc.get("id").and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok())
+            && crate::share::shared_with(tx, p, id).await?
+        {
+            return Ok(Some(Reach::Shared));
         }
         Ok(None)
     }
 
     /// Whether the record is within reach (BD-02): as [`RowScope::matches`], and where an owner path
-    /// goes past a link, looked up in `tx` from the record's link, never from a cache, so a person
+    /// goes past a link, the line or a share decides (S9), looked up in `tx`, never from a cache, so a person
     /// taken off the linked record loses this one at once. Every check of a single record uses this.
     pub async fn admits(&self, tx: &mut Tx, tenant: Uuid, doc: &Doc) -> Result<bool> {
         if self.matches(doc) {
             return Ok(true);
         }
-        if !self.grants.iter().any(|g| matches!(g.via, Some(ViaScope { first: ViaFirst::Link { .. }, .. }))) {
+        let past_link = self.grants.iter().any(|g| matches!(g.via, Some(ViaScope { first: ViaFirst::Link { .. }, .. })));
+        if !past_link && !self.widens() {
             return Ok(false);
         }
         Ok(self.reached_by(tx, tenant, doc).await?.is_some())
+    }
+
+    /// Whether this scope has an arm beyond the rules' own (S9): a line arm or the share arm.
+    pub fn widens(&self) -> bool {
+        self.person.as_ref().is_some_and(|p| p.shared || self.grants.iter().any(|g| g.below))
+    }
+
+    /// Grant `g`'s line arm for one record (S9 §2.4): its owner (creator, an owner field, or the end of its path) is
+    /// someone below the person. Two probes on `person_below`, by id and by email.
+    async fn below_owns(&self, tx: &mut Tx, g: &ScopeGrant, doc: &Doc) -> Result<bool> {
+        let Some(p) = &self.person else { return Ok(false) };
+        let mut emails: Vec<String> = Vec::new();
+        let text = |v: Option<&Value>| v.and_then(Value::as_str).map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+        let creator = doc.get("created_by").and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok());
+        match g.via.as_ref().map(|v| &v.first) {
+            None => {
+                for o in &self.owner_fields {
+                    match &o.child {
+                        None => emails.extend(text(doc.get(&o.field))),
+                        Some(t) => emails.extend(doc.get(t).and_then(Value::as_array).into_iter().flatten().filter_map(|r| text(r.get(&o.field)))),
+                    }
+                }
+            }
+            Some(ViaFirst::Field(f)) => emails.extend(text(doc.get(f))),
+            Some(ViaFirst::Table(t, f)) => emails.extend(doc.get(t).and_then(Value::as_array).into_iter().flatten().filter_map(|r| text(r.get(f)))),
+            Some(ViaFirst::Link { field, table, pred, prefix, suffix }) => {
+                let Some(id) = doc.get(field).and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok()) else { return Ok(false) };
+                // The path's end, compared with the emails of everyone below.
+                let sql = format!(
+                    "select exists (select 1 from {table} vt where vt.tenant_id = $1{pred} and vt.id = $2 and {prefix}any(array(\
+                     select lower(u.email::text) from person_below b join app_user u on u.tenant_id = b.tenant_id and u.id = b.user_id \
+                     where b.tenant_id = $1 and b.manager_id = $3)){suffix})"
+                );
+                return Ok(sqlx::query_scalar::<_, bool>(AssertSqlSafe(sql)).bind(p.tenant).bind(id).bind(p.user).fetch_one(&mut **tx).await?);
+            }
+        }
+        let by_creator = g.via.is_none().then_some(creator).flatten();
+        if by_creator.is_none() && emails.is_empty() {
+            return Ok(false);
+        }
+        Ok(sqlx::query_scalar(
+            "select exists (select 1 from person_below b where b.tenant_id = $1 and b.manager_id = $2 and b.user_id = $3) \
+                 or exists (select 1 from person_below b join app_user u on u.tenant_id = b.tenant_id and u.id = b.user_id \
+                            where b.tenant_id = $1 and b.manager_id = $2 and lower(u.email::text) = any($4))",
+        )
+        .bind(p.tenant)
+        .bind(p.user)
+        .bind(by_creator)
+        .bind(&emails)
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+
+    /// Looks up, once per request and before any statement on a set, what the person's arms bind (S9 §2.4): the people
+    /// below them when a grant has a line arm. Not calling it leaves the arms asking the database inside the statement.
+    pub async fn resolve(&mut self, tx: &mut Tx) -> Result<()> {
+        let below = self.grants.iter().any(|g| g.below);
+        let Some(p) = self.person.as_mut() else { return Ok(()) };
+        if below && p.below.is_none() {
+            let rows: Vec<(Uuid, String)> = sqlx::query_as(
+                "select b.user_id, lower(u.email::text) from person_below b join app_user u on u.tenant_id = b.tenant_id and u.id = b.user_id \
+                 where b.tenant_id = $1 and b.manager_id = $2 limit 2001",
+            )
+            .bind(p.tenant)
+            .bind(p.user)
+            .fetch_all(&mut **tx)
+            .await?;
+            p.below = Some(rows);
+        }
+        crate::share::resolve(tx, p).await?;
+        // The planner sees the bound arrays' sizes, not a generic plan's guess.
+        if self.widens() {
+            sqlx::query("set local plan_cache_mode = force_custom_plan").execute(&mut **tx).await?;
+        }
+        Ok(())
     }
 
     /// Grant `g`'s owner path past a link, for one record: whether the linked record leads to the
@@ -1401,9 +1689,75 @@ impl RowScope {
         })
     }
 
-    /// Grant `g`'s ownership for table alias `alias`: its path to the person's email, or else
-    /// [`RowScope::push_owner`]. Someone with no email owns nothing by a path.
+    /// Grant `g`'s ownership for table alias `alias`, and, for a grant with a line arm in a widened scope, the same
+    /// ownership by anyone below the person (S9 §2.4): `(own or line)`.
     fn push_ownership(&self, qb: &mut QueryBuilder<Postgres>, g: &ScopeGrant, alias: &str) {
+        let Some(p) = self.person.as_ref().filter(|_| g.below) else { return self.push_own(qb, g, alias) };
+        qb.push("(");
+        self.push_own(qb, g, alias);
+        qb.push(" or ");
+        self.push_line(qb, p, g, alias);
+        qb.push(")");
+    }
+
+    /// The people below `p`, as a bound list when resolved and short, else as a sub-select (`emails`: their lower-cased
+    /// emails, else their ids).
+    fn push_people(qb: &mut QueryBuilder<Postgres>, p: &Person, emails: bool) {
+        match &p.below {
+            Some(rows) if rows.len() <= BELOW_LISTED => {
+                if emails {
+                    qb.push_bind(rows.iter().map(|r| r.1.clone()).collect::<Vec<String>>());
+                } else {
+                    qb.push_bind(rows.iter().map(|r| r.0).collect::<Vec<Uuid>>());
+                }
+            }
+            // ponytail: past 2,000 people an owner field or a path compares with the whole set, evaluated once per
+            // statement; `exists` probes on `person_below` per field form (§2.4) when a manager that wide is measured slow.
+            _ => {
+                let col = if emails { "lower(u.email::text)" } else { "b.user_id" };
+                qb.push(format!(
+                    "array(select {col} from person_below b join app_user u on u.tenant_id = b.tenant_id and u.id = b.user_id where b.tenant_id = "
+                ))
+                .push_bind(p.tenant)
+                .push(" and b.manager_id = ")
+                .push_bind(p.user)
+                .push(")");
+            }
+        }
+    }
+
+    /// The line arm of grant `g` for alias `alias` (S9 §2.4): the record's creator is below `p`, or an owner field names
+    /// someone below them, or its path ends at the email of someone below them.
+    fn push_line(&self, qb: &mut QueryBuilder<Postgres>, p: &Person, g: &ScopeGrant, alias: &str) {
+        let listed = p.below.as_ref().is_some_and(|rows| rows.len() <= BELOW_LISTED);
+        if let Some(v) = &g.via {
+            qb.push(format!("({}any(", v.prefix.replace("{a}", alias)));
+            Self::push_people(qb, p, true);
+            qb.push(format!("){})", v.suffix));
+            return;
+        }
+        qb.push("(");
+        if listed {
+            qb.push(format!("{alias}.created_by = any("));
+            Self::push_people(qb, p, false);
+            qb.push(")");
+        } else {
+            // Wide: a correlated probe PostgreSQL hashes when the set fits, and probes by index when it does not.
+            qb.push(format!("exists (select 1 from person_below b where b.tenant_id = {alias}.tenant_id and b.manager_id = "))
+                .push_bind(p.user)
+                .push(format!(" and b.user_id = {alias}.created_by)"));
+        }
+        for o in &self.owner_fields {
+            qb.push(format!(" or {}any(", o.prefix.replace("{a}", alias)));
+            Self::push_people(qb, p, true);
+            qb.push(format!("){}", o.suffix));
+        }
+        qb.push(")");
+    }
+
+    /// Grant `g`'s own ownership for table alias `alias`: its path to the person's email, or else
+    /// [`RowScope::push_owner`]. Someone with no email owns nothing by a path.
+    fn push_own(&self, qb: &mut QueryBuilder<Postgres>, g: &ScopeGrant, alias: &str) {
         match (&g.via, &self.owner_email) {
             (None, _) => self.push_owner(qb, alias),
             (Some(_), None) => {
@@ -1465,13 +1819,27 @@ impl RowScope {
 
     /// Appends ` and (...)` predicates for table alias `a`.
     pub fn push_sql(&self, qb: &mut QueryBuilder<Postgres>, alias: &str) {
-        match self.grants.as_slice() {
-            [] => {}
-            [one] => {
+        let shared = self.person.as_ref().filter(|p| p.shared && !self.grants.is_empty());
+        match (self.grants.as_slice(), shared) {
+            // The share arm beside the rules' (S9 R2): a flag on the scope, never a grant (an empty grant reaches all).
+            (many, Some(p)) => {
+                qb.push(" and (");
+                for (i, g) in many.iter().enumerate() {
+                    if i > 0 {
+                        qb.push(" or ");
+                    }
+                    self.push_grant(qb, g, alias);
+                }
+                qb.push(" or ");
+                crate::share::push_arm(qb, p, alias);
+                qb.push(")");
+            }
+            ([], None) => {}
+            ([one], None) => {
                 qb.push(" and ");
                 self.push_grant(qb, one, alias);
             }
-            many => {
+            (many, None) => {
                 qb.push(" and (");
                 for (i, g) in many.iter().enumerate() {
                     if i > 0 {
@@ -1568,6 +1936,58 @@ mod tests {
     }
 
     #[test]
+    fn a_line_arm_never_matches_in_memory() {
+        let me = Uuid::now_v7();
+        let report = Uuid::now_v7();
+        let scope = RowScope {
+            owner: Some(me),
+            grants: vec![ScopeGrant { below: true, ..ScopeGrant::own() }],
+            person: Some(Person { user: me, below: Some(vec![(report, "r@x.test".into())]), ..Default::default() }),
+            ..Default::default()
+        };
+        let doc = json!({"created_by": report.to_string()}).as_object().cloned().unwrap();
+        assert!(!scope.matches(&doc), "memory never evaluates the line: only `admits` asks the database");
+        assert!(scope.widens());
+        assert!(!RowScope { person: None, ..scope.clone() }.widens(), "without the person's arms the scope is the rules'");
+    }
+
+    #[test]
+    fn the_builders_carry_the_arms_the_table_says() {
+        use ferrum_meta::{Catalog, Schema};
+        // ponytail: a one-entity package on disk, as the integration suites load theirs.
+        let mut perms = PermSet::default();
+        let mut e = EntityAccess { read: Access::Own, write: Access::Own, export: Access::Own, ..Default::default() };
+        let own = Grant { owner: true, shares: true, ..Default::default() };
+        e.grants[0] = vec![Grant { below: true, ..own.clone() }];
+        e.grants[1] = vec![Grant { below: true, ..own.clone() }];
+        e.grants[6] = vec![own.clone()];
+        perms.entities.insert("Deal".into(), e);
+        let yaml = "- name: Deal\n  label: Deal\n  kind: master\n  shareable: true\n  fields:\n    - {name: title, type: data}\n";
+        let dir = std::env::temp_dir().join(format!("ferrum-ctx-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("x/entities")).unwrap();
+        std::fs::write(dir.join("x/package.yaml"), "package: x\nversion: 0.1.0\nlabel: X\n").unwrap();
+        std::fs::write(dir.join("x/entities/x.yaml"), yaml).unwrap();
+        let schema: Arc<Schema> = Arc::new(ferrum_meta::effective::build(&Catalog::load_dir(&dir).unwrap(), &["x".to_string()], &[], 1).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = Ctx::system(Uuid::now_v7(), schema.clone());
+        (ctx.is_admin, ctx.is_system, ctx.user, ctx.email) = (false, false, Uuid::now_v7(), "me@x.test".into());
+        ctx.perms = Arc::new(perms);
+        let ent = schema.entity("Deal").unwrap();
+        let rows = row_scope(&ctx, ent, Action::Read).unwrap();
+        assert!(rows.person.is_none(), "row_scope: rules alone");
+        let view = view_scope(&ctx, ent, true).unwrap();
+        assert!(view.person.as_ref().is_some_and(|p| p.shared && !p.write) && view.grants[0].below, "view: line read and every share");
+        assert!(view_scope(&ctx, ent, false).unwrap().person.as_ref().is_some_and(|p| !p.shared), "view without shares");
+        let edit = edit_scope(&ctx, ent).unwrap();
+        assert!(edit.person.as_ref().is_some_and(|p| p.shared && p.write) && edit.grants[0].below, "edit: line write and write shares");
+        let export = export_scope(&ctx, ent).unwrap();
+        assert!(export.person.is_none(), "export: no below listed here, never a share");
+        ctx.outside = true;
+        assert!(view_scope(&ctx, ent, true).unwrap().person.is_none(), "outside people get no arm");
+    }
+
+    #[test]
     fn access_levels_combine() {
         let mut set = PermSet::default();
         set.entities.insert("Invoice".into(), EntityAccess { read: Access::Own, ..Default::default() });
@@ -1612,6 +2032,7 @@ mod tests {
             owner_fields: vec![field("assigned_to", None), field("user", Some("assignees"))],
             grants: vec![ScopeGrant::own()],
             conds: vec![],
+            person: None,
         };
         let doc = |v: Value| v.as_object().cloned().unwrap();
         assert!(scope.matches(&doc(json!({"created_by": me.to_string()}))));
