@@ -107,11 +107,13 @@ fn random_keys_from_one_network_leave_other_workspaces_doors_open() {
                 .await;
             assert_eq!(status, StatusCode::NOT_FOUND);
         }
-        // Guard: the per-network unknown-key budget is the flooding network's own: the real key answers elsewhere.
+        // Guard: the per-network unknown-key budget is the flooding network's own: a real key this replica has not seen
+        // yet (so it is looked up) answers elsewhere.
+        let fresh = w.storefront().await;
         let (status, _, body) = w
             .call(
                 Method::POST,
-                &format!("/api/pk/{pk}/capabilities/shop.item.list/invoke"),
+                &format!("/api/pk/{fresh}/capabilities/shop.item.list/invoke"),
                 Cred::None,
                 &[("x-forwarded-for", "198.51.100.9")],
                 Some(json!({"input": {}})),

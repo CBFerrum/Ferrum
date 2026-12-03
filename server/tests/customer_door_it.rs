@@ -70,6 +70,12 @@ fn nothing_of_payments_hr_the_ledger_or_a_decision_is_reachable_whatever_is_decl
             let (status, body) = w.invoke(&pk, id, json!({}), &[]).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{id}: {body}");
         }
+        // Guard: `floor_entity` in `without_floor`, alone (a floor entity declares nothing, so `admits` refuses it besides):
+        // the visitor's own rights keep no rule on the floor.
+        let key = w.k.publishable_key(&pk).await.unwrap().expect("the key");
+        let visitor = w.k.visitor_ctx(&key, "it".into()).await.unwrap();
+        let read = w.k.list(&visitor, "Ledger", &ferrum_kernel::ListQuery::default()).await.map(|_| ());
+        assert!(read.is_err(), "other.ledger read by a visitor's own rights: {read:?}");
     });
 }
 
@@ -122,7 +128,7 @@ fn an_order_handle_tracks_and_pays_and_cannot_cancel_or_return() {
         // What it grants (add_item, view) and nothing else of the record: no read, no update, no delete.
         let (status, body) = w.invoke(&pk, "shop.cart.add_item", json!({"id": cart, "params": {"qty": 2}}), &h).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        // Guard: `grants.contains(name)` in `for_call`.
+        // Not granted, not there (`admits` refuses these first).
         for (id, input) in [
             ("shop.cart.read", json!({"id": cart})),
             ("shop.cart.update", json!({"id": cart, "values": {"qty": 9}})),
@@ -131,6 +137,17 @@ fn an_order_handle_tracks_and_pays_and_cannot_cancel_or_return() {
             let (status, body) = w.invoke(&pk, id, input, &h).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{id}: {body}");
         }
+        // Guard: `grants.contains(name)` in `for_call`: the same handle granting `view` alone adds nothing.
+        let mut tx = w.k.db.tenant_tx(w.tenant).await.unwrap();
+        sqlx::query("update record_handle set grants = '{view}' where record_id = $1")
+            .bind(cart.parse::<uuid::Uuid>().unwrap())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let h = [("ferrum-handle", handle.as_str()), (STAFF_KEY, "add-past-grants-0123456789")];
+        let (status, body) = w.invoke(&pk, "shop.cart.add_item", json!({"id": cart, "params": {"qty": 3}}), &h).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "shop.cart.add_item past the handle's grants: {body}");
     });
 }
 
@@ -267,8 +284,15 @@ fn a_result_holds_only_the_returns_properties_and_the_api_fields() {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        // Guard: `shape` in door_invoke (the hook answered cost and note besides).
+        // The hook answered cost and note besides (`shape_for` and the door's `shape_receipt` both prune an action's).
         assert_eq!(body["result"], json!({"qty": 3}), "{body}");
+        // Guard: `shape_receipt` in door_invoke: a list's rows keep the api list fields and `id`, none of the record's own.
+        item(&w, "Bolt").await;
+        let (status, body) = w.invoke(&pk, "shop.item.list", json!({}), &[]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mut keys: Vec<&str> = body["result"][0].as_object().expect("a row").keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["id", "price", "title"], "a list row holds the api list fields and its id: {body}");
     });
 }
 

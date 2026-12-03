@@ -98,13 +98,18 @@ fn a_code_never_goes_to_an_unregistered_address() {
     run(|| async {
         let w = World::new().await;
         let pk = hosted(&w).await;
-        w.portal_person("pat@acme.test").await;
+        let pat_id = w.portal_person("pat@acme.test").await;
         let pat = portal_cookie(&w, "pat@acme.test").await;
-        // Guard: the redirect check (exactly one of the key's) before any code is made.
+        // The redirect check (exactly one of the key's) before any code is made.
         for bad in ["https%3A%2F%2Fevil.example%2Fback", "https%3A%2F%2Fshop.example%2Fother"] {
             let (status, h, _) = w.call_on(PORTAL, Method::GET, &authorize(&pk, bad), Cred::Cookie(&pat), &[], None).await;
             assert!(status == StatusCode::BAD_REQUEST && h.get(header::LOCATION).is_none(), "{bad}: {status}");
         }
+        // Guard: the same check in the kernel's issue_customer_code, whoever asks it (the route above asks first).
+        let key = w.k.publishable_key(&pk).await.unwrap().expect("the key");
+        let me = w.k.customer_ctx(w.tenant, pat_id, None, "it".into(), None).await.unwrap();
+        let issued = w.k.issue_customer_code(&me, &key, "https://evil.example/back", CHALLENGE, "S256").await;
+        assert!(issued.is_err(), "a code made for https://evil.example/back: {issued:?}");
     });
 }
 
@@ -278,6 +283,8 @@ fn a_token_is_refused_at_the_server_door_mcp_sockets_cookies_and_another_key() {
             let (status, _, _) = w.call(Method::GET, path, Cred::Bearer(&access), &[], None).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
         }
+        // Guard: the `aud` refusal itself (the server door's extractor also refuses a token naming a `client_id`).
+        assert!(w.st.sessions.validate(&access).await.is_none(), "Sessions::validate took a customer's token for /api/");
         let (status, _, _) = w.call(Method::POST, "/mcp", Cred::Bearer(&access), &[], Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))).await;
         assert!(status == StatusCode::UNAUTHORIZED || status == StatusCode::NOT_FOUND, "/mcp: {status}");
         // Another key of the same workspace: its door takes its own customers only.

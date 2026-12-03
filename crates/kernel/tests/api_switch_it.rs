@@ -181,8 +181,17 @@ fn an_app_off_answers_not_found_to_keys_agents_customer_apps_sockets_and_dav_whi
         let key = w.key(None, None).await;
         w.set("erp", Level::Off).await;
         // Guard: `switched` in request_ctx_held (the limit), and `admits`' level check.
-        let r = w.as_key(&key, |k, ctx| async move { k.invoke(&ctx, Invocation::new("base.account.list", json!({}))).await.map(|_| ()) }).await;
+        let (r, records) = w
+            .as_key(&key, |k, ctx| async move {
+                (
+                    k.invoke(&ctx, Invocation::new("base.account.list", json!({}))).await.map(|_| ()),
+                    k.list(&ctx, "Account", &ferrum_kernel::ListQuery::default()).await.map(|_| ()),
+                )
+            })
+            .await;
         not_found(r, "a key on an app switched off");
+        // Guard: `switched` alone holds a key's record reads, which never ask `admits`.
+        assert!(records.is_err(), "a key on an app switched off read its records: {records:?}");
         // A person at a screen is no program: unchanged.
         w.read_account(&Ctx { made: ferrum_kernel::ctx::Made::Screen, ..w.admin.clone() }).await.expect("screens work");
         // A socket of the person is no program either (A11 2.2): unchanged.

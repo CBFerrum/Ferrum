@@ -295,7 +295,11 @@ fn a_proof_binds_only_the_record_it_was_sent_for() {
 fn an_identity_code_is_sent_only_for_a_record_the_sender_may_change() {
     run(async {
         let w = World::new().await;
-        let m = w.member("m@x.test").await;
+        // A member who reads every cart and changes only their own.
+        let rule: PermissionDef = serde_json::from_value(json!({"entity": "Cart", "read": true})).unwrap();
+        w.k.set_role_permission(&w.screen(), "Cart Readers", &rule).await.unwrap();
+        let user = w.k.create_user(&w.admin, "m@x.test", "m@x.test", None, &["Agents".to_string(), "Cart Readers".to_string()], false).await.unwrap();
+        let m = w.k.load_ctx(w.admin.tenant, user, None, "it".into()).await.unwrap();
         let mine = id_of(&w.k.insert(&m, "Cart", obj(json!({"title": "Mine", "email": "ann@x.test"}))).await.unwrap());
         let theirs = id_of(&w.k.insert(&w.admin, "Cart", obj(json!({"title": "Theirs", "email": "ann@x.test"}))).await.unwrap());
         let mut tx = w.k.db.tenant_tx(w.admin.tenant).await.unwrap();

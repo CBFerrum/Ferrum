@@ -52,7 +52,9 @@ fn a_step_up_given_for_another_change_does_not_open_an_app() {
         // A step-up taken before the change was asked (for something else) confirms nothing.
         w.step_up(&w.cookie).await;
         let (status, _, body) = w.call(Method::PUT, "/api/admin/api/apps/shop", Cred::Cookie(&w.cookie), &[], Some(json!({"level": "public"}))).await;
-        // Guard: `asked_at < step_up_at` in confirm_change's claim.
+        assert_eq!((status, body["error"].as_str()), (StatusCode::FORBIDDEN, Some("step_up")), "a fresh step-up for another thing: {body}");
+        // Guard: `asked_at < step_up_at` in confirm_change's claim: sent again, the change now asked is still not confirmed.
+        let (status, _, body) = w.call(Method::PUT, "/api/admin/api/apps/shop", Cred::Cookie(&w.cookie), &[], Some(json!({"level": "public"}))).await;
         assert_eq!((status, body["error"].as_str()), (StatusCode::FORBIDDEN, Some("step_up")), "a fresh step-up for another thing: {body}");
         // Two changes asked, one step-up: it confirms one of them, never both.
         let (status, _, _) = w.call(Method::PUT, "/api/admin/api/apps/other", Cred::Cookie(&w.cookie), &[], Some(json!({"level": "public"}))).await;
