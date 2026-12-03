@@ -84,6 +84,9 @@ struct Request {
     secret_params: Vec<String>,
     /// The zone it was asked for in, when that zone narrows staff (crate::zones, level 2): it completes there.
     zone: Option<String>,
+    /// The agent whose call asked it, and that call's run as it was (A2-A3 2.7.7): it completes as that agent.
+    agent_id: Option<Uuid>,
+    agent_run: Option<String>,
 }
 
 /// Marks what `tx` queues from here on with zone `zone` (crate::zones, level 2; `None`: none), returning the mark it had.
@@ -93,8 +96,7 @@ async fn in_zone(tx: &mut Tx, zone: Option<&str>) -> Result<Option<String>> {
     Ok(was)
 }
 
-const COLUMNS: &str =
-    "id, entity, record_id, action, from_state, requester, params, policy, steps, status, created_at, document, failure, on_action, secret_params, zone";
+const COLUMNS: &str = "id, entity, record_id, action, from_state, requester, params, policy, steps, status, created_at, document, failure, on_action, secret_params, zone, agent_id, agent_run";
 
 impl Request {
     fn parts(&self) -> Result<(ApprovalPolicy, Vec<Step>)> {
@@ -740,30 +742,68 @@ impl Kernel {
             }
             None => self.system_in(ctx.tenant, req.zone.as_deref()).await.map(|s| crate::actions::system(&s)),
         };
-        sqlx::query("savepoint approval_completes").execute(&mut **tx).await?;
-        let done = match who {
-            Ok(mut who) => {
-                who.depth = ctx.depth;
-                if req.on_action {
-                    match unsealed(self, tx, ctx.tenant, req).await {
-                        Ok(params) => {
-                            let def = self.entity(&who, entity).ok().and_then(|e| e.def.actions.iter().find(|a| a.name == req.action).cloned());
-                            let secrets = def.map(|a| a.secret_values(&params));
-                            Box::pin(self.action_given(&who, tx, entity, id, &req.action, &params, true))
-                                .await
-                                .map(|_| ())
-                                .map_err(|e| e.redact(&secrets.unwrap_or_default()))
+        // Asked by an agent's call: it completes as that agent, in a run restored by the stop rule (A2-A3 2.7.7: "BD-19
+        // completion"), the run's own allowance and money counting holding; a paused, revoked or narrowed agent's fails.
+        let mut run: Option<std::sync::Arc<crate::agent::AgentRun>> = None;
+        let who = match (who, req.agent_id, req.agent_run.as_deref()) {
+            (Ok(person), Some(agent), Some(frozen)) => {
+                match crate::agent::stop_rule(tx, ctx.tenant, agent, frozen, &[ferrum_meta::agents::Class::Transactional].into()).await? {
+                    crate::agent::Stop::Go(r) => match self.agent_work_ctx(&person, agent).await {
+                        Ok(as_it) => {
+                            let a = as_it.agent.clone().ok_or_else(|| Error::internal("an agent's context without its agent"))?;
+                            let _ = r.money.set(crate::agent::RunMoney { tenant: ctx.tenant, day: ctx.today(), ceilings: a.limits.money.clone() });
+                            sqlx::query(
+                                "select set_config('ferrum.agent', $1, true), set_config('ferrum.agent_run', $2, true), set_config('ferrum.agent_tx', 'queued', true)",
+                            )
+                            .bind(agent.to_string())
+                            .bind(r.setting())
+                            .execute(&mut **tx)
+                            .await?;
+                            run = Some(r);
+                            Ok(Ctx { made: crate::ctx::Made::Approval, ..as_it })
                         }
                         Err(e) => Err(e),
-                    }
-                } else if req.action == DocumentAction::Cancel.as_str() {
-                    Box::pin(self.cancel_inner(&who, tx, entity, id, None, None)).await.map(|_| ())
-                } else {
-                    Box::pin(self.submit_inner(&who, tx, entity, id, None, None)).await.map(|_| ())
+                    },
+                    crate::agent::Stop::Wait(why) | crate::agent::Stop::End(why) => Err(Error::Forbidden(why)),
                 }
             }
-            Err(e) => Err(e),
+            (who, _, _) => who,
         };
+        sqlx::query("savepoint approval_completes").execute(&mut **tx).await?;
+        let completes = async {
+            match who {
+                Ok(mut who) => {
+                    who.depth = ctx.depth;
+                    if req.on_action {
+                        match unsealed(self, tx, ctx.tenant, req).await {
+                            Ok(params) => {
+                                let def = self.entity(&who, entity).ok().and_then(|e| e.def.actions.iter().find(|a| a.name == req.action).cloned());
+                                let secrets = def.map(|a| a.secret_values(&params));
+                                Box::pin(self.action_given(&who, tx, entity, id, &req.action, &params, true))
+                                    .await
+                                    .map(|_| ())
+                                    .map_err(|e| e.redact(&secrets.unwrap_or_default()))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else if req.action == DocumentAction::Cancel.as_str() {
+                        Box::pin(self.cancel_inner(&who, tx, entity, id, None, None)).await.map(|_| ())
+                    } else {
+                        Box::pin(self.submit_inner(&who, tx, entity, id, None, None)).await.map(|_| ())
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        };
+        let done = match run.clone() {
+            Some(r) => crate::db::Trace::in_run(r).scope(completes).await,
+            None => completes.await,
+        };
+        if run.is_some() {
+            sqlx::query("select set_config('ferrum.agent', '', true), set_config('ferrum.agent_run', '', true), set_config('ferrum.agent_tx', '', true)")
+                .execute(&mut **tx)
+                .await?;
+        }
         let why = match done {
             Ok(_) => {
                 sqlx::query("release savepoint approval_completes").execute(&mut **tx).await?;

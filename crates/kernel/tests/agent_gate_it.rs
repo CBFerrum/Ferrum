@@ -1,27 +1,55 @@
 //! The gate for agents (gapclose/design/A2-A3-agents.md 2.5-2.8, AG-7) against a real PostgreSQL (`FERRUM_TEST_DATABASE_URL`,
 //! emptied first): what an agent's call runs at once, what waits for a person deciding at a screen, and how its money is
-//! counted. Each test has its own workspace on one kernel.
+//! counted. Each test has its own workspace on one kernel; the tests are in the order of the design's row AG-7.
 
 use ferrum_kernel::capability::Invocation;
+use ferrum_kernel::ctx::Made;
 use ferrum_kernel::{Ctx, HookRegistry, Kernel, KernelSettings, Result, Trace};
 use ferrum_meta::Package;
 use ferrum_testkit::{App, Kit, Workspace, agent_call, at_screen, database, obj, refused, run, uid};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 const PACKAGE: &str = r#"package: gatetest
 version: 0.1.0
 depends: [core]
+money_tables:
+  - {table: gatetest_credit, amount: amount, currency: currency}
 roles:
   - name: Clerk
     permissions:
       - {entity: Invoice, read: true, write: true, create: true, submit: true, cancel: true}
       - {entity: GateNote, read: true, write: true, create: true, delete: true}
       - {entity: Memo, read: true, write: true, create: true}
+      - {entity: Campaign, read: true, write: true, create: true}
+      - {entity: Payment, read: true, write: true, create: true, submit: true}
+      - {entity: Payslip, read: true, write: true, create: true, submit: true}
+      - {entity: Ticket, read: true, write: true, create: true}
+      - {entity: Refund, read: true, write: true, create: true}
+  - name: Manager
+    permissions:
+      - {entity: Refund, read: true, write: true}
+  - name: Approver
+    permissions:
+      - {entity: Invoice, read: true}
+  - name: Lead
+    permissions:
+      - {entity: GateNote, read: true}
+workflows:
+  - name: refund_flow
+    entity: Refund
+    initial_state: Requested
+    states: [{name: Requested}, {name: Approved}]
+    transitions:
+      - {action: approve, from: Requested, to: Approved, roles: [Manager]}
+approvals:
+  - entity: GateNote
+    on: {action: stamp}
+    policy: {steps: [{label: The lead, approvers: {role: Lead}}]}
 "#;
 
 const INVOICE: &str = r#"name: Invoice
@@ -46,12 +74,155 @@ actions:
       returns: {type: object}
       completion: The invoice is approved
       agent: {money: false, destructive: false, decides: true}
+  - name: settle
+    label: Settle (pays it; may refund another)
+    permission: write
+    params:
+      - {name: other, label: Other invoice}
+    contract:
+      effect: transactional_action
+      returns: {type: object}
+      completion: The invoice is settled
+      agent: {money: {amount: doc.total}, destructive: false, decides: false}
+  - name: bump
+    label: Bump (its total moves while it runs)
+    permission: write
+    contract:
+      effect: transactional_action
+      returns: {type: object}
+      completion: Bumped
+      agent: {money: {amount: doc.total}, destructive: false, decides: false}
+  - name: credit
+    label: Credit (its app's table records what moved)
+    permission: write
+    params:
+      - {name: amount, label: Amount, type: decimal}
+      - {name: moved, label: Moved, type: decimal}
+    contract:
+      effect: transactional_action
+      returns: {type: object}
+      completion: Credited
+      agent: {money: {amount: params.amount, currency: doc.currency}, destructive: false, decides: false}
 "#;
 
-const NOTE: &str =
-    "name: GateNote\nlabel: Note\nkind: master\nfields:\n  - {name: body, label: Body, type: data}\nagent:\n  money: false\n  decides: false\n  sends: false\n";
+const NOTE: &str = r#"name: GateNote
+label: Note
+kind: master
+fields:
+  - {name: body, label: Body, type: data}
+agent:
+  money: false
+  decides: false
+  sends: false
+actions:
+  - name: tidy
+    label: Tidy (its hook submits an invoice)
+    permission: write
+    params:
+      - {name: invoice, label: Invoice}
+    contract:
+      effect: transactional_action
+      returns: {type: object}
+      completion: Tidied
+      agent: {money: false, destructive: false, decides: false}
+  - name: stamp
+    label: Stamp (a lead approves it)
+    permission: write
+    contract:
+      effect: transactional_action
+      returns: {type: object}
+      completion: Stamped
+      agent: {money: false, destructive: false, decides: false}
+"#;
+
 /// Classified by nothing: an agent's change of it needs a person.
-const MEMO: &str = "name: Memo\nlabel: Memo\nkind: master\nfields:\n  - {name: body, label: Body, type: data}\n";
+const MEMO: &str = r#"name: Memo
+label: Memo
+kind: master
+fields:
+  - {name: body, label: Body, type: data}
+actions:
+  - name: unlock
+    label: Unlock
+    permission: write
+    params:
+      - {name: pin, label: PIN, secret: true}
+"#;
+
+/// A Campaigns-like entity: its records wait in `Queued` for the app to send them to a list (C:T1).
+const CAMPAIGN: &str = r#"name: Campaign
+label: Campaign
+kind: master
+fields:
+  - {name: title, label: Title, type: data}
+  - {name: list, label: List, type: data}
+  - {name: status, label: Status, type: select, options: [Draft, Queued, Sending, Sent, Dropped], default: Draft}
+agent:
+  money: false
+  decides: false
+  sends: {field: status, waiting: [Queued], sending: [Sending], done: [Sent], ended: [Dropped]}
+"#;
+
+/// A payment settling invoices it references in its child rows (C:T4).
+const PAYMENT: &str = r#"name: Payment
+label: Payment
+kind: document
+submittable: true
+fields:
+  - {name: currency, label: Currency, type: data}
+  - {name: amount, label: Amount, type: currency, currency: currency}
+  - {name: refs, label: References, type: table, of: PaymentRef}
+agent:
+  money: {amount: amount}
+  decides: false
+  sends: false
+"#;
+
+const PAYMENT_REF: &str = "name: PaymentRef\nlabel: Payment Reference\nkind: child\nfields:\n  - {name: invoice, label: Invoice, type: link, to: Invoice}\n";
+
+/// Payroll-like: its submit writes the amount it pays (C:N3 b).
+const PAYSLIP: &str = r#"name: Payslip
+label: Payslip
+kind: document
+submittable: true
+fields:
+  - {name: currency, label: Currency, type: data}
+  - {name: gross, label: Gross, type: decimal}
+  - {name: tax, label: Tax, type: decimal}
+  - {name: net, label: Net, type: currency, currency: currency}
+agent:
+  money: {amount: net}
+  decides: false
+  sends: false
+"#;
+
+/// A record with a service target: its due and state fields move with no one acting (C:T5).
+const TICKET: &str = r#"name: Ticket
+label: Ticket
+kind: master
+fields:
+  - {name: note, label: Note, type: data}
+  - {name: due_at, label: Due, type: datetime}
+  - {name: reply_state, label: Reply, type: data}
+targets:
+  - {name: reply, label: Reply, within: PT8H, met_when: "false", due_field: due_at, state_field: reply_state}
+"#;
+
+/// A Commerce-like refund: approving it is a manager's decision (its transition names a role).
+const REFUND: &str = r#"name: Refund
+label: Refund
+kind: master
+fields:
+  - {name: order, label: Order, type: link, to: Invoice}
+  - {name: note, label: Note, type: data}
+agent:
+  money: false
+  decides: false
+  sends: false
+"#;
+
+const CREDIT_SQL: &str =
+    "create table gatetest_credit (tenant_id uuid not null, id uuid not null, amount numeric not null, currency text not null, primary key (tenant_id, id));";
 
 fn package() -> Package {
     let files = BTreeMap::from([
@@ -59,37 +230,124 @@ fn package() -> Package {
         ("entities/invoice.yaml".to_string(), INVOICE.to_string()),
         ("entities/gate_note.yaml".to_string(), NOTE.to_string()),
         ("entities/memo.yaml".to_string(), MEMO.to_string()),
+        ("entities/campaign.yaml".to_string(), CAMPAIGN.to_string()),
+        ("entities/payment.yaml".to_string(), PAYMENT.to_string()),
+        ("entities/payment_ref.yaml".to_string(), PAYMENT_REF.to_string()),
+        ("entities/payslip.yaml".to_string(), PAYSLIP.to_string()),
+        ("entities/ticket.yaml".to_string(), TICKET.to_string()),
+        ("entities/refund.yaml".to_string(), REFUND.to_string()),
+        ("sql/001_credit.sql".to_string(), CREDIT_SQL.to_string()),
     ]);
     ferrum_meta::catalog::load_package_files(&files).expect("package")
 }
 
 /// Whether the last `approve` ran for a person at a screen (the app's own "a person decides" guard).
 static AT_SCREEN: AtomicBool = AtomicBool::new(false);
+/// The PIN the last `unlock` was given.
+static PIN_SEEN: Mutex<Option<String>> = Mutex::new(None);
+const PIN: &str = "pin-4411-never-shown";
 
 struct Invoices;
 
 #[async_trait::async_trait]
 impl ferrum_kernel::DocHook for Invoices {
-    async fn action(&self, hc: &mut ferrum_kernel::HookCtx<'_>, name: &str, _: &ferrum_kernel::Doc, _: &Value) -> Result<Option<Value>> {
-        if name != "approve" {
+    async fn action(&self, hc: &mut ferrum_kernel::HookCtx<'_>, name: &str, doc: &ferrum_kernel::Doc, params: &Value) -> Result<Option<Value>> {
+        let id = uid(doc);
+        match name {
+            "approve" => {
+                AT_SCREEN.store(hc.ctx.at_screen(), Ordering::SeqCst);
+                if !hc.ctx.at_screen() {
+                    return Err(ferrum_kernel::Error::Forbidden("a person approves an invoice at a screen".into()));
+                }
+                Ok(Some(json!({"approved": true})))
+            }
+            "settle" => {
+                // The sale's own payment, which references it in a child row: the same money.
+                let pay = obj(json!({"currency": doc["currency"], "amount": doc["total"], "refs": [{"invoice": id}]}));
+                let pay = hc.kernel.insert_tx(hc.ctx, hc.tx, "Payment", pay).await?;
+                hc.kernel.submit_tx(hc.ctx, hc.tx, "Payment", uid(&pay), None).await?;
+                // A refund of another order inside it: other money.
+                if let Some(other) = params.get("other").and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok()) {
+                    hc.kernel.submit_tx(hc.ctx, hc.tx, "Invoice", other, None).await?;
+                }
+                Ok(Some(json!({"settled": true})))
+            }
+            "bump" => {
+                hc.kernel.set_values_tx(hc.ctx, hc.tx, "Invoice", id, obj(json!({"total": "999.00"}))).await?;
+                Ok(Some(json!({"bumped": true})))
+            }
+            "credit" => {
+                sqlx::query("insert into gatetest_credit (tenant_id, id, amount, currency) values ($1, $2, $3::numeric, $4)")
+                    .bind(hc.ctx.tenant)
+                    .bind(Uuid::now_v7())
+                    .bind(params["moved"].as_str().map(str::to_string).unwrap_or_else(|| params["moved"].to_string()))
+                    .bind(doc["currency"].as_str().unwrap_or("EUR"))
+                    .execute(&mut **hc.tx)
+                    .await?;
+                Ok(Some(json!({"credited": true})))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+struct Notes;
+
+#[async_trait::async_trait]
+impl ferrum_kernel::DocHook for Notes {
+    async fn action(&self, hc: &mut ferrum_kernel::HookCtx<'_>, name: &str, doc: &ferrum_kernel::Doc, params: &Value) -> Result<Option<Value>> {
+        match name {
+            "tidy" => {
+                let invoice: Uuid = params["invoice"].as_str().and_then(|s| s.parse().ok()).expect("an invoice to submit");
+                hc.kernel.submit_tx(hc.ctx, hc.tx, "Invoice", invoice, None).await?;
+                Ok(Some(json!({"tidied": true})))
+            }
+            "stamp" => {
+                hc.kernel.set_values_tx(hc.ctx, hc.tx, "GateNote", uid(doc), obj(json!({"body": "stamped"}))).await?;
+                Ok(Some(json!({"stamped": true})))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+struct Memos;
+
+#[async_trait::async_trait]
+impl ferrum_kernel::DocHook for Memos {
+    async fn action(&self, _: &mut ferrum_kernel::HookCtx<'_>, name: &str, _: &ferrum_kernel::Doc, params: &Value) -> Result<Option<Value>> {
+        if name != "unlock" {
             return Ok(None);
         }
-        AT_SCREEN.store(hc.ctx.at_screen(), Ordering::SeqCst);
-        if !hc.ctx.at_screen() {
-            return Err(ferrum_kernel::Error::Forbidden("a person approves an invoice at a screen".into()));
-        }
-        Ok(Some(json!({"approved": true})))
+        *PIN_SEEN.lock().unwrap() = params["pin"].as_str().map(str::to_string);
+        Ok(Some(json!({"unlocked": true})))
+    }
+}
+
+/// Payroll-like: the net it pays is worked out when it is submitted.
+struct Payslips;
+
+#[async_trait::async_trait]
+impl ferrum_kernel::DocHook for Payslips {
+    async fn before_submit(&self, _: &mut ferrum_kernel::HookCtx<'_>, doc: &mut ferrum_kernel::Doc) -> Result<()> {
+        let n = |k: &str| doc.get(k).and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64())).unwrap_or(0.0);
+        let net = n("gross") - n("tax");
+        doc.insert("net".into(), json!(format!("{net:.2}")));
+        Ok(())
     }
 }
 
 fn register(hooks: &mut HookRegistry) {
     hooks.register("Invoice", Arc::new(Invoices));
+    hooks.register("GateNote", Arc::new(Notes));
+    hooks.register("Memo", Arc::new(Memos));
+    hooks.register("Payslip", Arc::new(Payslips));
 }
 
 static KIT: OnceCell<Kit> = OnceCell::const_new();
 
-/// A workspace, its administrator at a screen, a clerk who owns an agent the administrator made with `classes` and
-/// `limits`, and the agent's context as its requests have it.
+/// A workspace, its administrator at a screen, a clerk who owns an agent the administrator made, and the agent's context
+/// as its requests have it.
 struct Gate {
     kit: &'static Kit,
     ws: Workspace,
@@ -99,17 +357,28 @@ struct Gate {
     actx: Ctx,
 }
 
+/// [`gate_with`] for a clerk whose agent has `classes` and `limits`, granted every verb.
 async fn gate(slug: &str, classes: Value, limits: Value) -> Gate {
+    gate_with(slug, &["Clerk"], json!({"classes": classes, "limits": limits})).await
+}
+
+/// An owner holding `roles` and their agent made by the administrator with `agent`'s fields over the defaults (every verb
+/// on every entity).
+async fn gate_with(slug: &str, roles: &[&str], agent: Value) -> Gate {
     let app = App { id: "gatetest-hooks", packages: || Ok(vec![]), register, reports: Vec::new };
     let kit = KIT
         .get_or_init(|| async move { Kit::boot_with(&database("FERRUM_TEST_DATABASE_URL"), &[app], vec![package()], KernelSettings::default()).await })
         .await;
     let ws = kit.workspace(slug, &["gatetest"], Value::Null).await;
-    let owner = ws.user(&format!("owner@{slug}.test"), &["Clerk"]).await;
+    let owner = ws.user(&format!("owner@{slug}.test"), roles).await;
     let admin = at_screen(&kit.k, &ws.admin).await;
-    let grants = json!({"entities": {"*": ["read", "write", "create", "submit", "cancel", "delete"]}});
-    let made = kit.k.create_agent(&admin, &json!({"name": "Helper", "owner": owner.user, "grants": grants, "classes": classes, "limits": limits})).await;
-    let agent = uid(&made.expect("the agent"));
+    let mut fields = json!({"name": "Helper", "owner": owner.user, "grants": {"entities": {"*": ["read", "write", "create", "submit", "cancel", "delete"]}}});
+    for (k, v) in agent.as_object().cloned().unwrap_or_default() {
+        if !v.is_null() {
+            fields[k] = v;
+        }
+    }
+    let agent = uid(&kit.k.create_agent(&admin, &fields).await.expect("the agent"));
     let actx = kit.k.agent_ctx(&owner, agent).await.expect("the agent's context");
     Gate { kit, ws, admin, owner, agent, actx }
 }
@@ -121,15 +390,43 @@ impl Gate {
     async fn call(&self, capability: &str, input: Value, key: &str) -> Result<ferrum_kernel::capability::Receipt> {
         agent_call(self.k(), &self.actx, capability, input, key).await
     }
+    /// Another agent of the owner's, made by the administrator with `fields`: its id and context.
+    async fn another(&self, name: &str, fields: Value) -> (Uuid, Ctx) {
+        let mut all = json!({"name": name, "owner": self.owner.user, "grants": {"entities": {"*": ["read", "write", "create", "submit"]}}});
+        for (k, v) in fields.as_object().cloned().unwrap_or_default() {
+            all[k] = v;
+        }
+        let id = uid(&self.k().create_agent(&self.admin, &all).await.expect("another agent"));
+        (id, self.k().agent_ctx(&self.owner, id).await.expect("its context"))
+    }
     async fn invoice(&self, title: &str, total: &str) -> Uuid {
-        let doc = self.k().insert(&self.owner, "Invoice", obj(json!({"title": title, "currency": "EUR", "total": total}))).await.expect("an invoice");
+        self.invoice_in(title, total, "EUR").await
+    }
+    async fn invoice_in(&self, title: &str, total: &str, currency: &str) -> Uuid {
+        let doc = self.k().insert(&self.owner, "Invoice", obj(json!({"title": title, "currency": currency, "total": total}))).await.expect("an invoice");
         uid(&doc)
     }
-    async fn status(&self, id: Uuid) -> String {
+    /// One number the workspace's transaction reads (`$1` the workspace).
+    async fn scalar<T>(&self, sql: &str) -> T
+    where
+        T: for<'r> sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres> + Send + Unpin,
+    {
         let mut tx = self.k().db.tenant_tx(self.ws.tenant).await.unwrap();
-        let s: String = sqlx::query_scalar("select status from agent_request where id = $1").bind(id).fetch_one(&mut *tx).await.unwrap();
+        let v: T = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_string())).bind(self.ws.tenant).fetch_one(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
-        s
+        v
+    }
+    async fn exec(&self, sql: &str) {
+        let mut tx = self.k().db.tenant_tx(self.ws.tenant).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql.to_string())).bind(self.ws.tenant).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    async fn status(&self, id: Uuid) -> String {
+        self.scalar(&format!("select status from agent_request where tenant_id = $1 and id = '{id}'")).await
+    }
+    /// What this workspace's agents moved today in `code`, per the day's tally.
+    async fn spent(&self, code: &str) -> f64 {
+        self.scalar(&format!("select coalesce(sum(amount), 0)::float8 from agent_spend where tenant_id = $1 and currency = '{code}'")).await
     }
     async fn digest(&self, id: Uuid) -> String {
         self.k().agent_request(&self.owner, id).await.expect("the request")["digest"].as_str().unwrap().to_string()
@@ -137,11 +434,85 @@ impl Gate {
     async fn docstatus(&self, id: Uuid) -> i64 {
         self.k().get(&self.owner, "Invoice", id, false).await.unwrap()["docstatus"].as_i64().unwrap_or(0)
     }
+    /// Request `req` decided by the owner at a screen.
+    async fn approve(&self, req: Uuid) -> Value {
+        let screen = at_screen(self.k(), &self.owner).await;
+        self.k().decide_agent_request(&screen, req, true, &self.digest(req).await, None).await.expect("decided at a screen")
+    }
 }
 
 fn pending(r: &ferrum_kernel::capability::Receipt) -> Uuid {
     assert_eq!(r.request.as_ref().and_then(|q| q["status"].as_str()), Some("pending"), "a request waits: {r:?}");
     uid(&r.request.as_ref().unwrap()["id"])
+}
+
+fn failed_saying(out: &Value, says: &str) {
+    assert!(out["status"] == json!("failed") && out["failure"].as_str().is_some_and(|f| f.contains(says)), "failed saying {says:?}: {out}");
+}
+
+const EUR_100: &str = r#"{"money": {"EUR": {"per_call": "100", "per_day": "150"}}}"#;
+
+fn eur(per_call: &str, per_day: &str) -> Value {
+    json!({"money": {"EUR": {"per_call": per_call, "per_day": per_day}}})
+}
+
+#[test]
+fn submitting_a_campaign_to_a_list_needs_a_person() {
+    run(async {
+        let g = gate("gate-campaign", json!({}), json!({})).await;
+        let id = uid(&g.k().insert(&g.owner, "Campaign", obj(json!({"title": "Spring", "list": "everyone"}))).await.unwrap());
+        // Into the state its app sends from: external, which this workspace asks a person for (C:T1).
+        let r = g.call("gatetest.campaign.update", json!({"id": id, "values": {"status": "Queued"}}), "campaign-01").await.expect("asked");
+        pending(&r);
+        assert_eq!(g.k().get(&g.owner, "Campaign", id, false).await.unwrap()["status"], json!("Draft"), "nothing queued to send");
+    });
+}
+
+#[test]
+fn an_owners_api_key_cannot_decide_an_agents_request() {
+    run(async {
+        let g = gate("gate-key-decides", json!({}), json!({})).await;
+        let id = g.invoice("Keyed", "10.00").await;
+        let req = pending(&g.call("gatetest.invoice.submit", json!({"id": id}), "key-decide-1").await.unwrap());
+        let shown = g.digest(req).await;
+        // A context made outside a browser's session: the owner's key, a job, a script (guard: decide-person-only).
+        let key = Ctx { made: Made::Key, ..at_screen(g.k(), &g.owner).await };
+        refused(g.k().decide_agent_request(&key, req, true, &shown, None).await, "at screen", "is done by a person at a screen");
+        refused(g.k().decide_agent_request(&g.actx, req, true, &shown, None).await, "at screen", "is done by a person at a screen");
+        assert_eq!(g.status(req).await, "pending");
+    });
+}
+
+#[test]
+fn an_automation_a_job_or_the_assistant_cannot_decide() {
+    run(async {
+        let g = gate("gate-not-people", json!({}), json!({})).await;
+        let id = g.invoice("Programs", "10.00").await;
+        let req = pending(&g.call("gatetest.invoice.submit", json!({"id": id}), "programs-01").await.unwrap());
+        let shown = g.digest(req).await;
+        let screen = at_screen(g.k(), &g.owner).await;
+        for made in [Made::Automation, Made::Job, Made::Assistant, Made::Approval] {
+            let ctx = Ctx { made, ..screen.clone() };
+            refused(g.k().decide_agent_request(&ctx, req, true, &shown, None).await, "at screen", "is done by a person at a screen");
+        }
+        assert_eq!((g.status(req).await, g.docstatus(id).await), ("pending".to_string(), 0));
+    });
+}
+
+#[test]
+fn a_deciding_request_runs_as_its_approver_at_the_screen() {
+    run(async {
+        // No ceiling in any currency: a deciding request is the approver's own act, so none is asked of it.
+        let g = gate("gate-decides", json!({}), json!({})).await;
+        let id = g.invoice("Decided", "10.00").await;
+        let req = pending(&g.call("gatetest.invoice.approve", json!({"id": id, "params": {}}), "decides-0001").await.unwrap());
+        AT_SCREEN.store(false, Ordering::SeqCst);
+        let out = g.approve(req).await;
+        assert_eq!(out["status"], json!("done"), "{out}");
+        assert!(AT_SCREEN.load(Ordering::SeqCst), "the app's at-screen guard passed: the approver decided, not the agent");
+        let asked: Option<Uuid> = g.scalar("select asked_by from logic_effect where tenant_id = $1 and effect_key like '~agent:%decides-0001'").await;
+        assert_eq!(asked, Some(g.agent), "the receipt names the agent that asked");
+    });
 }
 
 #[test]
@@ -176,6 +547,134 @@ fn unclassified_needs_a_person() {
         let g = gate("gate-unclassified", json!({}), json!({})).await;
         let r = g.call("gatetest.memo.create", json!({"values": {"body": "x"}}), "memo-0001").await.expect("asked");
         pending(&r);
+    });
+}
+
+#[test]
+fn an_agent_cannot_approve_a_refund_itself() {
+    run(async {
+        let all = json!({"money": "allowed", "external": "allowed", "destructive": "allowed"});
+        let g = gate_with("gate-refund", &["Clerk", "Manager"], json!({"classes": all, "limits": eur("1000", "1000")})).await;
+        let order = g.invoice("Sold", "40.00").await;
+        let refund = uid(&g.k().insert(&g.owner, "Refund", obj(json!({"order": order, "note": "broken"}))).await.unwrap());
+        // Its owner is a manager, and the agent may do everything it may: approving is still a decision (C:U2).
+        let req = pending(&g.call("gatetest.refund.transition.approve", json!({"id": refund}), "refund-0001").await.unwrap());
+        let state = g.k().get(&g.owner, "Refund", refund, false).await.unwrap()["workflow_state"].clone();
+        assert_eq!(state, json!("Requested"), "not approved");
+        refused(g.k().decide_agent_request(&g.actx, req, true, &g.digest(req).await, None).await, "at screen", "is done by a person at a screen");
+    });
+}
+
+#[test]
+fn a_step_inside_beyond_the_allowance_refuses_the_call() {
+    run(async {
+        let g = gate("gate-step-inside", json!({}), json!({})).await;
+        let invoice = g.invoice("Inside", "10.00").await;
+        let note = uid(&g.k().insert(&g.owner, "GateNote", obj(json!({"body": "tidy me"}))).await.unwrap());
+        // The action says it is transactional; its hook submits an invoice, which moves money the table does not allow.
+        let r = g.call("gatetest.gate_note.tidy", json!({"id": note, "params": {"invoice": invoice}}), "inside-0001").await;
+        refused(r, "agent step", "would be money");
+        assert_eq!(g.docstatus(invoice).await, 0, "nothing of the call stayed (guard: allowance-subset)");
+    });
+}
+
+#[test]
+fn reactions_that_need_a_person_are_asked_before_the_run() {
+    run(async {
+        let g = gate("gate-reactions", json!({}), json!({})).await;
+        g.exec("insert into webhook (tenant_id, id, name, url, topics) values ($1, gen_random_uuid(), 'it', 'https://hooks.invalid/it', array['GateNote.created'])")
+            .await;
+        // Creating a note is transactional; a webhook hears it, which reaches outside: asked before anything runs.
+        let r = g.call("gatetest.gate_note.create", json!({"values": {"body": "heard outside"}}), "reaction-01").await.expect("asked");
+        pending(&r);
+        let made: i64 = g.scalar("select count(*) from gate_note where tenant_id = $1 and body = 'heard outside'").await;
+        assert_eq!(made, 0, "nothing was created");
+    });
+}
+
+#[test]
+fn nested_money_of_the_same_record_family_counts_once() {
+    run(async {
+        let g = gate("gate-nested", json!({"money": "allowed"}), eur("100", "150")).await;
+        let id = g.invoice("Sale", "80.00").await;
+        // Settling it submits its own payment, which references it in a child row: the same 80, counted once (C:N3 a).
+        let r = g.call("gatetest.invoice.settle", json!({"id": id, "params": {}}), "nested-0001").await.expect("within one call's 100");
+        assert!(r.request.is_none(), "{r:?}");
+        assert_eq!(g.spent("EUR").await, 80.0, "counted once, not 160");
+    });
+}
+
+#[test]
+fn other_money_inside_counts_in_full() {
+    run(async {
+        let g = gate("gate-other-money", json!({"money": "allowed"}), eur("200", "500")).await;
+        let sale = g.invoice("Sale", "80.00").await;
+        let other = g.invoice("Another order's refund", "30.00").await;
+        g.call("gatetest.invoice.settle", json!({"id": sale, "params": {"other": other}}), "other-00001").await.expect("within 200");
+        assert_eq!(g.spent("EUR").await, 110.0, "the sale's 80 and the other order's 30 (C:T4)");
+    });
+}
+
+#[test]
+fn money_in_another_currency_counts_on_its_own() {
+    run(async {
+        let limits = json!({"money": {"EUR": {"per_call": "100", "per_day": "150"}, "USD": {"per_call": "100", "per_day": "150"}}});
+        let g = gate("gate-currencies", json!({"money": "allowed"}), limits).await;
+        let eur = g.invoice_in("Euros", "80.00", "EUR").await;
+        let usd = g.invoice_in("Dollars", "80.00", "USD").await;
+        g.call("gatetest.invoice.submit", json!({"id": eur}), "currency-001").await.expect("80 EUR");
+        g.call("gatetest.invoice.submit", json!({"id": usd}), "currency-002").await.expect("80 USD: not 160 of one currency");
+        assert_eq!((g.spent("EUR").await, g.spent("USD").await), (80.0, 80.0));
+        let none = g.invoice_in("Pounds", "1.00", "GBP").await;
+        pending(&g.call("gatetest.invoice.submit", json!({"id": none}), "currency-003").await.unwrap());
+    });
+}
+
+#[test]
+fn an_amount_the_operation_writes_is_counted_as_written() {
+    run(async {
+        let g = gate("gate-written", json!({"money": "allowed"}), eur("100", "1000")).await;
+        // The stored net is stale (10); submitting works it out (90 - 20) and pays that.
+        let slip = g.k().insert(&g.owner, "Payslip", obj(json!({"currency": "EUR", "gross": "90", "tax": "20", "net": "10.00"}))).await.unwrap();
+        g.call("gatetest.payslip.submit", json!({"id": uid(&slip)}), "written-0001").await.expect("submitted");
+        assert_eq!(g.spent("EUR").await, 70.0, "the amount as the operation wrote it, not as read before (C:N3 b)");
+    });
+}
+
+#[test]
+fn money_its_app_tables_moved_is_counted() {
+    run(async {
+        let g = gate("gate-app-tables", json!({"money": "allowed"}), eur("100", "1000")).await;
+        let id = g.invoice("Credited", "10.00").await;
+        // It says it moves 5; its app's own money table records 40.
+        g.call("gatetest.invoice.credit", json!({"id": id, "params": {"amount": "5", "moved": "40"}}), "tables-0001").await.expect("credited");
+        assert_eq!(g.spent("EUR").await, 40.0, "the larger of what it said and what its tables recorded (C:T3)");
+    });
+}
+
+#[test]
+fn a_doc_amount_that_moves_during_its_action_is_refused() {
+    run(async {
+        let g = gate("gate-moving-amount", json!({"money": "allowed"}), eur("100", "1000")).await;
+        let id = g.invoice("Moving", "20.00").await;
+        refused(g.call("gatetest.invoice.bump", json!({"id": id, "params": {}}), "bump-000001").await, "agent step", "changed while it ran");
+        let total = g.k().get(&g.owner, "Invoice", id, false).await.unwrap()["total"].clone();
+        assert!(total.as_str().is_some_and(|t| t.starts_with("20")), "nothing of it stayed: {total}");
+    });
+}
+
+#[test]
+fn money_in_a_reaction_needs_a_person() {
+    run(async {
+        let g = gate("gate-reaction-money", json!({"money": "allowed"}), eur("1000", "1000")).await;
+        let rule = json!({"name": "bill it", "entity": "GateNote", "event": "created",
+            "actions": [{"type": "invoke", "capability": "gatetest.invoice.submit", "input": {"id": "doc.body"}}]});
+        ferrum_kernel::automation::save(g.k(), &g.admin, &obj(rule)).await.expect("an automation that moves money");
+        // Its amount is known only when the automation runs: a person decides, whatever the ceilings.
+        let r = g.call("gatetest.gate_note.create", json!({"values": {"body": "x"}}), "react-money1").await.expect("asked");
+        let req = pending(&r);
+        let reason = r.request.as_ref().unwrap()["reason"].as_str().unwrap_or_default().to_string();
+        assert!(reason.contains("money"), "{reason} ({req})");
     });
 }
 
@@ -221,17 +720,14 @@ fn approving_runs_once_as_the_agent_with_the_approver_on_the_receipt() {
         let g = gate("gate-approve", json!({}), json!({})).await;
         let id = g.invoice("Approved", "75.00").await;
         let req = pending(&g.call("gatetest.invoice.submit", json!({"id": id}), "approve-0001").await.unwrap());
-        let screen = at_screen(g.k(), &g.owner).await;
-        let done = g.k().decide_agent_request(&screen, req, true, &g.digest(req).await, None).await.expect("approved at a screen");
+        let done = g.approve(req).await;
         assert_eq!(done["status"], json!("done"), "{done}");
         assert_eq!(g.docstatus(id).await, 1, "submitted once, by the approved run");
-        let mut tx = g.k().db.tenant_tx(g.ws.tenant).await.unwrap();
-        let by: Option<Uuid> =
-            sqlx::query_scalar("select approved_by from logic_effect where effect_key like '~agent:%approve-0001'").fetch_one(&mut *tx).await.unwrap();
-        tx.commit().await.unwrap();
+        let by: Option<Uuid> = g.scalar("select approved_by from logic_effect where tenant_id = $1 and effect_key like '~agent:%approve-0001'").await;
         assert_eq!(by, Some(g.owner.user), "the approver is on its receipt");
         let again = g.call("gatetest.invoice.submit", json!({"id": id}), "approve-0001").await.expect("asked again");
         assert_eq!(again.request.as_ref().and_then(|q| q["status"].as_str()), Some("done"), "{again:?}");
+        let screen = at_screen(g.k(), &g.owner).await;
         refused(g.k().decide_agent_request(&screen, req, true, &g.digest(req).await, None).await, "conflict", "this request is done");
     });
 }
@@ -268,45 +764,165 @@ fn a_record_changed_by_set_values_fails_the_approval() {
         let g = gate("gate-changed", json!({}), json!({})).await;
         let id = g.invoice("Changed", "40.00").await;
         let req = pending(&g.call("gatetest.invoice.submit", json!({"id": id}), "changed-0001").await.unwrap());
-        let shown = g.digest(req).await;
         let system = Ctx::system(g.ws.tenant, g.owner.schema.clone());
-        g.k().set_values(&system, "Invoice", id, obj(json!({"total": "4000.00"}))).await.expect("changed behind the approver's back");
-        let screen = at_screen(g.k(), &g.owner).await;
-        let out = g.k().decide_agent_request(&screen, req, true, &shown, None).await.expect("decided");
-        assert_eq!(
-            (out["status"].clone(), out["failure"].as_str().is_some_and(|f| f.contains("the record or its files changed"))),
-            (json!("failed"), true),
-            "{out}"
-        );
+        g.k().set_values(&system, "Invoice", id, obj(json!({"title": "Changed behind the approver's back"}))).await.expect("changed");
+        failed_saying(&g.approve(req).await, "the record or its files changed");
         assert_eq!(g.docstatus(id).await, 0, "not submitted");
     });
 }
 
 #[test]
-fn an_owners_api_key_cannot_decide_an_agents_request() {
+fn an_attachment_added_or_replaced_fails_the_approval() {
     run(async {
-        let g = gate("gate-key-decides", json!({}), json!({})).await;
-        let id = g.invoice("Keyed", "10.00").await;
-        let req = pending(&g.call("gatetest.invoice.submit", json!({"id": id}), "key-decide-1").await.unwrap());
-        let shown = g.digest(req).await;
-        // A context made outside a browser's session: the owner's key, a job, a script (guard: decide-person-only).
-        refused(g.k().decide_agent_request(&g.owner, req, true, &shown, None).await, "at screen", "is done by a person at a screen");
-        refused(g.k().decide_agent_request(&g.actx, req, true, &shown, None).await, "at screen", "is done by a person at a screen");
-        assert_eq!(g.status(req).await, "pending");
+        let g = gate("gate-attachment", json!({}), json!({})).await;
+        let attach = |id: Uuid, file: Uuid, sha: &str| {
+            format!(
+                "insert into file_object (tenant_id, id, entity, record_id, file_name, content_type, size_bytes, storage_key, sha256) \
+                 values ($1, '{file}', 'Invoice', '{id}', 'a.pdf', 'application/pdf', 3, 'k/{file}', '{sha}')"
+            )
+        };
+        // Added after it was asked.
+        let added = g.invoice("Added", "10.00").await;
+        let req = pending(&g.call("gatetest.invoice.submit", json!({"id": added}), "attach-0001").await.unwrap());
+        g.exec(&attach(added, Uuid::now_v7(), "aaa")).await;
+        failed_saying(&g.approve(req).await, "the record or its files changed");
+        // Replaced: the same file, other content.
+        let replaced = g.invoice("Replaced", "10.00").await;
+        let file = Uuid::now_v7();
+        g.exec(&attach(replaced, file, "bbb")).await;
+        let req = pending(&g.call("gatetest.invoice.submit", json!({"id": replaced}), "attach-0002").await.unwrap());
+        g.exec(&format!("update file_object set sha256 = 'ccc' where tenant_id = $1 and id = '{file}'")).await;
+        failed_saying(&g.approve(req).await, "the record or its files changed");
+        assert_eq!((g.docstatus(added).await, g.docstatus(replaced).await), (0, 0));
     });
 }
 
 #[test]
-fn a_deciding_request_runs_as_its_approver_at_the_screen() {
+fn a_target_moving_does_not_fail_the_approval() {
     run(async {
-        let g = gate("gate-decides", json!({}), json!({})).await;
-        let id = g.invoice("Decided", "10.00").await;
-        let req = pending(&g.call("gatetest.invoice.approve", json!({"id": id, "params": {}}), "decides-0001").await.unwrap());
+        let g = gate("gate-target", json!({}), json!({})).await;
+        let id = uid(&g.k().insert(&g.owner, "Ticket", obj(json!({"note": "slow printer"}))).await.unwrap());
+        let req = pending(&g.call("gatetest.ticket.update", json!({"id": id, "values": {"note": "printer replaced"}}), "target-0001").await.unwrap());
+        // The service target's clock moves with no one acting, and its version and time with it.
+        let system = Ctx::system(g.ws.tenant, g.owner.schema.clone());
+        g.k().set_values(&system, "Ticket", id, obj(json!({"due_at": "2030-01-01T00:00:00Z", "reply_state": "breached"}))).await.expect("the clock");
+        assert_eq!(g.approve(req).await["status"], json!("done"), "what was shown is unchanged (C:T5)");
+    });
+}
+
+#[test]
+fn amount_schema_or_operation_changed_fails_it() {
+    run(async {
+        let g = gate("gate-pinned", json!({}), json!({})).await;
+        let system = Ctx::system(g.ws.tenant, g.owner.schema.clone());
+        // The amount.
+        let id = g.invoice("Amount", "40.00").await;
+        let req = pending(&g.call("gatetest.invoice.submit", json!({"id": id}), "pinned-0001").await.unwrap());
+        g.k().set_values(&system, "Invoice", id, obj(json!({"total": "4000.00"}))).await.expect("a new amount");
+        failed_saying(&g.approve(req).await, "the amount changed from 40");
+        // The workspace's configuration: a request that moves money is bound to the schema it was asked under.
+        let id = g.invoice("Schema", "40.00").await;
+        let req = pending(&g.call("gatetest.invoice.submit", json!({"id": id}), "pinned-0002").await.unwrap());
         let screen = at_screen(g.k(), &g.owner).await;
-        AT_SCREEN.store(false, Ordering::SeqCst);
-        let out = g.k().decide_agent_request(&screen, req, true, &g.digest(req).await, None).await.expect("decided");
-        assert_eq!(out["status"], json!("done"), "{out}");
-        assert!(AT_SCREEN.load(Ordering::SeqCst), "the app's at-screen guard passed: the approver decided, not the agent");
+        let mut changed = (*screen.schema).clone();
+        changed.version += 1000;
+        let later = Ctx { schema: Arc::new(changed), ..screen.clone() };
+        failed_saying(&g.k().decide_agent_request(&later, req, true, &g.digest(req).await, None).await.unwrap(), "the workspace changed");
+        // The operation as installed.
+        let id = g.invoice("Operation", "40.00").await;
+        let req = pending(&g.call("gatetest.invoice.approve", json!({"id": id, "params": {}}), "pinned-0003").await.unwrap());
+        let mut changed = (*screen.schema).clone();
+        changed.version += 2000;
+        let mut invoice = (*changed.entities["Invoice"]).clone();
+        let approve = invoice.def.actions.iter_mut().find(|a| a.name == "approve").unwrap();
+        approve.contract.as_mut().unwrap().completion = Some("The invoice is approved twice".into());
+        changed.entities.insert("Invoice".into(), Arc::new(invoice));
+        let later = Ctx { schema: Arc::new(changed), ..screen.clone() };
+        failed_saying(&g.k().decide_agent_request(&later, req, true, &g.digest(req).await, None).await.unwrap(), "the operation changed");
+    });
+}
+
+#[test]
+fn a_day_bound_request_expires_at_the_end_of_its_day() {
+    run(async {
+        let g = gate("gate-day-bound", json!({}), json!({})).await;
+        let id = g.invoice("Today", "10.00").await;
+        let req = pending(&g.call("gatetest.invoice.submit", json!({"id": id}), "day-bound-01").await.unwrap());
+        // No time zone set: the workspace's day is UTC's (C:N8, guard: expiry).
+        let within: bool = g
+            .scalar(&format!(
+                "select expires_at <= ((current_date + 1)::timestamp at time zone 'UTC') from agent_request where tenant_id = $1 and id = '{req}'"
+            ))
+            .await;
+        assert!(within, "a request that moves money expires with its day");
+        g.exec(&format!("update agent_request set expires_at = now() - interval '1 second' where tenant_id = $1 and id = '{req}'")).await;
+        g.k().maintenance().await.expect("maintenance");
+        assert_eq!(g.status(req).await, "expired");
+        let screen = at_screen(g.k(), &g.owner).await;
+        refused(g.k().decide_agent_request(&screen, req, true, &g.digest(req).await, None).await, "conflict", "this request is expired");
+    });
+}
+
+#[test]
+fn an_approved_run_moves_no_more_than_shown() {
+    run(async {
+        let g = gate("gate-no-more", json!({}), json!({})).await;
+        let id = g.invoice("Credited", "10.00").await;
+        // Shown as moving 5; its app's table would record 40.
+        let req = pending(&g.call("gatetest.invoice.credit", json!({"id": id, "params": {"amount": "5", "moved": "40"}}), "no-more-0001").await.unwrap());
+        failed_saying(&g.approve(req).await, "more than was approved");
+        let rows: i64 = g.scalar("select count(*) from gatetest_credit where tenant_id = $1").await;
+        assert_eq!(rows, 0, "nothing of the run stayed");
+    });
+}
+
+#[test]
+fn approval_refused_while_agents_are_off_or_the_class_is_forbidden_now() {
+    run(async {
+        let g = gate("gate-off-now", json!({}), json!({})).await;
+        let id = g.invoice("Off", "10.00").await;
+        let req = pending(&g.call("gatetest.invoice.submit", json!({"id": id}), "off-now-0001").await.unwrap());
+        let switch = |on: bool| obj(json!({"agents": {"enabled": on}}));
+        g.k().update_tenant_settings(&g.admin, &switch(false)).await.expect("agents off");
+        let screen = at_screen(g.k(), &g.owner).await;
+        refused(g.k().decide_agent_request(&screen, req, true, &g.digest(req).await, None).await, "conflict", "agents are off");
+        assert_eq!(g.status(req).await, "pending", "it still waits");
+        g.k().update_tenant_settings(&g.admin, &switch(true)).await.expect("agents on");
+        let revision = g.k().agent(&g.admin, g.agent).await.unwrap()["revision"].clone();
+        g.k().update_agent(&g.admin, g.agent, &json!({"revision": revision, "classes": {"money": "forbidden"}})).await.expect("money forbidden");
+        failed_saying(&g.approve(req).await, "money is forbidden now");
+        assert_eq!(g.docstatus(id).await, 0);
+    });
+}
+
+#[test]
+fn a_pause_never_waits_and_stops_an_uncommitted_write() {
+    run(async {
+        let g = gate("gate-pause", json!({}), json!({})).await;
+        g.k().set_agent_state(&g.admin, g.agent, "pause").await.expect("paused");
+        // A context made before the pause: the statement before commit refuses its write (guard: still-before-commit).
+        refused(g.call("gatetest.gate_note.create", json!({"values": {"body": "late"}}), "pause-00001").await, "conflict", "paused, revoked or changed");
+    });
+}
+
+#[test]
+fn a_role_approves_and_the_owner_cannot() {
+    run(async {
+        let g = gate_with("gate-role", &["Clerk", "Approver"], json!({"approver_role": "Approver"})).await;
+        let approver = g.ws.user("approver@gate-role.test", &["Approver"]).await;
+        let id = g.invoice("By a role", "10.00").await;
+        let req = pending(&g.call("gatetest.invoice.submit", json!({"id": id}), "role-000001").await.unwrap());
+        let shown = g.digest(req).await;
+        let owner = at_screen(g.k(), &g.owner).await;
+        refused(g.k().decide_agent_request(&owner, req, true, &shown, None).await, "forbidden", "not yours to decide");
+        // Not even standing in for an approver who is away (guard: approver-not-owner).
+        let today = chrono::Utc::now().date_naive();
+        g.k().set_away(&approver, approver.user, today, today, g.owner.user, "on leave").await.expect("away");
+        refused(g.k().decide_agent_request(&owner, req, true, &shown, None).await, "forbidden", "its owner does not approve");
+        assert_eq!(g.status(req).await, "pending");
+        let screen = at_screen(g.k(), &approver).await;
+        let done = g.k().decide_agent_request(&screen, req, true, &shown, None).await.expect("the role decides");
+        assert_eq!((done["status"].clone(), done["decided_by"].clone()), (json!("done"), json!(approver.user)), "{done}");
     });
 }
 
@@ -318,18 +934,20 @@ fn agents_never_decide() {
         let req = pending(&g.call("gatetest.invoice.submit", json!({"id": id}), "never-00001").await.unwrap());
         let shown = g.digest(req).await;
         // Inside an agent's request, even as the system or a person's screen context: no decision (row 13).
-        let inside = Trace { agent: Arc::new(std::sync::OnceLock::from(g.agent)), ..Default::default() };
+        let inside = || Trace { agent: Arc::new(std::sync::OnceLock::from(g.agent)), ..Default::default() };
         let screen = at_screen(g.k(), &g.owner).await;
-        refused(inside.scope(g.k().decide_agent_request(&screen, req, true, &shown, None)).await, "at screen", "is done by a person at a screen");
-        let inside = Trace { agent: Arc::new(std::sync::OnceLock::from(g.agent)), ..Default::default() };
-        refused(inside.scope(g.k().decide_approval(&g.owner, "Invoice", id, true, None)).await, "at screen", "is done by a person at a screen");
+        refused(inside().scope(g.k().decide_agent_request(&screen, req, true, &shown, None)).await, "at screen", "is done by a person at a screen");
+        refused(inside().scope(g.k().decide_approval(&g.owner, "Invoice", id, true, None)).await, "at screen", "is done by a person at a screen");
+        let system = Ctx::system(g.ws.tenant, g.owner.schema.clone());
+        refused(inside().scope(g.k().decide_approval(&system, "Invoice", id, true, None)).await, "at screen", "is done by a person at a screen");
+        refused(g.k().decide_approval(&g.actx, "Invoice", id, true, None).await, "at screen", "is done by a person at a screen");
     });
 }
 
 #[test]
 fn ceilings_per_call_and_per_day() {
     run(async {
-        let limits = json!({"money": {"EUR": {"per_call": "100", "per_day": "150"}}});
+        let limits: Value = serde_json::from_str(EUR_100).unwrap();
         let g = gate("gate-ceilings", json!({"money": "allowed"}), limits).await;
         let small = g.invoice("Small", "80.00").await;
         let r = g.call("gatetest.invoice.submit", json!({"id": small}), "ceiling-0001").await.expect("within one call's ceiling: runs");
@@ -343,14 +961,132 @@ fn ceilings_per_call_and_per_day() {
 }
 
 #[test]
+fn two_calls_at_once_cannot_pass_the_day() {
+    run(async {
+        let g = gate("gate-day-race", json!({"money": "allowed"}), eur("100", "150")).await;
+        let (a, b) = (g.invoice("One", "80.00").await, g.invoice("Two", "80.00").await);
+        let (x, y) = tokio::join!(
+            g.call("gatetest.invoice.submit", json!({"id": a}), "day-race-001"),
+            g.call("gatetest.invoice.submit", json!({"id": b}), "day-race-002")
+        );
+        assert_eq!([x.is_ok(), y.is_ok()].iter().filter(|o| **o).count(), 1, "one passes, the other sees the first's 80: {x:?} {y:?}");
+        assert_eq!(g.spent("EUR").await, 80.0);
+    });
+}
+
+#[test]
 fn create_and_submit_in_one_call_needs_a_person() {
     run(async {
-        let g = gate("gate-create-submit", json!({"money": "allowed"}), json!({"money": {"EUR": {"per_call": "1000", "per_day": "1000"}}})).await;
+        let g = gate("gate-create-submit", json!({"money": "allowed"}), eur("1000", "1000")).await;
         let r = g
             .call("gatetest.invoice.create", json!({"values": {"title": "New", "currency": "EUR", "total": "10.00"}, "submit": true}), "create-sub-1")
             .await
             .expect("asked");
         pending(&r);
+    });
+}
+
+#[test]
+fn a_business_approval_asked_by_an_agent_completes_as_it() {
+    run(async {
+        let g = gate("gate-business", json!({}), json!({})).await;
+        let lead = g.ws.user("lead@gate-business.test", &["Lead"]).await;
+        let note = uid(&g.k().insert(&g.owner, "GateNote", obj(json!({"body": "to stamp"}))).await.unwrap());
+        // The agent may stamp at once; the workspace's policy asks its lead (BD-19).
+        let r = g.call("gatetest.gate_note.stamp", json!({"id": note, "params": {}}), "business-001").await.expect("parked for the lead");
+        assert!(r.request.is_none(), "not the agent's request: the business's approval: {r:?}");
+        let lead = at_screen(g.k(), &lead).await;
+        g.k().decide_approval(&lead, "GateNote", note, true, Some("fine")).await.expect("the lead approves");
+        let by: Option<Uuid> = g
+            .scalar(&format!(
+                "select agent_id from audit_event where tenant_id = $1 and record_id = '{note}' and diff::text like '%stamped%' order by id desc limit 1"
+            ))
+            .await;
+        assert_eq!(by, Some(g.agent), "it completed as the agent that asked");
+    });
+}
+
+#[test]
+fn a_read_only_agent_takes_no_role_gated_transition() {
+    run(async {
+        let g = gate_with("gate-read-only", &["Clerk", "Manager"], json!({"grants": {"entities": {"*": ["read"]}}})).await;
+        let order = g.invoice("Sold", "40.00").await;
+        let refund = uid(&g.k().insert(&g.owner, "Refund", obj(json!({"order": order}))).await.unwrap());
+        refused(g.call("gatetest.refund.transition.approve", json!({"id": refund}), "read-only-01").await, "permission denied", "");
+        let asked: i64 = g.scalar("select count(*) from agent_request where tenant_id = $1").await;
+        assert_eq!(asked, 0, "nothing asked of anyone");
+    });
+}
+
+#[test]
+fn platform_operations_need_naming() {
+    run(async {
+        let g = gate("gate-platform", json!({}), json!({})).await;
+        let notify = json!({"user": g.owner.user, "title": "hello"});
+        refused(g.call("ferrum.notify", notify, "platform-001").await, "permission denied", "you may not use ferrum.notify");
+    });
+}
+
+#[test]
+fn fifty_waiting_and_asks_per_day() {
+    run(async {
+        let g = gate("gate-fifty", json!({}), json!({"asks_per_day": 100})).await;
+        for i in 0..50 {
+            pending(&g.call("gatetest.memo.create", json!({"values": {"body": format!("m{i}")}}), &format!("fifty-{i:04}")).await.unwrap());
+        }
+        refused(g.call("gatetest.memo.create", json!({"values": {"body": "one more"}}), "fifty-0050").await, "rate limited", "50 requests waiting");
+        let (_, few) = g.another("Few asks", json!({"limits": {"asks_per_day": 2}})).await;
+        for i in 0..2 {
+            pending(&agent_call(g.k(), &few, "gatetest.memo.create", json!({"values": {"body": format!("f{i}")}}), &format!("few-asks-{i}")).await.unwrap());
+        }
+        refused(agent_call(g.k(), &few, "gatetest.memo.create", json!({"values": {"body": "f2"}}), "few-asks-2").await, "rate limited", "asked 2 today");
+    });
+}
+
+#[test]
+fn approvers_are_told_once_in_ten_minutes() {
+    run(async {
+        let g = gate("gate-told", json!({}), json!({})).await;
+        let told = || g.scalar::<i64>("select count(*) from notification where tenant_id = $1 and entity = 'AgentRequest'");
+        for i in 0..3 {
+            pending(&g.call("gatetest.memo.create", json!({"values": {"body": format!("t{i}")}}), &format!("told-0000{i}")).await.unwrap());
+        }
+        assert_eq!(told().await, 1, "three requests, one notice");
+        g.exec(&format!("update agent set last_notice_at = now() - interval '11 minutes' where tenant_id = $1 and id = '{}'", g.agent)).await;
+        pending(&g.call("gatetest.memo.create", json!({"values": {"body": "later"}}), "told-00009").await.unwrap());
+        assert_eq!(told().await, 2, "told again after ten minutes");
+    });
+}
+
+#[test]
+fn secret_parameters_are_sealed() {
+    run(async {
+        let g = gate("gate-secret", json!({}), json!({})).await;
+        let memo = uid(&g.k().insert(&g.owner, "Memo", obj(json!({"body": "locked"}))).await.unwrap());
+        let req = pending(&g.call("gatetest.memo.unlock", json!({"id": memo, "params": {"pin": PIN}}), "secret-0001").await.unwrap());
+        let kept: String = g.scalar(&format!("select input::text || secret_params::text from agent_request where tenant_id = $1 and id = '{req}'")).await;
+        assert!(!kept.contains(PIN) && kept.contains("pin"), "the PIN is in the vault, not the request (guard: secrets-sealed): {kept}");
+        let audit: i64 = g.scalar(&format!("select count(*) from audit_event where tenant_id = $1 and diff::text like '%{PIN}%'")).await;
+        assert_eq!(audit, 0, "nor in the audit trail");
+        let view = g.k().agent_request(&g.owner, req).await.unwrap();
+        assert_eq!(view["input"]["params"]["pin"], json!("[redacted]"), "{view}");
+        assert_eq!(g.approve(req).await["status"], json!("done"));
+        assert_eq!(PIN_SEEN.lock().unwrap().as_deref(), Some(PIN), "the approved run was given it");
+    });
+}
+
+#[test]
+fn a_done_request_answers_after_its_receipt_is_gone() {
+    run(async {
+        let g = gate("gate-receipt-gone", json!({}), json!({})).await;
+        let id = g.invoice("Kept", "10.00").await;
+        let req = pending(&g.call("gatetest.invoice.submit", json!({"id": id}), "gone-000001").await.unwrap());
+        g.approve(req).await;
+        g.exec("delete from logic_effect where tenant_id = $1 and effect_key like '~agent:%gone-000001'").await;
+        let again = g.call("gatetest.invoice.submit", json!({"id": id}), "gone-000001").await.expect("answered, not run again");
+        assert_eq!(again.request.as_ref().and_then(|q| q["status"].as_str()), Some("done"), "{again:?}");
+        assert!(again.result["note"].as_str().is_some_and(|n| n.contains("its receipt was kept for")), "{again:?}");
+        assert_eq!(uid(&again.result), id, "what it changed is still named");
     });
 }
 
@@ -366,11 +1102,29 @@ fn revoking_cancels_waiting_requests() {
 }
 
 #[test]
-fn platform_operations_need_naming() {
+fn maintenance_skips_held_and_moving_workspaces() {
     run(async {
-        let g = gate("gate-platform", json!({}), json!({})).await;
-        let notify = json!({"user": g.owner.user, "title": "hello"});
-        refused(g.call("ferrum.notify", notify, "platform-001").await, "permission denied", "you may not use ferrum.notify");
+        let free = gate("gate-upkeep-free", json!({}), json!({})).await;
+        let held = gate("gate-upkeep-held", json!({}), json!({})).await;
+        let mut reqs = Vec::new();
+        for g in [&free, &held] {
+            let id = g.invoice("Due", "10.00").await;
+            let req = pending(&g.call("gatetest.invoice.submit", json!({"id": id}), "upkeep-0001").await.unwrap());
+            g.exec(&format!("update agent_request set expires_at = now() - interval '1 hour' where tenant_id = $1 and id = '{req}'")).await;
+            reqs.push(req);
+        }
+        let mut tx = held.k().db.system_tx().await.unwrap();
+        sqlx::query("insert into workspace_move (workspace, move_id, side, state, peer) values ($1, gen_random_uuid(), 'source', 'leaving', 'elsewhere')")
+            .bind(held.ws.tenant)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        free.k().maintenance().await.expect("maintenance");
+        assert_eq!((free.status(reqs[0]).await, held.status(reqs[1]).await), ("expired".to_string(), "pending".to_string()));
+        let mut tx = held.k().db.system_tx().await.unwrap();
+        sqlx::query("delete from workspace_move where workspace = $1").bind(held.ws.tenant).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
     });
 }
 
@@ -380,15 +1134,5 @@ fn keys_beginning_agent_are_the_gates_own() {
         let g = gate("gate-keys", json!({}), json!({})).await;
         let inv = Invocation::new("gatetest.gate_note.create", json!({"values": {"body": "x"}})).key(format!("~agent:{}:taken", g.agent));
         refused(g.k().invoke(&g.owner, inv).await, "schema invalid", "the agents' gate's own");
-    });
-}
-
-#[test]
-fn a_pause_never_waits_and_stops_an_uncommitted_write() {
-    run(async {
-        let g = gate("gate-pause", json!({}), json!({})).await;
-        g.k().set_agent_state(&g.admin, g.agent, "pause").await.expect("paused");
-        // A context made before the pause: the statement before commit refuses its write (guard: still-before-commit).
-        refused(g.call("gatetest.gate_note.create", json!({"values": {"body": "late"}}), "pause-00001").await, "conflict", "paused, revoked or changed");
     });
 }

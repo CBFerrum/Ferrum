@@ -264,6 +264,9 @@ impl AgentRun {
             opened: Default::default(),
             consumers: Default::default(),
             queued_work: Default::default(),
+            money: Default::default(),
+            frames: Default::default(),
+            spent: Default::default(),
         }
     }
 
@@ -358,6 +361,8 @@ pub(crate) fn guard_update(ent: &ferrum_meta::EffEntity, values: &serde_json::Ma
 /// Opens claimed `run`'s call on `tx` (A2-A3 2.4 row 2): `ferrum.agent_tx` names the run on that transaction alone, so
 /// the kernel's writers write there and nowhere else (the fence, `ferrum_agent_fence`). A retry opens it on its own.
 pub async fn open_run(tx: &mut Tx, run: &AgentRun) -> Result<()> {
+    // Its call is this transaction: a hook's own `invoke` inside it claims nothing (no second transaction of the run).
+    run.opened.store(true, std::sync::atomic::Ordering::SeqCst);
     sqlx::query("select set_config('ferrum.agent_tx', $1, true)").bind(run.id.to_string()).execute(&mut **tx).await?;
     Ok(())
 }
@@ -412,6 +417,22 @@ pub(crate) fn amount_of(ent: &ferrum_meta::EffEntity, mark: &ferrum_meta::agents
     Some((value.abs(), code))
 }
 
+/// The records `doc` of `ent` links to (A2-A3 2.7.4 "links to"): its Link fields' values, and those of its child rows.
+pub(crate) fn links_of(schema: &ferrum_meta::Schema, ent: &ferrum_meta::EffEntity, doc: &crate::Doc) -> Vec<Uuid> {
+    use ferrum_meta::FieldType;
+    let of = |e: &ferrum_meta::EffEntity, row: &serde_json::Map<String, Value>| -> Vec<Uuid> {
+        e.def.fields.iter().filter(|f| f.ftype == FieldType::Link).filter_map(|f| row.get(&f.name)?.as_str()?.parse().ok()).collect()
+    };
+    let mut out = of(ent, doc);
+    for t in ent.table_fields() {
+        let Some(child) = t.of.as_deref().or(t.to.as_deref()).and_then(|c| schema.entity(c)) else { continue };
+        for row in doc.get(&t.name).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object) {
+            out.extend(of(child, row));
+        }
+    }
+    out
+}
+
 /// Counts `v` of `code` moved by agent `run` (A2-A3 2.7.4 `count`): an approved run at most what its person saw, in total;
 /// an allowed one within its ceilings per call and per day (the day's row locked until this commits).
 async fn count(tx: &mut Tx, run: &AgentRun, v: Decimal, code: &str) -> Result<()> {
@@ -422,11 +443,13 @@ async fn count(tx: &mut Tx, run: &AgentRun, v: Decimal, code: &str) -> Result<()
     let over = |why: String| refused("agent_step", 403, why);
     if let Some(request) = run.request {
         let ok: Option<Decimal> = sqlx::query_scalar(
-            "update agent_request set spent = spent + $3 where tenant_id = $1 and id = $2 and (amount is null or spent + $3 <= amount) returning spent",
+            "update agent_request set spent = spent + $3 where tenant_id = $1 and id = $2 \
+             and (amount is null or (currency = $4 and spent + $3 <= amount)) returning spent",
         )
         .bind(m.tenant)
         .bind(request)
         .bind(v)
+        .bind(code)
         .fetch_optional(&mut **tx)
         .await?;
         if ok.is_none() {
@@ -484,14 +507,16 @@ pub(crate) async fn frame(tx: &mut Tx, what: &str, classes: &BTreeSet<Class>, mo
 impl Frame {
     /// [`Frame::end`] after `out`, `own` being the operation's own amount as it declares it or wrote it: an error stays the
     /// error (the call rolls back, nothing counted).
-    pub(crate) async fn close<T>(self, tx: &mut Tx, out: Result<T>, own: Option<(Decimal, String)>) -> Result<T> {
+    /// `links` are the records the operation's record (and its child rows) links to: one of them the record of the frame
+    /// below makes this money that record's family, counted once.
+    pub(crate) async fn close<T>(self, tx: &mut Tx, out: Result<T>, own: Option<(Decimal, String)>, links: Vec<Uuid>) -> Result<T> {
         match out {
             Ok(v) => {
-                self.end(tx, own).await?;
+                self.end(tx, own, &links).await?;
                 Ok(v)
             }
             Err(e) => {
-                let _ = self.end(tx, None).await;
+                let _ = self.end(tx, None, &[]).await;
                 Err(e)
             }
         }
@@ -501,9 +526,7 @@ impl Frame {
     /// and what its app's money tables moved (`agent_moved`, taken with it), and of what the operations inside it on its
     /// own record moved; given to the frame below when that is on the same record (the same money, counted once), else
     /// counted in full.
-    // ponytail: "the same record family" is the same record; a link from an inner record (a payment's reference rows) is
-    // not followed yet, so such money is counted in full: more cautious, never less.
-    pub(crate) async fn end(self, tx: &mut Tx, own: Option<(Decimal, String)>) -> Result<()> {
+    pub(crate) async fn end(self, tx: &mut Tx, own: Option<(Decimal, String)>, links: &[Uuid]) -> Result<()> {
         let Some((id, below)) = self.money else { return Ok(()) };
         sqlx::query("select set_config('ferrum.agent_frame', $1, true)").bind(below).execute(&mut **tx).await?;
         let moved: Vec<(String, Decimal)> =
@@ -537,7 +560,9 @@ impl Frame {
         let parent_same = {
             let mut frames = run.frames.lock().unwrap_or_else(|e| e.into_inner());
             match frames.last_mut() {
-                Some(p) if record.is_some() && p.1 == record => {
+                // Its record's family: the same record, or one whose fields or child rows link to it (a payment's
+                // references to the invoices it settles).
+                Some(p) if p.1.is_some_and(|r| record == Some(r) || links.contains(&r)) => {
                     for (code, v) in &total {
                         *p.2.entry(code.clone()).or_default() += *v;
                     }

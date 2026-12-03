@@ -459,6 +459,8 @@ struct Request {
     owner_id: Uuid,
     environment: String,
     capability: String,
+    version: String,
+    capability_digest: String,
     idempotency_key: String,
     input: Value,
     secret_params: Vec<String>,
@@ -469,6 +471,7 @@ struct Request {
     currency: Option<String>,
     record_entity: Option<String>,
     record_id: Option<Uuid>,
+    record_digest: Option<String>,
     schema_version: i64,
     day: chrono::NaiveDate,
     approver_role: Option<String>,
@@ -576,36 +579,6 @@ impl Kernel {
             Ok(c) => c,
             Err(e) => return Ok(Some(format!("the operation changed: {e}"))),
         };
-        // What was shown is what is approved: the record (content and files), the amount, the operation and the workspace.
-        let record = match (&r.record_entity, r.record_id) {
-            (Some(e), Some(rid)) => match ctx.schema.entity(e).cloned() {
-                Some(ent) => match crate::store::load(tx, &ctx.schema, &ent, ctx.tenant, rid, true).await? {
-                    Some(doc) => Some(record_digest(tx, &ent, ctx.tenant, rid, &doc).await?),
-                    None => return Ok(Some("the record or its files changed".into())),
-                },
-                None => return Ok(Some("the record or its files changed".into())),
-            },
-            _ => None,
-        };
-        let amount = r.amount.zip(r.currency.clone());
-        let now = request_digest(
-            r.id,
-            &AgentCtx { revision: r.revision, ..(*a).clone() },
-            &cap,
-            &r.input_digest,
-            record.as_deref(),
-            amount.as_ref(),
-            &classes,
-            r.schema_version,
-            r.day,
-        )?;
-        if now != r.digest {
-            let what = if record.is_some() { "the record or its files changed" } else { "the operation changed" };
-            return Ok(Some(what.into()));
-        }
-        if classes.iter().any(|c| BOUND.contains(c)) && (ctx.schema.version != r.schema_version || ctx.today() != r.day) {
-            return Ok(Some("the workspace changed".into()));
-        }
         let mut input = r.input.clone();
         if !r.secret_params.is_empty() {
             let mut params = input.get("params").cloned().unwrap_or(Value::Null);
@@ -614,6 +587,50 @@ impl Kernel {
                 params[name.as_str()] = serde_json::from_str(&plain).map_err(Error::internal)?;
             }
             input["params"] = params;
+        }
+        // What was shown is what is approved (2.7.6), each pinned fact compared before anything runs: the operation as
+        // installed, the amount read now as the gate read it, the record (content and files), the workspace and its day.
+        if cap.version != r.version || cap.digest != r.capability_digest {
+            return Ok(Some("the operation changed".into()));
+        }
+        let record = match (&r.record_entity, r.record_id) {
+            (Some(e), Some(rid)) => match ctx.schema.entity(e).cloned() {
+                Some(ent) => match crate::store::load(tx, &ctx.schema, &ent, ctx.tenant, rid, true).await? {
+                    Some(doc) => Some((record_digest(tx, &ent, ctx.tenant, rid, &doc).await?, doc)),
+                    None => return Ok(Some("the record or its files changed".into())),
+                },
+                None => return Ok(Some("the record or its files changed".into())),
+            },
+            _ => None,
+        };
+        let amount = r.amount.zip(r.currency.clone());
+        if let Some((was, code)) = &amount {
+            let consumers = KernelConsumers::load(self, tx, &ctx.schema, ctx.tenant, None).await?;
+            let now = self::amount(ctx, &cap, &input, record.as_ref().map(|x| &x.1), &consumers);
+            if now.as_ref().ok() != Some(&(*was, code.clone())) {
+                let now = now.map_or_else(|e| e, |(v, c)| format!("{v} {c}"));
+                return Ok(Some(format!("the amount changed from {was} {code} to {now}")));
+            }
+        }
+        if record.as_ref().map(|x| &x.0) != r.record_digest.as_ref() {
+            return Ok(Some("the record or its files changed".into()));
+        }
+        if classes.iter().any(|c| BOUND.contains(c)) && (ctx.schema.version != r.schema_version || ctx.today() != r.day) {
+            return Ok(Some("the workspace changed".into()));
+        }
+        let now = request_digest(
+            r.id,
+            &AgentCtx { revision: r.revision, ..(*a).clone() },
+            &cap,
+            &r.input_digest,
+            record.as_ref().map(|x| x.0.as_str()),
+            amount.as_ref(),
+            &classes,
+            r.schema_version,
+            r.day,
+        )?;
+        if now != r.digest {
+            return Ok(Some("what was asked changed".into()));
         }
         let inv = Invocation {
             input,
