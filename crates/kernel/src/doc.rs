@@ -692,6 +692,20 @@ impl Kernel {
                 .execute(&mut **tx)
                 .await?;
         }
+        // Its files go with it: the rows now, the bytes after the deletion lag once this commits. Files of a kind its app
+        // keeps for its own work (`<app>.<name>`), tied to the record, too. (A held record never reaches here.)
+        let kinds = self.hooks.package_owner(&ent.package).map(|app| format!("{app}."));
+        let keys: Vec<String> = sqlx::query_scalar(
+            "delete from file_object where tenant_id = $1 and record_id = $3 and (entity = $2 or ($4::text is not null and left(entity, length($4)) = $4)) \
+             returning storage_key",
+        )
+        .bind(ctx.tenant)
+        .bind(&ent.def.name)
+        .bind(id)
+        .bind(kinds)
+        .fetch_all(&mut **tx)
+        .await?;
+        crate::outbox::release_objects(tx, ctx.tenant, &keys).await?;
         self.emit(ctx, tx, &ent, id, "deleted", "delete", None, Some(&old), None).await
     }
 

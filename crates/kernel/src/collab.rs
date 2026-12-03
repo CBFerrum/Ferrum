@@ -953,18 +953,32 @@ impl Kernel {
     /// it is attached to); returns the storage key so the caller removes the object.
     pub async fn delete_file(&self, ctx: &Ctx, file: Uuid) -> Result<String> {
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let key = self.drop_file_in(ctx, &mut tx, file).await?;
+        tx.commit().await?;
+        Ok(key)
+    }
+
+    /// Removes one attachment of a record the caller may change, in `tx`: its row now, its bytes after the deletion lag
+    /// (released with the caller's commit, never if it rolls back).
+    pub async fn drop_file_tx(&self, ctx: &Ctx, tx: &mut Tx, id: Uuid) -> Result<()> {
+        let key = self.drop_file_in(ctx, tx, id).await?;
+        crate::outbox::release_objects(tx, ctx.tenant, &[key]).await
+    }
+
+    /// [`Kernel::delete_file`]'s checks and delete in `tx`; the storage key of what it deleted.
+    async fn drop_file_in(&self, ctx: &Ctx, tx: &mut Tx, file: Uuid) -> Result<String> {
         let row: Option<(Option<String>, Option<Uuid>, Option<Uuid>, String)> =
             sqlx::query_as("select entity, record_id, created_by, storage_key from file_object where tenant_id = $1 and id = $2 for update")
                 .bind(ctx.tenant)
                 .bind(file)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut **tx)
                 .await?;
         // A kind of file an app keeps for its own work is its app's to let go (crate::files::FileKind): not found here.
         let (entity, record, by, key) = row.filter(|r| !r.0.as_deref().is_some_and(crate::files::is_kind)).ok_or_else(|| Error::NotFound("file".into()))?;
         // An attachment belongs to its record: only someone who can edit the record removes it
         // (an uploader who lost access must not delete evidence). Loose uploads are their uploader's.
         let allowed = match (&entity, record) {
-            (Some(e), Some(r)) => ctx.require(e, Action::Write).is_ok() && self.get(ctx, e, r, false).await.is_ok(),
+            (Some(e), Some(r)) => ctx.require(e, Action::Write).is_ok() && self.get_tx(ctx, tx, e, r, false).await.is_ok(),
             _ => by == Some(ctx.user) || ctx.is_admin,
         };
         if !allowed {
@@ -974,11 +988,16 @@ impl Kernel {
                 "only its uploader can delete this file".into()
             }));
         }
-        sqlx::query("delete from file_object where tenant_id = $1 and id = $2").bind(ctx.tenant).bind(file).execute(&mut *tx).await?;
         if let (Some(e), Some(r)) = (&entity, record) {
-            crate::audit::record(&mut tx, ctx, e, r, "delete_file", None, json!({"file": file})).await?;
+            let held: bool = sqlx::query_scalar("select ferrum_record_held($1, $2, $3)").bind(ctx.tenant).bind(e).bind(r).fetch_one(&mut **tx).await?;
+            if held {
+                return Err(Error::Conflict("a legal hold covers this record; release it first".into()));
+            }
         }
-        tx.commit().await?;
+        sqlx::query("delete from file_object where tenant_id = $1 and id = $2").bind(ctx.tenant).bind(file).execute(&mut **tx).await?;
+        if let (Some(e), Some(r)) = (&entity, record) {
+            crate::audit::record(tx, ctx, e, r, "delete_file", None, json!({"file": file})).await?;
+        }
         Ok(key)
     }
 }
