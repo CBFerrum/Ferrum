@@ -589,7 +589,10 @@ impl Db {
     /// an hour after it began.
     pub async fn sweep_rate_windows(&self) -> Result<u64> {
         let ended = "delete from rate_window where coalesce(ends_at, window_start + interval '1 hour') < now()";
-        Ok(sqlx::query(ended).execute(&self.pool).await?.rows_affected())
+        let windows = sqlx::query(ended).execute(&self.pool).await?.rows_affected();
+        // The guard's spent challenges, once no challenge they could stop is young enough to pass (crate::guard).
+        let spent = sqlx::query("delete from guard_spent where until < now()").execute(&self.pool).await?.rows_affected();
+        Ok(windows + spent)
     }
 
     /// A tenant transaction on the side pool, for a short autonomous write while another
