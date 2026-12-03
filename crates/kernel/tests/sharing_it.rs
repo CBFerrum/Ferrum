@@ -483,6 +483,69 @@ fn every_function_keyed_by_a_record_keeps_rules_alone() {
         let q = ListQuery { limit: Some(100), ..Default::default() };
         assert!(k.list(&s.rep, "S9Deal", &q).await.unwrap().rows.is_empty(), "list: rules");
         assert!(k.logic_runs_about(&s.rep, "S9Deal", s.deal).await.is_ok(), "process runs about it: opted in");
+        assert!(matches!(k.run_action(&s.rep, "S9Deal", s.deal, "lock", json!({})).await, Err(Error::NotFound(_))), "writing actions: rules");
+        assert!(k.submit(&s.rep, "S9Deal", s.deal, None).await.is_err(), "submit: rules");
+        assert!(k.run_action(&s.own, "S9Deal", s.deal, "lock", json!({})).await.is_ok(), "the owner runs it");
+        // A grantee whose own role exports its own deals: the share never reaches export or mail.
+        let (_, lea) = s.w.person("lea@s9.test", &["Lead"]).await;
+        share(&s.w, &s.own, s.deal, Some(lea.user), None, "write", None).await.unwrap();
+        let out = k.list_as(&lea, "S9Deal", &q, 10_000, ferrum_kernel::ctx::Action::Export).await.unwrap();
+        assert!(out.rows.iter().all(|r| r["id"] != json!(s.deal.to_string())), "export: rules");
+        let ent = lea.schema.entity("S9Deal").unwrap().clone();
+        let doc = k.view(&lea, "S9Deal", s.deal, false).await.unwrap();
+        let mut tx = k.db.tenant_tx(s.w.tenant).await.unwrap();
+        assert!(!ferrum_kernel::ctx::export_scope(&lea, &ent).unwrap().admits(&mut tx, s.w.tenant, &doc).await.unwrap(), "mail: the export scope");
+        tx.rollback().await.unwrap();
+        // History: who and when only; nothing as of.
+        k.turn_on_history(s.w.tenant).await.unwrap();
+        assert!(matches!(k.get_as_of(&lea, "S9Deal", s.deal, chrono::Utc::now()).await, Err(Error::NotFound(_))), "as of: rules or line");
+        let trail = k.audit_trail(&lea, "S9Deal", s.deal).await.unwrap();
+        assert!(trail["events"].as_array().unwrap().iter().filter(|e| e["action"] != json!("share")).all(|e| e["diff"].is_null()), "{trail}");
+    });
+}
+
+#[test]
+fn a_record_of_an_entity_not_shared_one_by_one_is_refused() {
+    go(|| async {
+        let s = setup().await;
+        let p = id_of(&s.w.k.insert(&s.w.admin, "S9Person", obj(json!({"full_name": "X"}))).await.unwrap());
+        let input = ShareInput { entity: "S9Person".into(), id: p, user: Some(s.rep.user), team: None, access: "read".into(), until: None };
+        let mut tx = s.w.k.db.tenant_tx(s.w.tenant).await.unwrap();
+        let e = s.w.k.share_tx(&s.w.admin, &mut tx, &input).await.unwrap_err();
+        assert!(matches!(&e, Error::Invalid(m) if m.contains("not shared one by one")), "{e:?}");
+    });
+}
+
+#[test]
+fn only_an_active_member_is_shared_with() {
+    go(|| async {
+        let s = setup().await;
+        let (guest, _) = s.w.person("guest@s9.test", &["Plain"]).await;
+        let (gone, _) = s.w.person("gone@s9.test", &["Plain"]).await;
+        let mut tx = s.w.k.db.system_tenant_tx(s.w.tenant).await.unwrap();
+        sqlx::query("update app_user set kind = 'guest' where id = $1").bind(guest).execute(&mut *tx).await.unwrap();
+        sqlx::query("update app_user set is_active = false where id = $1").bind(gone).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        s.w.k.invalidate_tenant_users(s.w.tenant);
+        for (who, u) in [("a guest", guest), ("an inactive member", gone)] {
+            let e = share(&s.w, &s.own, s.deal, Some(u), None, "read", None).await.unwrap_err();
+            assert!(matches!(&e, Error::Validation(v) if v[0].field == "user"), "{who}: {e:?}");
+        }
+    });
+}
+
+#[test]
+fn a_share_is_ended_by_its_giver_its_grantee_or_who_may_change_the_record() {
+    go(|| async {
+        let s = setup().await;
+        let to_rep = share_id(&share(&s.w, &s.own, s.deal, Some(s.rep.user), None, "read", None).await.unwrap());
+        share(&s.w, &s.own, s.deal, Some(s.bea.user), None, "read", None).await.unwrap();
+        // bea sees the record through her own share, but rep's is not hers to end.
+        assert!(matches!(unshare(&s.w, &s.bea, s.deal, to_rep).await, Err(Error::Forbidden(_))));
+        assert!(s.w.sees(&s.rep, s.deal).await);
+        // rep leaves it.
+        assert_eq!(unshare(&s.w, &s.rep, s.deal, to_rep).await.unwrap()["removed"], json!(true));
+        assert!(!s.w.sees(&s.rep, s.deal).await);
     });
 }
 

@@ -391,3 +391,43 @@ fn another_workspace_never_sees_the_line() {
         assert_eq!((below, changes), (0, 0), "row-level security keeps each workspace's line its own");
     });
 }
+
+#[test]
+fn a_line_declared_by_records_is_changed_there() {
+    go(|| async {
+        let w = world().await;
+        let (a, _) = w.person("a@s9.test", &["Plain"]).await;
+        let (b, _) = w.person("b@s9.test", &["Plain"]).await;
+        w.k.insert(&w.admin, "S9Person", obj(json!({"full_name": "A", "user_email": "a@s9.test"}))).await.unwrap();
+        let mut tx = w.k.db.tenant_tx(w.tenant).await.unwrap();
+        let e = w.k.manager_set_tx(&w.admin, &mut tx, a, Some(b)).await.unwrap_err();
+        assert!(matches!(&e, Error::Validation(v) if v[0].field == "manager" && v[0].message.contains("comes from")), "{e:?}");
+        tx.rollback().await.unwrap();
+        assert_eq!(w.manager_of(a).await, None);
+    });
+}
+
+#[test]
+fn the_closure_trigger_makes_two_raw_line_changes_take_turns() {
+    go(|| async {
+        let w = world().await;
+        let (a, _) = w.person("a@s9.test", &["Plain"]).await;
+        let (b, _) = w.person("b@s9.test", &["Plain"]).await;
+        // Behind set_link's back: the trigger's own lock orders them, so the second sees the first's commit.
+        let mut first = w.k.db.system_tenant_tx(w.tenant).await.unwrap();
+        sqlx::query("update app_user set manager_id = $1 where id = $2").bind(b).bind(a).execute(&mut *first).await.unwrap();
+        let (k, tenant) = (w.k.clone(), w.tenant);
+        let second = tokio::spawn(async move {
+            let mut tx = k.db.system_tenant_tx(tenant).await.unwrap();
+            let r = sqlx::query("update app_user set manager_id = $1 where id = $2").bind(a).bind(b).execute(&mut *tx).await;
+            match r {
+                Ok(_) => tx.commit().await.is_ok(),
+                Err(_) => false,
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        first.commit().await.unwrap();
+        assert!(!second.await.unwrap(), "the second waited and was refused: no loop");
+        assert_eq!(closure(&w).await, walked(&w).await);
+    });
+}

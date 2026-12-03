@@ -240,6 +240,8 @@ fn every_function_keyed_by_a_record_keeps_rules_alone() {
         assert!(matches!(k.get(&l.boss, "S9Deal", l.ann_deal, false).await, Err(Error::NotFound(_))), "get: rules");
         assert!(k.delete(&l.boss, "S9Deal", l.ann_deal, None).await.is_err(), "delete: rules");
         assert!(k.submit(&l.boss, "S9Deal", l.ann_deal, None).await.is_err(), "submit: rules");
+        assert!(matches!(k.run_action(&l.boss, "S9Deal", l.ann_deal, "lock", json!({})).await, Err(Error::NotFound(_))), "writing actions: rules");
+        assert!(matches!(k.audit_trail(&l.boss, "S9Deal", l.ann_deal).await, Err(Error::NotFound(_))), "the trail: rules (R17)");
         let q = ListQuery { limit: Some(100), ..Default::default() };
         let rules_list = k.list(&l.boss, "S9Deal", &q).await.unwrap();
         assert!(rules_list.rows.iter().all(|r| r["id"] != json!(l.ann_deal.to_string())), "list: rules");

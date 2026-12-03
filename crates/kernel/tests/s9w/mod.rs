@@ -73,6 +73,7 @@ const ENTITIES: &str = r#"
   mergeable: true
   shareable: true
   history: true
+  actions: [{name: lock, label: Lock}]
   fields:
     - {name: title, type: data, required: true}
     - {name: assigned_to, type: email}
@@ -111,7 +112,8 @@ const ENTITIES: &str = r#"
     - {name: deal, type: link, to: S9Deal}
 "#;
 
-/// `S9Deal`'s app code: a title `move:X` moves the territory (reach), a region `n` keeps it `north` (its own rule).
+/// `S9Deal`'s app code: a title `move:X` moves the territory (reach), a region `n` keeps it `north` (its own rule); a
+/// writing action `lock` that answers `{locked: true}`.
 pub struct DealHook;
 
 #[async_trait]
@@ -124,6 +126,10 @@ impl DocHook for DealHook {
             doc.insert("territory".into(), json!("north"));
         }
         Ok(())
+    }
+
+    async fn action(&self, _hc: &mut HookCtx<'_>, name: &str, _doc: &Doc, _params: &Value) -> Result<Option<Value>> {
+        Ok((name == "lock").then(|| json!({"locked": true})))
     }
 }
 
