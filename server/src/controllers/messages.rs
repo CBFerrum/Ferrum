@@ -142,6 +142,41 @@ async fn inbound(
     Ok(Json(st.kernel.message_inbound(id, &names, &query, &body).await?).into_response())
 }
 
+/// `GET /api/messages/inbound/{channel}`: a provider's check before it calls; the challenge as text.
+async fn handshake(
+    State(app): State<AppContext>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<BTreeMap<String, String>>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let st = app_state(&app)?;
+    st.public_limiter.check_from(&headers, "messages").await?;
+    let challenge = st.kernel.message_handshake(id, &query).await?;
+    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], challenge).into_response())
+}
+
+#[derive(Deserialize)]
+struct Span {
+    from: chrono::NaiveDate,
+    to: chrono::NaiveDate,
+}
+
+/// `GET /api/admin/messages/costs?from=&to=`: what text and chat-app messages cost, by channel, currency and source.
+async fn costs(Auth(ctx): Auth, State(app): State<AppContext>, Query(q): Query<Span>) -> ApiResult<Response> {
+    Ok(Json(app_state(&app)?.kernel.message_costs(&ctx, q.from, q.to).await?).into_response())
+}
+
+/// `GET /api/admin/messages/channels/offered`: what the workspace's packages offer and it has not taken.
+async fn offered(Auth(ctx): Auth, State(app): State<AppContext>) -> ApiResult<Response> {
+    Ok(Json(json!({"channels": app_state(&app)?.kernel.offered_message_channels(&ctx).await?})).into_response())
+}
+
+/// `POST /api/admin/messages/channels/offered/{package}/{name}`: taken up, turned off and without secrets.
+async fn take(Auth(ctx): Auth, State(app): State<AppContext>, Path((package, name)): Path<(String, String)>) -> ApiResult<Response> {
+    let id = app_state(&app)?.kernel.take_message_channel(&ctx, &package, &name).await?;
+    Ok((StatusCode::CREATED, Json(json!({"id": id}))).into_response())
+}
+
 #[derive(Deserialize)]
 struct Token {
     token: String,
@@ -196,7 +231,10 @@ pub fn routes() -> Routes {
         .add("/admin/messages/opt-outs", get(opt_outs).put(opt_out_by_staff))
         .add("/admin/messages/channels", get(channels).post(add_channel))
         .add("/admin/messages/channels/{id}", put(change_channel).delete(remove_channel))
+        .add("/admin/messages/channels/offered", get(offered))
+        .add("/admin/messages/channels/offered/{package}/{name}", post(take))
+        .add("/admin/messages/costs", get(costs))
         .add("/messages/log", get(log))
-        .add("/messages/inbound/{id}", post(inbound))
+        .add("/messages/inbound/{id}", get(handshake).post(inbound))
         .add("/messages/opt-out", get(opt_out_page).post(opt_out_by_link))
 }

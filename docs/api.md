@@ -1545,7 +1545,7 @@ delivery id named, the same body is taken again once that many seconds have pass
 (the public address + `/api/connections/inbound/{id}`), with `?{param}={secret}` for a `query` connection, masked as
 every secret value is in the call log and captures.
 
-**Answers from chat** (S14-2, S14-2b, [BD-TBD](builder/decisions.md#bd-tbd-answers-from-chat-action-tokens)). A signature may
+**Answers from chat** (S14-2, S14-2b, [BD-95](builder/decisions.md#bd-95-answers-from-chat-action-tokens)). A signature may
 say what is signed, `base` (a template of `{timestamp}` and `{body}`, the body exactly once; Slack's
 `"v0:{timestamp}:{body}"`; default `{timestamp}.{body}` with a timestamp, `{body}` without). `inbound.json_in` names a
 form field whose value is the JSON payload (Slack's `payload`), read once the call is verified; one that is not JSON is
@@ -1939,7 +1939,7 @@ it delivers into the log only. Two worked examples, with placeholder addresses:
    "headers": {"Authorization": "Bearer {{ secret.key }}"}, "from": "Acme", "id_at": "/message_id", "error_at": "/error",
    "inbound": {"auth": "token", "secret": "hook", "id_at": "/message_id", "status_at": "/status",
      "statuses": {"DELIVRD": "delivered", "UNDELIV": "failed", "REJECTD": "failed"}, "from_at": "/from", "text_at": "/text",
-     "stop": ["STOP", "UNSUBSCRIBE"], "start": ["START"]}}}
+     "reply_id_at": "/message_id", "stop": ["STOP", "UNSUBSCRIBE"], "start": ["START"]}}}
 ```
 
 ```json
@@ -1950,7 +1950,7 @@ it delivers into the log only. Two worked examples, with placeholder addresses:
    "id_at": "/messages/0/id", "error_at": "/error/message",
    "inbound": {"auth": "hmac", "header": "X-Signature", "secret": "hook", "id_at": "/status/id", "status_at": "/status/state",
      "statuses": {"sent": "sent", "delivered": "delivered", "read": "delivered", "failed": "failed"},
-     "from_at": "/message/from", "text_at": "/message/text", "stop": ["STOP"], "start": ["START"]}}}
+     "from_at": "/message/from", "text_at": "/message/text", "reply_id_at": "/message/id", "stop": ["STOP"], "start": ["START"]}}}
 ```
 
 **Delivery reports and replies**: `POST /api/messages/inbound/{channel}` (no session; the address the channel listing
@@ -1960,10 +1960,50 @@ or a form. A report (`status_at` present, the status mapped by `statuses`, and t
 provider's id at `id_at`) moves the send forward only (`sent`, then `delivered`; `failed` is final); one naming the
 send by `send_at` is applied even before the provider's answer is recorded, and adds the provider's id. `true` at
 `simulated_at` marks the send simulated (never taken back; the message log shows `simulated`). A reply (`from_at`,
-`text_at`) with a `stop` or `start` word records the number's choice for that channel (source "a reply to a message",
-or "a simulated reply" when `simulated_at` says so), once: the same body sent again is refused as an unsigned call is, so a captured reply
-cannot undo a later choice. Unknown, unsigned or wrongly signed calls are refused (404, 401) and counted (the channel's
-`refused`).
+`text_at`) is kept beside the sends (S2-P1, BD-94): a row of the message log with `direction` `in` and state `received`,
+its sender's number in international form (`from_prefix` taken off; `from_plus` for a provider writing it without the
+`+`), its words (none for a picture), filed on the record of the latest send to that number on that channel kind in
+the last 30 days (else unfiled). It is kept once by the provider's id at `reply_id_at` (a retry, or a call captured
+and sent again, is a duplicate and changes nothing), and its consent word applied in the order replies arrive; a
+channel with `stop` or `start` words must give `reply_id_at` (refused when saved otherwise); a stop word is honoured
+with or without an id, a start word only with one. Without an id, the same item is a repeat only of the number's latest reply within 60 minutes. A
+STOP skips the promotional sends and replies still waiting for that number (not one a delivery has claimed, whose
+provider call may be in flight), and delivery asks the opt-out and required consent again. A claim older than 15
+minutes (an attempt that died mid-call) fails the send, outcome unknown; it is never sent again on its own. A `stop` or `start` word records the
+number's choice for that channel (source "a reply to a message", or "a simulated reply"). Each reply kept commits the
+event `ferrum.message.received` (`entity`, `record_id` when filed; payload `{send, channel, thread, sent_by,
+simulated}`, never a number or words); an app's sink reads it with `Kernel::received_message` and files an unfiled one
+with `Kernel::file_message`. `reports_at` and `replies_at` point at arrays of items (one call, many reports and
+replies), the other pointers read in each item; a status `statuses` does not map is not a report. At most 1 MB and
+100 items (413), all applied in one transaction or none. Answers `{reports, replies, duplicates}`. Unknown, unsigned
+or wrongly signed calls are refused (404, 401) and counted (the channel's `refused`).
+
+`GET /api/messages/inbound/{channel}` answers a provider's check (`inbound.handshake`: `{token, challenge, secret,
+expect}`, Meta's `hub.verify_token`, `hub.challenge`, `hub.mode=subscribe`) with the challenge as text, else 404,
+counted. Requests may use the `b64` filter (`Authorization: Basic {{ (secret.sid ~ ':' ~ secret.token) | b64 }}`) and
+`{{ inbound }}`, the channel's public address; a form field that renders empty is not sent. A description's `price`
+(`{each, currency}`) estimates each send (`units`: a text's segments, a chat template 1, free chat text 0); `cost_at`
+and `currency_at` in the answer, or in a report, replace it with the provider's charge; a send that fails without a
+charge drops its estimate. `GET /api/admin/messages/costs?from=&to=` sums sent, delivered and failed sends by channel,
+currency and source. The `messages` setting's
+`consent_required` (`text`, `chat`) makes a promotional message there need a recorded consent; apps record one with
+`Kernel::record_message_consent`. A message's `notice` (`{kind, default}`, also on the `message` effect) sends its
+in-app body as that notification kind with that default delivery (`push` for a page).
+
+**Channels packages offer** (S2-P2): a package's `message_channels:` (`{kind, name, label, description}`, never a
+secret) are listed by `GET /api/admin/messages/channels/offered` (those not taken) and taken by `POST
+/api/admin/messages/channels/offered/{package}/{name}` (administrators; installed turned off, without secrets; a wrong
+description refused then).
+
+**Sending through the gate** (S2-P3): the capability `ferrum.message` `{template, entity?, record?, to: [address,
+number or {email, phone, user, language, time_zone}] (1-50), channels?, all?, values? (texts)}`, with a key, answers
+`{sends: [{id, channel, state, reason?}]}`. With a record: someone who reads it and may change it (no one outside),
+sending a template about that record's entity or `core.reply` (a template about no record is an administrator's);
+without: an administrator. Template `core.reply` (`values.text`, a person's own words) needs a record and goes only to
+a number that wrote in on it or is one of its phone fields, and not after that number's stop. One sender sends at
+most 100 messages an hour this way (429; with `all`, one per channel tried); a caller who is no person, the system, is
+not counted (apps cannot declare `ferrum.*` in `uses`, so none calls it through `call_tx`). Each send
+records `sent_by`, the caller.
 
 ## Documents
 

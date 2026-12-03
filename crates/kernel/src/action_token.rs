@@ -1,4 +1,4 @@
-//! Action tokens (S14-2, gapclose/design/S14-S15-S16.md A2.2; docs/builder/decisions.md BD-TBD): what a chat button
+//! Action tokens (S14-2, gapclose/design/S14-S15-S16.md A2.2; docs/builder/decisions.md BD-95): what a chat button
 //! carries so that a person's answer runs one operation as them. Only the platform makes one, as it sends a message to that
 //! person on a connection that takes answers ([`Kernel::mint_into`], the `token` of an automation's `call`), never on
 //! request for someone else. A token names ONE capability with its input fixed (one record's `id` among it), for ONE

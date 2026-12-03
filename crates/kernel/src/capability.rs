@@ -489,7 +489,40 @@ fn platform_capabilities() -> Vec<Capability> {
         json!({"type": "object"}),
         "The service answered; its mapped result is this receipt's",
     );
-    vec![notify, mail, marketing, call]
+    // A message from a template (S2-P3): rights are asked as it runs (a record's writer, else an administrator), so
+    // it is listed to everyone; an agent sends nothing its owner could not.
+    let mut message = capability(
+        "ferrum.message".into(),
+        version,
+        "ferrum",
+        None,
+        Operation::Message,
+        "Send a message from a template".into(),
+        Effect::ExternalEffect,
+        vec![],
+        object_schema(
+            Map::from_iter([
+                ("template".into(), json!({"type": "string", "maxLength": 100, "description": "A message template's key (core.reply: a person's own words)"})),
+                ("entity".into(), json!({"type": "string", "description": "The entity of the record it is about"})),
+                ("record".into(), json!({"type": "string", "format": "uuid", "description": "The record it is about"})),
+                (
+                    "to".into(),
+                    json!({"type": "array", "minItems": 1, "maxItems": 50, "items": {"anyOf": [{"type": "string"}, {"type": "object", "properties": {
+                        "email": {"type": "string"}, "phone": {"type": "string"}, "user": {"type": "string", "format": "uuid"},
+                        "language": {"type": "string"}, "time_zone": {"type": "string"}}, "additionalProperties": false}]}}),
+                ),
+                ("channels".into(), json!({"type": "array", "items": {"enum": ["email", "text", "chat", "inapp"]}})),
+                ("all".into(), json!({"type": "boolean"})),
+                ("values".into(), json!({"type": "object", "additionalProperties": {"type": "string", "maxLength": 4000}})),
+            ]),
+            vec!["template".into(), "to".into()],
+        ),
+        json!({"type": "object", "properties": {"sends": {"type": "array"}}}),
+        "The sends are recorded with this receipt and queued; each delivery is in the message log",
+    );
+    // A provider has no key of ours: a send whose outcome is unknown is settled by a person from the log.
+    message.unknown_outcome = UnknownOutcome::Manual;
+    vec![notify, mail, marketing, call, message]
 }
 
 impl Kernel {
@@ -911,6 +944,10 @@ impl Kernel {
                 let purpose = if cap.id == "ferrum.mail.marketing" { crate::retention::Purpose::Marketing } else { crate::retention::Purpose::Transactional };
                 self.queue_mail_for(tx, ctx.tenant, text("to"), text("subject"), &crate::outbox::text_html(text("body")), &[], purpose).await?;
                 json!({"queued": true})
+            }
+            Operation::Message => {
+                let m = crate::messages::from_capability(self, tx, ctx, input).await?;
+                json!({"sends": crate::messages::send(self, tx, ctx, &m).await?})
             }
             Operation::Call => {
                 let text = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or_default().to_string();

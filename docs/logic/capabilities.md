@@ -16,7 +16,7 @@ Nothing is typed in twice. A workspace's capabilities are read from what it has 
 | Every entity but a ledger | `create`, `update`, `delete`; `submit` and `cancel` when it is submittable | transactional action |
 | Each action its package declares, or another package adds to it | `{action}` | query when the action is read-only, otherwise transactional action, unless its contract says another |
 | Each transition of its workflow | `transition.{action}` | transactional action |
-| The platform | `ferrum.notify` (in-app), `ferrum.mail` (queued with the outbox) | transactional action; external effect |
+| The platform | `ferrum.notify` (in-app), `ferrum.mail` (queued with the outbox), `ferrum.message` (a template to people, on its channels; a record's writer or an administrator, docs/api.md Messages) | transactional action; external effect |
 
 The `body` of `ferrum.mail` (and `ferrum.mail.marketing`) is text: it is escaped and its line breaks kept, so
 nothing a record or a caller passes becomes markup in a mail sent in the workspace's name.
