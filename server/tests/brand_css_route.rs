@@ -169,6 +169,25 @@ async fn scenario() {
     let shown_id = r.json()["id"].as_str().unwrap().to_string();
     let r = call(&router, Method::GET, ACME, &format!("/files/public/{shown_id}"), None, None).await;
     assert_eq!((r.status, r.header(header::CACHE_CONTROL)), (StatusCode::OK, "public, max-age=300"), "a public file");
+    // an_infected_file_is_not_in_a_public_file and an_infected_file_is_not_in_a_brand_asset (S7-P1's filters): once the
+    // scanner holds a file back, neither address serves it.
+    let mut tx = k.db.system_tx().await.unwrap();
+    sqlx::query("update file_object set scan_status = 'infected', scan_finding = 'Test.Sig' where id = any($1)")
+        .bind(vec![shown_id.parse::<uuid::Uuid>().unwrap(), logo.trim_start_matches("/files/").parse::<uuid::Uuid>().unwrap()])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(call(&router, Method::GET, ACME, &format!("/files/public/{shown_id}"), None, None).await.status, StatusCode::NOT_FOUND, "a public file");
+    let r = call(&router, Method::GET, ACME, &format!("/_brand/acme/{id}/logo?v={}", shown.version), None, None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "a brand asset");
+    let mut tx = k.db.system_tx().await.unwrap();
+    sqlx::query("update file_object set scan_status = 'clean', scan_finding = null where id = any($1)")
+        .bind(vec![shown_id.parse::<uuid::Uuid>().unwrap(), logo.trim_start_matches("/files/").parse::<uuid::Uuid>().unwrap()])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     assert_eq!(call(&router, Method::GET, ACME, &format!("/_brand/acme/{id}/favicon"), None, None).await.status, StatusCode::NOT_FOUND);
     let file_id = logo.trim_start_matches("/files/");
     assert_eq!(call(&router, Method::GET, ACME, &format!("/files/public/{file_id}"), None, None).await.status, StatusCode::NOT_FOUND);
