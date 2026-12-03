@@ -311,6 +311,21 @@ pub async fn open_run(tx: &mut Tx, run: &AgentRun) -> Result<()> {
     Ok(())
 }
 
+/// `on_job` (A2-A3 §2.4 row 7, §2.7.4): inside an agent's run a job of `kind` is queued only when what its kind declares
+/// is within the run's allowance, and never one that moves money known only when it runs (until a person approves that,
+/// AG-7). Outside a run nothing changes; an agent's request with no run is refused by the fence.
+pub(crate) fn on_job(kind: &str) -> Result<()> {
+    let Some(run) = crate::db::Trace::run() else { return Ok(()) };
+    let classes = crate::jobs::kind_classes(kind);
+    if let Some(c) = classes.iter().find(|c| !run.allow.contains(c)) {
+        return Err(refused("agent_step", 403, format!("it queues {kind}, which would be {}: this call was not allowed that", c.as_str())));
+    }
+    if classes.contains(&Class::Money) {
+        return Err(refused("agent_step", 403, format!("it queues {kind}, which moves money known only when it runs")));
+    }
+    Ok(())
+}
+
 /// What the stop rule says of an agent's queued work (A2-A3 §2.7.7).
 pub(crate) enum Stop {
     /// It goes on, in this run.
@@ -491,6 +506,23 @@ impl Kernel {
                 Ok(Restored::Done(out))
             }
         }
+    }
+
+    /// The context agent `agent`'s queued work acts with, `ctx` being its owner's (A2-A3 §2.7.7, `Job::creator`): the owner
+    /// narrowed by the agent's grants as they stand now, never the owner's whole reach. The stop rule has let the work run.
+    pub(crate) async fn agent_work_ctx(&self, ctx: &Ctx, agent: Uuid) -> Result<Ctx> {
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let found: Option<Row> =
+            sqlx::query_as(AssertSqlSafe(format!("select {COLUMNS} from agent a where a.tenant_id = $1 and a.id = $2 and a.owner_id = $3")))
+                .bind(ctx.tenant)
+                .bind(agent)
+                .bind(ctx.user)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let ws = settings(&mut tx, ctx.tenant).await?;
+        tx.commit().await?;
+        let a = found.ok_or_else(|| Error::Forbidden("the agent behind this work is no longer its owner's".into()))?;
+        as_agent(ctx, &a, &ws)
     }
 
     /// Hourly (A2-A3 §2.7.7): the waiting records of agents revoked or expired that no person approved, ended, in every

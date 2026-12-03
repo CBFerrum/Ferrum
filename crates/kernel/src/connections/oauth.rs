@@ -1150,6 +1150,11 @@ struct Refresh;
 
 #[async_trait]
 impl JobHandler for Refresh {
+    /// For agents (A2-A3 2.2): It renews a token at a connected service.
+    fn agent_classes(&self) -> &'static [ferrum_meta::agents::Class] {
+        &[ferrum_meta::agents::Class::External]
+    }
+
     fn kind(&self) -> &'static str {
         REFRESH_KIND
     }

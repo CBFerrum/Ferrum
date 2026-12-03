@@ -216,6 +216,11 @@ struct BackfillJob;
 
 #[async_trait]
 impl JobHandler for BackfillJob {
+    /// For agents (A2-A3 2.2): It fills a field's values in the workspace's own records.
+    fn agent_classes(&self) -> &'static [ferrum_meta::agents::Class] {
+        &[ferrum_meta::agents::Class::Transactional]
+    }
+
     fn kind(&self) -> &'static str {
         KIND
     }

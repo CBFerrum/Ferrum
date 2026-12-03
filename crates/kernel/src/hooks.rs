@@ -626,6 +626,7 @@ impl HookRegistry {
 
     /// Adds a kind of background work (crate::jobs). Kinds are `{app}.{what}`.
     pub fn add_job_handler(&mut self, handler: Arc<dyn crate::jobs::JobHandler>) -> &mut Self {
+        crate::jobs::declare(handler.as_ref());
         self.job_handlers.insert(handler.kind(), handler);
         self
     }

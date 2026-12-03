@@ -393,6 +393,11 @@ struct ExportJob;
 
 #[async_trait]
 impl JobHandler for ExportJob {
+    /// For agents (A2-A3 2.2): An export writes a file its asker downloads: nothing leaves.
+    fn agent_classes(&self) -> &'static [ferrum_meta::agents::Class] {
+        &[ferrum_meta::agents::Class::Transactional]
+    }
+
     fn kind(&self) -> &'static str {
         EXPORT_KIND
     }

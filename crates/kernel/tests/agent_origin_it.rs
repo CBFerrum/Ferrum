@@ -5,10 +5,11 @@
 
 use ferrum_kernel::agent::{Restored, claim_run, open_run};
 use ferrum_kernel::capability::Invocation;
-use ferrum_kernel::{Ctx, Kernel, KernelSettings, Result, Trace};
+use ferrum_kernel::jobs::{Job, JobHandler, NewJob};
+use ferrum_kernel::{Ctx, HookRegistry, Kernel, KernelSettings, Result, Trace};
 use ferrum_meta::Package;
 use ferrum_meta::agents::Class;
-use ferrum_testkit::{Kit, Workspace, agent_run, at_screen, database, obj, refused, run, uid};
+use ferrum_testkit::{App, Kit, Workspace, agent_run, at_screen, database, obj, refused, run, run_jobs, uid};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -85,10 +86,40 @@ fn package() -> Package {
     ferrum_meta::catalog::load_package_files(&files).expect("package")
 }
 
+/// Kinds of work these tests queue: one that reaches outside, one that stays inside, one that says nothing.
+struct Work(&'static str, &'static [Class]);
+
+#[async_trait::async_trait]
+impl JobHandler for Work {
+    fn kind(&self) -> &'static str {
+        self.0
+    }
+    fn title(&self) -> &'static str {
+        "Work"
+    }
+    fn agent_classes(&self) -> &'static [Class] {
+        self.1
+    }
+    /// What it ran as: the agent and its run on the trace, and its asker's context narrowed to the agent.
+    async fn run(&self, k: &Kernel, job: &Job) -> Result<Value> {
+        let asker = job.creator(k).await?;
+        Ok(json!({"agent": Trace::agent(), "queued": Trace::run().map(|r| r.queued), "as_agent": asker.agent.as_ref().map(|a| a.id)}))
+    }
+}
+
+fn work(hooks: &mut HookRegistry) {
+    hooks.add_job_handler(Arc::new(Work("origintest.ping", &[Class::External])));
+    hooks.add_job_handler(Arc::new(Work("origintest.local", &[Class::Transactional])));
+    hooks.add_job_handler(Arc::new(Work("origintest.any", &[Class::External, Class::Unclassified])));
+}
+
 static KIT: OnceCell<Kit> = OnceCell::const_new();
 
 async fn workspace(slug: &str) -> (&'static Kit, Workspace, Ctx) {
-    let kit = KIT.get_or_init(|| async { Kit::boot_with(&database("FERRUM_TEST_DATABASE_URL"), &[], vec![package()], KernelSettings::default()).await }).await;
+    let app = App { id: "origintest-work", packages: || Ok(vec![]), register: work, reports: Vec::new };
+    let kit = KIT
+        .get_or_init(|| async move { Kit::boot_with(&database("FERRUM_TEST_DATABASE_URL"), &[app], vec![package()], KernelSettings::default()).await })
+        .await;
     let ws = kit.workspace(slug, &["origintest"], Value::Null).await;
     let clerk = ws.user(&format!("clerk@{slug}.test"), &["Clerk"]).await;
     (kit, ws, clerk)
@@ -420,5 +451,78 @@ fn a_paused_agents_waiting_records_are_held_a_narrowed_or_revoked_ones_ended() {
         let gone = left_waiting(k, &clerk, agent, "hold-3").await;
         k.set_agent_state(&admin, agent, "revoke").await.expect("revoked");
         assert_eq!(stamped(k, ws.tenant, gone).await, ("Withheld".to_string(), Value::Null), "a revoked agent's waiting notice is ended");
+    });
+}
+
+/// A job of `kind` queued in agent `agent`'s call, in a run allowing `allow`, its asker `clerk`: its id.
+async fn queued(k: &Kernel, clerk: &Ctx, agent: Uuid, allow: &[Class], kind: &str) -> Result<Uuid> {
+    agent_run(agent, allow, false, async {
+        let mut tx = k.db.tenant_tx(clerk.tenant).await?;
+        if let Some(run) = claim_run() {
+            open_run(&mut tx, &run).await?;
+        }
+        let id = ferrum_kernel::jobs::enqueue(&mut tx, clerk.tenant, Some(clerk.user), NewJob::new(kind, json!({}))).await?;
+        tx.commit().await?;
+        Ok(id)
+    })
+    .await
+}
+
+/// Job `id`'s status, result and last error.
+async fn job_now(k: &Kernel, tenant: Uuid, id: Uuid) -> (String, Value, String) {
+    let mut tx = k.db.system_tx().await.unwrap();
+    let (status, result, error): (String, Option<Value>, Option<String>) =
+        sqlx::query_as("select status, result, last_error from job where tenant_id = $1 and id = $2").bind(tenant).bind(id).fetch_one(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    (status, result.unwrap_or(Value::Null), error.unwrap_or_default())
+}
+
+#[test]
+fn a_job_an_agents_call_queues_is_one_its_run_allows() {
+    run(async {
+        let (kit, _ws, clerk) = workspace("job-step").await;
+        let k = &kit.k;
+        let agent = Uuid::now_v7();
+        let plain = [Class::Transactional];
+        let outside = [Class::Transactional, Class::External];
+        queued(k, &clerk, agent, &plain, "origintest.local").await.expect("work that stays inside, in a run allowing no more");
+        refused(queued(k, &clerk, agent, &plain, "origintest.ping").await, "agent step", "it queues origintest.ping, which would be external");
+        queued(k, &clerk, agent, &outside, "origintest.ping").await.expect("work that reaches outside, in a run allowing it");
+        refused(queued(k, &clerk, agent, &outside, "origintest.any").await, "agent step", "it queues origintest.any, which would be unclassified");
+        refused(queued(k, &clerk, agent, &outside, "nobody.runs.this").await, "agent step", "which would be unclassified");
+    });
+}
+
+#[test]
+fn an_agents_queued_job_runs_as_the_agent_and_waits_or_ends_with_it() {
+    run(async {
+        let (kit, ws, clerk) = workspace("job-restore").await;
+        let k = &kit.k;
+        let (admin, agent) = sender(kit, &ws, &clerk).await;
+        let outside = [Class::Transactional, Class::External];
+        // It runs in the agent's run, as its queued work, its asker narrowed to the agent.
+        let id = queued(k, &clerk, agent, &outside, "origintest.ping").await.expect("queued");
+        run_jobs(k).await;
+        let (status, result, _) = job_now(k, ws.tenant, id).await;
+        assert_eq!(
+            (status.as_str(), result["agent"].clone(), result["queued"].clone(), result["as_agent"].clone()),
+            ("done", json!(agent), json!(true), json!(agent)),
+            "an agent's job runs as its queued work: {result}"
+        );
+        // Paused: it waits, costing no attempt; resumed, it runs.
+        let id = queued(k, &clerk, agent, &outside, "origintest.ping").await.expect("queued");
+        k.set_agent_state(&admin, agent, "pause").await.expect("paused");
+        run_jobs(k).await;
+        let (status, _, error) = job_now(k, ws.tenant, id).await;
+        assert!(status == "queued" && error.contains("paused"), "a paused agent's job waits: {status} {error}");
+        k.set_agent_state(&admin, agent, "resume").await.expect("resumed");
+        run_jobs(k).await;
+        assert_eq!(job_now(k, ws.tenant, id).await.0, "done", "a resumed agent's job runs");
+        // Revoked: it ends, saying why.
+        let id = queued(k, &clerk, agent, &outside, "origintest.ping").await.expect("queued");
+        k.set_agent_state(&admin, agent, "revoke").await.expect("revoked");
+        run_jobs(k).await;
+        let (status, _, error) = job_now(k, ws.tenant, id).await;
+        assert!(status == "failed" && error.contains("revoked"), "a revoked agent's job ends: {status} {error}");
     });
 }
