@@ -536,6 +536,15 @@ impl Kernel {
             if shown != r.digest {
                 return Err(refused("stale", 409, "what you were shown is not what waits: reload it"));
             }
+            // Asked before its agent changed (its grants, classes or approver role): stale, never approved (review M2).
+            let now: Option<i32> = sqlx::query_scalar("select revision from agent where tenant_id = $1 and id = $2")
+                .bind(ctx.tenant)
+                .bind(r.agent_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if approve && now != Some(r.revision) {
+                return Err(refused("stale", 409, "the agent changed since this was asked: it asks again"));
+            }
             if !approve {
                 end(&mut tx, ctx.tenant, id, "rejected", Some(person), on_behalf_of, comment).await?;
                 crate::audit::record_admin(&mut tx, ctx, "AgentRequest", id, "rejected", None, json!({"comment": comment})).await?;

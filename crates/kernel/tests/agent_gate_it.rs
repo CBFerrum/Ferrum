@@ -1186,3 +1186,18 @@ fn approved_queued_work_is_narrowed_to_what_was_approved() {
         assert_eq!(g.k().get(&g.owner, "Invoice", invoice, false).await.unwrap().get("approved").cloned(), None, "nothing decided");
     });
 }
+
+/// M2: a request made before its agent changed is stale: no one approves it.
+#[test]
+fn a_request_made_before_its_agent_changed_is_stale() {
+    run(async {
+        let g = gate("gate-revision", json!({}), json!({})).await;
+        let id = g.invoice("Changed", "10.00").await;
+        let req = pending(&g.call("gatetest.invoice.submit", json!({"id": id}), "revision-001").await.unwrap());
+        let revision = g.actx.agent.as_ref().unwrap().revision;
+        g.k().update_agent(&g.admin, g.agent, &json!({"revision": revision, "name": "Renamed"})).await.expect("changed");
+        let screen = at_screen(g.k(), &g.owner).await;
+        refused(g.k().decide_agent_request(&screen, req, true, &g.digest(req).await, None).await, "stale", "the agent changed (guard: approve-revision)");
+        assert_eq!(g.status(req).await, "pending");
+    });
+}
