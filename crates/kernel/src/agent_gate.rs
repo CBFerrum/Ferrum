@@ -163,10 +163,29 @@ pub(crate) async fn invoke(k: &Kernel, ctx: &Ctx, inv: Invocation, granted: bool
             let most = u64::from(a.limits.records_per_call);
             input["limit"] = json!(input.get("limit").and_then(Value::as_u64).map_or(most, |n| n.min(most)));
         }
+        let (operation, entity, label) = (cap.operation.clone(), cap.entity.clone(), cap.label.clone());
+        let outside = match &operation {
+            Operation::Action(name) => crate::receipt::action_def(ctx, entity.as_deref().unwrap_or_default(), name).is_some_and(|d| d.outside),
+            _ => false,
+        };
+        // A query answered from outside the installation follows the agent's `external` (review M1): allowed, the outside
+        // answer is asked once the read's transaction is gone, as the other paths ask it; else refused, never the
+        // prepared value presented as the answer.
+        if outside && ferrum_meta::agents::decide(&a.table, &BTreeSet::from([Class::External])) != Decision::Allowed {
+            return Err(refused("agent_outside", 403, format!("{label} answers from outside the installation, which this agent may not do without a person")));
+        }
         let mut tx = k.db.tenant_tx(ctx.tenant).await?;
         sqlx::query("set transaction read only").execute(&mut *tx).await?;
         let out = k.run_capability(ctx, &mut tx, cap, &Invocation { input, ..inv }, None).await?;
         tx.commit().await?;
+        let out = match outside {
+            // As the agent's queued work: the stop rule (paused, revoked, agents off) is asked before it leaves.
+            true => {
+                let run = Arc::new(AgentRun::restored(Uuid::now_v7(), a.id, BTreeSet::from([Class::External]), None));
+                Trace::in_run(run).scope(k.answered_outside(ctx, &operation, entity.as_deref(), out)).await?
+            }
+            false => out,
+        };
         return Ok(Receipt { agent: Some(a.id), ..out });
     }
     let key = inv.effect_key.as_deref().map(str::trim).unwrap_or_default().to_string();

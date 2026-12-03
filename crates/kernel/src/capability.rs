@@ -823,7 +823,7 @@ impl Kernel {
 
     /// `receipt` with its result answered by the service outside (N3) when `operation` is an action declared `outside`:
     /// the first hook of the entity that answers `answer_outside` with what the read prepared. Any other: as it is.
-    async fn answered_outside(&self, ctx: &Ctx, operation: &Operation, entity: Option<&str>, mut receipt: Receipt) -> Result<Receipt> {
+    pub(crate) async fn answered_outside(&self, ctx: &Ctx, operation: &Operation, entity: Option<&str>, mut receipt: Receipt) -> Result<Receipt> {
         let (Operation::Action(name), Some(entity)) = (operation, entity) else { return Ok(receipt) };
         if !crate::receipt::action_def(ctx, entity, name).is_some_and(|a| a.outside) {
             return Ok(receipt);

@@ -126,6 +126,7 @@ actions:
       returns: {type: object}
       completion: Tidied
       agent: {money: false, destructive: false, decides: false}
+  - {name: forecast, label: Forecast, read_only: true, outside: true, permission: read, contract: {effect: query, completion: What the outside engine forecasts}}
   - name: stamp
     label: Stamp (a lead approves it)
     permission: write
@@ -318,8 +319,18 @@ impl ferrum_kernel::DocHook for Notes {
                 hc.kernel.set_values_tx(hc.ctx, hc.tx, "GateNote", uid(doc), obj(json!({"body": "stamped"}))).await?;
                 Ok(Some(json!({"stamped": true})))
             }
+            "forecast" => Ok(Some(json!({"prepared": true}))),
             _ => Ok(None),
         }
+    }
+
+    /// The outside engine's answer, asked after the read's transaction (N3): reaching outside asks `outward`.
+    async fn answer_outside(&self, k: &Kernel, ctx: &Ctx, name: &str, _: &Value) -> Result<Option<Value>> {
+        if name != "forecast" {
+            return Ok(None);
+        }
+        k.outward(ctx.tenant).await?;
+        Ok(Some(json!({"answered": true})))
     }
 }
 
@@ -1507,5 +1518,20 @@ fn a_paused_agents_business_approval_waits() {
         assert_eq!(status, "pending", "nothing decided");
         g.k().set_agent_state(&g.admin, g.agent, "resume").await.expect("resumed");
         g.k().decide_approval(&lead, "GateNote", note, true, Some("fine")).await.expect("decided once it is resumed");
+    });
+}
+
+/// Review M1: an agent's read of a query answered from outside follows its `external`: not allowed (the default), refused
+/// `agent_outside`, never the prepared value; allowed, the outside answer, asked once the read is over.
+#[test]
+fn an_agents_outside_query_follows_its_external_setting() {
+    run(async {
+        let g = gate("gate-outside-read", json!({}), json!({})).await;
+        let note = uid(&g.k().insert(&g.owner, "GateNote", obj(json!({"body": "weather"}))).await.unwrap());
+        let input = json!({"id": note, "params": {}});
+        refused(g.call("gatetest.gate_note.forecast", input.clone(), "forecast-001").await, "agent outside", "from outside the installation");
+        let (_, outward) = g.another("Outward", json!({"classes": {"external": "allowed"}})).await;
+        let out = agent_call(g.k(), &outward, "gatetest.gate_note.forecast", input, "forecast-002").await.expect("answered");
+        assert_eq!(out.result, json!({"answered": true}), "the outside answer, not the prepared value (guard: outside-read-answered)");
     });
 }
