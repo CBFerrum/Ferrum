@@ -189,7 +189,7 @@ async fn scenario() {
     let verify = json!({"type": "signature", "header": "x-slack-signature", "prefix": "v0=", "secret": "signing",
         "timestamp_header": "x-slack-request-timestamp", "base": "v0:{timestamp}:{body}"});
     let act = json!({"token_at": "/actions/0/value", "who_at": "/user/id", "accounts": "slack_people",
-        "params": {"confidence": "/actions/0/selected_option/value", "id": "/actions/0/block_id"}});
+        "params": {"values.confidence": "/actions/0/selected_option/value", "id": "/actions/0/block_id"}});
     let save = |name: &str, inbound: Value| {
         let (k, admin) = (k.clone(), admin.clone());
         let i = input(name, json!({"test": true, "base": "https://slack.test", "inbound": inbound}), Some(json!({"signing": SIGNING})));
@@ -225,16 +225,16 @@ async fn scenario() {
     };
     let update = "chatpkg.task.update";
     for (cap, input, open, days, why) in [
-        ("chatpkg.task.fly", json!({"id": t1}), &["confidence"][..], 7, "no such capability"),
+        ("chatpkg.task.fly", json!({"id": t1}), &["values.confidence"][..], 7, "no such capability"),
         ("chatpkg.task.read", json!({"id": t1}), &[][..], 7, "one that changes nothing"),
-        (update, json!({}), &["confidence"][..], 7, "no record"),
-        (update, json!({"id": t1, "confidence": "On Track"}), &["confidence"][..], 7, "an open input that is fixed"),
-        (update, json!({"id": t1}), &["confidence"][..], 31, "past 30 days"),
+        (update, json!({}), &["values.confidence"][..], 7, "no record"),
+        (update, json!({"id": t1, "values": {"confidence": "On Track"}}), &["values.confidence"][..], 7, "an open input that is fixed"),
+        (update, json!({"id": t1}), &["values.confidence"][..], 31, "past 30 days"),
     ] {
         assert!(issue(cap, input, open, ann, days).await.is_err(), "{why} is refused");
     }
-    assert!(issue(update, json!({"id": t1}), &["confidence"], Uuid::now_v7(), 7).await.is_err(), "for nobody of the workspace");
-    let (token, _) = issue(update, json!({"id": t1}), &["confidence"], ann, 7).await.unwrap();
+    assert!(issue(update, json!({"id": t1}), &["values.confidence"], Uuid::now_v7(), 7).await.is_err(), "for nobody of the workspace");
+    let (token, _) = issue(update, json!({"id": t1}), &["values.confidence"], ann, 7).await.unwrap();
     assert!(token.starts_with("fat_") && token.len() == 47);
     let stored: i64 = {
         let mut tx = k.db.system_tx().await.unwrap();
@@ -313,7 +313,7 @@ async fn scenario() {
     assert_eq!(confidence(t1).await, json!("At Risk"));
 
     // ───────────── expired ─────────────
-    let (late, _) = issue(update, json!({"id": t2}), &["confidence"], ann, 1).await.unwrap();
+    let (late, _) = issue(update, json!({"id": t2}), &["values.confidence"], ann, 1).await.unwrap();
     {
         let mut tx = k.db.system_tx().await.unwrap();
         sqlx::query("update action_token set expires_at = now() - interval '1 second' where digest = $1")
@@ -330,7 +330,7 @@ async fn scenario() {
     assert_eq!(confidence(t2).await, Value::Null);
 
     // ───────────── two answers with one token at once: one acts ─────────────
-    let (twice, _) = issue(update, json!({"id": t2}), &["confidence"], bob, 7).await.unwrap();
+    let (twice, _) = issue(update, json!({"id": t2}), &["values.confidence"], bob, 7).await.unwrap();
     let (h1, b1) = answer(&twice, "U_BOB", "On Track", "", 7);
     let (h2, b2) = answer(&twice, "U_BOB", "Off Track", "", 8);
     k.connection_inbound(chat, &h1, &none, b1.as_bytes()).await.unwrap();
@@ -349,7 +349,8 @@ async fn scenario() {
         let a = obj(json!({"name": name, "entity": "Task", "event": event, "actions": actions}));
         async move { ferrum_kernel::automation::save(&k, &admin, &a).await }
     };
-    let token_effect = json!({"type": "action_token", "capability": update, "input": {"id": "doc.id"}, "params": ["confidence"], "for": "'ann@acme.test'"});
+    let token_effect =
+        json!({"type": "action_token", "capability": update, "input": {"id": "doc.id"}, "params": ["values.confidence"], "for": "'ann@acme.test'"});
     for (later, why) in [
         (json!({"type": "set_fields", "values": {"title": "results[0].token"}}), "into a record"),
         (

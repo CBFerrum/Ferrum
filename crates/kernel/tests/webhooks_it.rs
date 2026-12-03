@@ -196,6 +196,9 @@ async fn scenario() {
     assert!(create(carol.clone(), hook_url.clone(), &["Note.created"]).await.is_err(), "carol may not read notes");
     let system = Ctx::system(tenant, ann.schema.clone());
     assert!(matches!(create(system, hook_url.clone(), &["Note.created"]).await, Err(Error::Forbidden(_))), "a job or the system has no webhooks");
+    // A portal person or a guest is a person of the workspace with a row of their own: refused for what they are.
+    let outside = Ctx { outside: true, ..bob.clone() };
+    assert!(matches!(create(outside, hook_url.clone(), &["Note.created"]).await, Err(Error::Forbidden(_))), "an outside person has no webhooks");
     // A server without the development switch takes https alone.
     let strict = {
         let db = Db::connect(DbConfig { url: url.clone(), max_connections: 4, ..Default::default() }).await.expect("connect");
@@ -240,7 +243,7 @@ async fn scenario() {
         .await
         .unwrap();
     held.commit().await.unwrap();
-    let e = waiting.await.unwrap().unwrap_err();
+    let e = waiting.await.unwrap().expect_err("a 26th is refused, though both began at 24");
     assert!(e.to_string().contains("25"), "the 26th is refused, though both began at 24: {e}");
     assert_eq!(k.person_webhooks(&bob, false).await.unwrap().len(), 25);
     for w in k.person_webhooks(&bob, false).await.unwrap() {
@@ -352,7 +355,10 @@ async fn scenario() {
     }
     send(&k).await;
     let rows = deliveries(&k, hook).await;
-    assert!(rows[..2].iter().all(|r| r.1 == "dead" && r.2.as_deref() == Some("the receiver said it is gone (410): the webhook is off")), "{rows:?}");
+    assert!(
+        rows[..2].iter().all(|r| r.1 == "dead" && r.2.as_deref() == Some("the receiver said it is gone (410): the webhook is off")),
+        "the webhook is off and what waited for it gave up: {rows:?}"
+    );
     assert_eq!(k.person_webhooks(&ann, false).await.unwrap()[0]["is_active"], json!(false));
     k.update(&admin, "Note", note_id, obj(json!({"title": "Seven"})), None).await.unwrap();
     drain(&k).await;

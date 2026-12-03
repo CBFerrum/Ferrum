@@ -55,6 +55,36 @@ fn token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
 }
 
+/// An input an answer may give: a name, or `outer.inner` (an update's `values.x`, an action's `params.x`).
+pub(crate) fn input_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 64
+        && n.split('.').count() <= 2
+        && n.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+}
+
+/// Whether input `name` (see [`input_name`]) is one `input` fixes.
+pub(crate) fn is_fixed(input: &Map<String, Value>, name: &str) -> bool {
+    match name.split_once('.') {
+        Some((outer, inner)) => input.get(outer).is_some_and(|o| !o.is_object() || o.get(inner).is_some()),
+        None => input.contains_key(name),
+    }
+}
+
+/// `input` with `value` at `name` (see [`input_name`]).
+pub(crate) fn put(input: &mut Map<String, Value>, name: &str, value: Value) {
+    match name.split_once('.') {
+        Some((outer, inner)) => {
+            if let Some(o) = input.entry(outer).or_insert_with(|| Value::Object(Map::new())).as_object_mut() {
+                o.insert(inner.to_string(), value);
+            }
+        }
+        None => {
+            input.insert(name.to_string(), value);
+        }
+    }
+}
+
 /// Where in `s` a token starts and ends, the first one.
 fn find(s: &str) -> Option<(usize, usize)> {
     let b = s.as_bytes();
@@ -106,13 +136,11 @@ impl Kernel {
         if spec.input.get("id").and_then(Value::as_str).is_none_or(|s| s.parse::<Uuid>().is_err()) {
             return Err(Error::invalid("action_token: its input names the one record it acts on (id)"));
         }
-        if spec.open_params.len() > MAX_OPEN
-            || spec
-                .open_params
-                .iter()
-                .any(|p| p.is_empty() || p.len() > 64 || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || spec.input.contains_key(p))
+        if spec.open_params.len() > MAX_OPEN || spec.open_params.iter().any(|p| !input_name(p) || p.split('.').next() == Some("id") || is_fixed(&spec.input, p))
         {
-            return Err(Error::invalid(format!("action_token: params are up to {MAX_OPEN} input names, none of them fixed ones (id is always fixed)")));
+            return Err(Error::invalid(format!(
+                "action_token: params are up to {MAX_OPEN} input names (`confidence`, or `values.confidence` for an update, `params.confidence` for an action), none of them fixed ones; id is always fixed"
+            )));
         }
         let token = crate::oauth::random_secret(PREFIX);
         let expires_at = chrono::Utc::now() + chrono::Duration::days(spec.days);
@@ -171,5 +199,12 @@ mod tests {
         assert_eq!(mask(&format!("{t}b")), format!("{t}b"), "44 characters are not a token");
         assert_eq!(mask("fat_short"), "fat_short");
         assert!(holds(&serde_json::json!({"blocks": [{"value": t}]})) && !holds(&serde_json::json!({"v": "fat_"})));
+        let fixed = serde_json::json!({"id": "x", "values": {"title": "T"}});
+        let fixed = fixed.as_object().unwrap();
+        assert!(is_fixed(fixed, "id") && is_fixed(fixed, "values.title") && !is_fixed(fixed, "values.confidence") && !is_fixed(fixed, "params.x"));
+        assert!(input_name("values.confidence") && !input_name("a.b.c") && !input_name("values.") && !input_name("x-y"));
+        let mut m = fixed.clone();
+        put(&mut m, "values.confidence", serde_json::json!("At Risk"));
+        assert_eq!(m["values"], serde_json::json!({"title": "T", "confidence": "At Risk"}));
     }
 }

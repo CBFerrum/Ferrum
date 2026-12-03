@@ -195,7 +195,7 @@ impl Act {
         if !super::is_name(&self.accounts) {
             return Some("inbound.act.accounts names a connection of this workspace".into());
         }
-        if self.params.len() > 10 || self.params.keys().any(|n| n.is_empty() || n.len() > 64 || !n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) {
+        if self.params.len() > 10 || self.params.keys().any(|n| !crate::action_token::input_name(n)) {
             return Some("inbound.act.params are up to 10 input names".into());
         }
         None
@@ -844,14 +844,14 @@ impl Kernel {
             .map_err(|_| Error::Forbidden("the person who answered can no longer sign in".into()))?;
         let mut input = token.input;
         for (name, pointer) in &act.params {
-            if !token.open_params.contains(name) || input.contains_key(name) {
+            if !token.open_params.contains(name) || crate::action_token::is_fixed(&input, name) {
                 continue;
             }
             if let Some(v) = at(payload, Some(pointer)) {
                 if v.chars().count() > 200 {
                     return Err(Error::invalid(format!("the answer's {name} is longer than 200 characters")));
                 }
-                input.insert(name.clone(), Value::String(v));
+                crate::action_token::put(&mut input, name, Value::String(v));
             }
         }
         let inv = crate::capability::Invocation::new(token.capability, Value::Object(input)).key(format!("chat:{}", token.id));

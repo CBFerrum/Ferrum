@@ -1541,7 +1541,7 @@ why and gives the use back. The token is never kept: the call is stored with its
 **Action tokens** (`crates/kernel/src/action_token.rs`): `fat_` and 43 characters, made by the automation effect
 `{"type": "action_token", "capability": ID, "input": {name: CEL}, "params"?: [names], "for": CEL, "days"?: 1-30}` (or
 `Kernel::issue_action_token` in an app's transaction) → `results[i] = {token, expires_at}`. The capability is one of
-the workspace's that changes something; `input.id` names the one record; `params` are the inputs the answer may give,
+the workspace's that changes something; `input.id` names the one record; `params` are the inputs the answer may give (`values.x` in an update's input, `params.x` in an action's),
 none of them fixed; `for` is the one person (an id or address of the workspace). Used once, at most 30 days (7 unless
 said); kept as a digest, deleted once expired, masked by its shape in connections' logs and captures. Only a later
 inline `call` (its inputs) or a `message` value named `secret` may carry `results[i]`; an automation that would put it
