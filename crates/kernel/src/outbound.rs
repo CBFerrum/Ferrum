@@ -29,6 +29,7 @@ impl Kernel {
     /// event's handlers, a job) it is refused for a sandbox as [`Kernel::vetted_client_for`] is; elsewhere a call made
     /// for a workspace uses that one.
     pub async fn vetted_client(&self, url: &str, allow_private: bool, timeout: Duration, agent: &str) -> Result<(reqwest::Client, reqwest::Url)> {
+        crate::sandbox::not_dry("a call outside the installation")?;
         // Whatever names the workspace the call is made for: an event's or a job's own, and every one a request has
         // served (its context, its transactions). None at all (start-up, an operator's task): as for the installation.
         for tenant in crate::sandbox::served() {

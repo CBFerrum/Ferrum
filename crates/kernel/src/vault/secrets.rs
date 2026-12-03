@@ -485,6 +485,8 @@ async fn write_made(
     who: &Who<'_>,
     only_new: Option<OnlyNew>,
 ) -> Result<(Described, Option<Zeroizing<String>>, bool)> {
+    // A secret written in its own transaction would outlive a dry run's rollback.
+    crate::sandbox::not_dry("a secret written")?;
     // The shape alone: a sandbox makes the stores' values by their rules here too (the verbs check the rest first).
     valid_name(name)?;
     if let Some(r) = &rule {
@@ -583,6 +585,7 @@ async fn write_made(
 }
 
 async fn remove(k: &Kernel, scope: Scope, owner: &str, name: &str, who: &Who<'_>) -> Result<bool> {
+    crate::sandbox::not_dry("a secret removed")?;
     check_name(name)?;
     let mut tx = k.db.vault_tx(scope.tenant()).await?;
     sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -708,6 +711,7 @@ impl Vault {
     /// and an operator's regenerate refuse it, naming the app; the handle itself goes on using and changing it.
     /// Recorded as `manage` or `unmanage`. Not found when there is no such secret.
     pub async fn manage(&self, k: &Kernel, scope: Scope, name: &str, managed: bool) -> Result<()> {
+        crate::sandbox::not_dry("a secret's keeper changed")?;
         let owner = self.bound(k)?;
         check_name(name)?;
         let mut tx = k.db.vault_tx(scope.tenant()).await?;

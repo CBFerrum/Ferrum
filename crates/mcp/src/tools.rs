@@ -27,6 +27,18 @@ fn id_prop() -> Value {
     json!({"type": "string", "format": "uuid", "description": "Record id"})
 }
 
+/// The write tools that take `dry_run` (A5.5).
+const DRY_TOOLS: [&str; 8] =
+    ["create_record", "update_record", "delete_record", "submit_record", "cancel_record", "workflow_transition", "run_action", "invoke_capability"];
+
+fn dry_prop() -> Value {
+    json!({"type": "boolean", "description": "Try it: answers what it would change and raise, keeps nothing, reaches nothing outside"})
+}
+
+fn dry(args: &Value) -> bool {
+    args.get("dry_run").and_then(Value::as_bool).unwrap_or(false)
+}
+
 fn key_prop() -> Value {
     json!({"type": "string", "minLength": 8, "maxLength": 200,
            "description": "Required: one key per change you mean (8-200 chars). The same key with the same input returns what was done, never does it twice; with other input it is refused"})
@@ -311,7 +323,23 @@ pub(crate) fn tools(ctx: &Ctx) -> Vec<Value> {
             false,
             true,
         ),
+        tool(
+            "invoke_batch",
+            "Run steps together",
+            "Up to 50 capability calls in one transaction under one idempotency_key: all of them or none. The same key with the same steps answers what was done; with other steps it is refused. A step that would wait for an approval refuses the batch. dry_run tries them and keeps nothing.",
+            json!({"idempotency_key": key_prop(), "dry_run": dry_prop(),
+                   "steps": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"type": "object", "properties": {"capability": s("Capability id"), "input": {"type": "object"}},
+                             "required": ["capability", "input"], "additionalProperties": false}}}),
+            &["idempotency_key", "steps"],
+            false,
+            true,
+            true,
+        ),
     ];
+    // Every write tool can be tried first: `dry_run` (A5.5).
+    for t in out.iter_mut().filter(|t| DRY_TOOLS.contains(&t["name"].as_str().unwrap_or_default())) {
+        t["inputSchema"]["properties"]["dry_run"] = dry_prop();
+    }
     if ctx.is_admin {
         out.push(tool(
             "customize_entity",
@@ -493,7 +521,7 @@ async fn run_tool(k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Result<Val
             let mut inv = Invocation::new(arg(args, "capability")?, args.get("input").cloned().unwrap_or(json!({})));
             inv.effect_key = args.get("idempotency_key").and_then(Value::as_str).map(str::to_string);
             inv.version = args.get("version").and_then(Value::as_str).map(str::to_string);
-            receipt(k.invoke(ctx, inv).await?)
+            gated(k, ctx, args, inv).await
         }
         "describe_entity" => {
             let ent = entity_of(ctx, arg(args, "entity")?)?;
@@ -552,7 +580,19 @@ async fn run_tool(k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Result<Val
             let params = args.get("params").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
             let mut inv = Invocation::new(format!("{origin}.{}.{action}", snake(&ent.def.name)), json!({"id": uuid_arg(args, "id")?, "params": params}));
             inv.effect_key = args.get("idempotency_key").and_then(Value::as_str).map(str::to_string);
-            receipt(k.invoke(ctx, inv).await?)
+            gated(k, ctx, args, inv).await
+        }
+        "invoke_batch" => {
+            let steps: Vec<(String, Value)> = args
+                .get("steps")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter().filter_map(|s| Some((s.get("capability")?.as_str()?.to_string(), s.get("input").cloned().unwrap_or_else(|| json!({}))))).collect()
+                })
+                .unwrap_or_default();
+            let done = k.invoke_batch(ctx, arg(args, "idempotency_key")?, &steps, dry(args)).await?;
+            let receipts = done.receipts.into_iter().map(receipt).collect::<Result<Vec<Value>, Fail>>()?;
+            Ok(json!({"repeated": done.repeated, "dry_run": dry(args), "receipts": receipts}))
         }
         "run_report" => {
             let params: HashMap<String, String> = args
@@ -618,7 +658,22 @@ async fn write(k: &Kernel, ctx: &Ctx, args: &Value, op: &str, input: Value) -> R
     }
     let ent = entity_of(ctx, arg(args, "entity")?)?;
     let inv = Invocation::new(format!("{}.{}.{op}", ent.package, snake(&ent.def.name)), input).key(key);
-    receipt(k.invoke(ctx, inv).await?)
+    gated(k, ctx, args, inv).await
+}
+
+/// `inv` through the gate, or tried when `dry_run` (A5.5): what it would change, kept nowhere.
+async fn gated(k: &Kernel, ctx: &Ctx, args: &Value, inv: Invocation) -> Result<Value, Fail> {
+    match dry(args) {
+        // In the write tools' own shape, with what it would change beside it.
+        true => {
+            let version = k.capability(ctx, &inv.capability)?.version;
+            let capability = inv.capability.clone();
+            let d = k.invoke_dry(ctx, inv).await?;
+            Ok(json!({"capability": capability, "version": version, "repeated": d.would_repeat, "result": d.result, "dry_run": true,
+                      "changes": d.changes, "events": d.events, "refused": d.refused}))
+        }
+        false => receipt(k.invoke(ctx, inv).await?),
+    }
 }
 
 /// The gate's receipt as a write tool answers it.

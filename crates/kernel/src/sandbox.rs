@@ -145,6 +145,30 @@ pub fn in_hand<F: std::future::Future>(tenant: Uuid, f: F) -> tokio::task::futur
 }
 
 tokio::task_local! {
+    /// A dry run in hand (A4-A5-A10 A5.5, `Kernel::invoke_dry`): its transaction is rolled back, so nothing that would
+    /// outlive it (a call outside, a secret, a stored object) is done.
+    static DRY_RUN: ();
+}
+
+/// Runs `f` as a dry run: every door outside, the vault's writing verbs and the file store refuse.
+pub fn dry_run<F: std::future::Future>(f: F) -> tokio::task::futures::TaskLocalFuture<(), F> {
+    DRY_RUN.scope((), f)
+}
+
+/// Whether the work in hand is a dry run.
+pub fn dry_running() -> bool {
+    DRY_RUN.try_with(|_| ()).is_ok()
+}
+
+/// Refused (409 `dry_run_outside`) inside a dry run: `what` would outlive its rollback.
+pub(crate) fn not_dry(what: &str) -> Result<()> {
+    match dry_running() {
+        true => Err(Error::Refused { code: "dry_run_outside", status: 409, message: format!("a dry run reaches nothing outside: {what}"), pointer: None }),
+        false => Ok(()),
+    }
+}
+
+tokio::task_local! {
     /// In the hourly maintenance ([`Kernel::maintenance`]), which goes through every workspace in turn: the one whose
     /// transaction it opened last.
     static UPKEEP: Arc<std::sync::Mutex<Option<Uuid>>>;
@@ -211,6 +235,7 @@ impl Kernel {
     /// (what leaves is queued, and goes after it commits); its queued work only while the stop rule lets it on and its run
     /// allows `external`, asked now (A2-A3 2.4 row 12, 2.7.7 `outward`).
     pub async fn outward(&self, tenant: Uuid) -> Result<()> {
+        not_dry("a call outside the installation")?;
         self.sandbox_outward(tenant).await?;
         let Some(run) = crate::db::Trace::run() else { return Ok(()) };
         if !run.queued {

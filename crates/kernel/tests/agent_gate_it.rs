@@ -587,7 +587,7 @@ fn reactions_that_need_a_person_are_asked_before_the_run() {
         // Creating a note is transactional; a webhook hears it, which reaches outside: asked before anything runs.
         let r = g.call("gatetest.gate_note.create", json!({"values": {"body": "heard outside"}}), "reaction-01").await.expect("asked");
         pending(&r);
-        let made: i64 = g.scalar("select count(*) from gate_note where tenant_id = $1 and body = 'heard outside'").await;
+        let made: i64 = g.scalar("select count(*) from e_gate_note where tenant_id = $1 and body = 'heard outside'").await;
         assert_eq!(made, 0, "nothing was created");
     });
 }
@@ -1012,7 +1012,7 @@ fn a_read_only_agent_takes_no_role_gated_transition() {
         let g = gate_with("gate-read-only", &["Clerk", "Manager"], json!({"grants": {"entities": {"*": ["read"]}}})).await;
         let order = g.invoice("Sold", "40.00").await;
         let refund = uid(&g.k().insert(&g.owner, "Refund", obj(json!({"order": order}))).await.unwrap());
-        refused(g.call("gatetest.refund.transition.approve", json!({"id": refund}), "read-only-01").await, "permission denied", "");
+        refused(g.call("gatetest.refund.transition.approve", json!({"id": refund}), "read-only-01").await, "forbidden", "");
         let asked: i64 = g.scalar("select count(*) from agent_request where tenant_id = $1").await;
         assert_eq!(asked, 0, "nothing asked of anyone");
     });
@@ -1023,7 +1023,7 @@ fn platform_operations_need_naming() {
     run(async {
         let g = gate("gate-platform", json!({}), json!({})).await;
         let notify = json!({"user": g.owner.user, "title": "hello"});
-        refused(g.call("ferrum.notify", notify, "platform-001").await, "permission denied", "you may not use ferrum.notify");
+        refused(g.call("ferrum.notify", notify, "platform-001").await, "forbidden", "you may not use ferrum.notify");
     });
 }
 

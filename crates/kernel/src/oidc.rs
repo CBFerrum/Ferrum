@@ -117,6 +117,7 @@ impl Vault {
     /// companion this app did not register ([`crate::HookRegistry::openid_companion`]). Doing it again changes nothing that
     /// is the same, whichever replica does it.
     pub async fn companion(&self, k: &Kernel, tenant: Uuid, name: &str, redirect_uris: &[String]) -> Result<Client> {
+        crate::sandbox::not_dry("a companion's client made")?;
         let scope = Scope::Workspace(tenant);
         let secret = format!("{CLIENT_SECRET}{name}");
         // Its first use of the handle: refused unless this kernel's registry gave it out.
@@ -179,6 +180,7 @@ impl Vault {
     /// Removes this app's client for its companion `name` in `tenant`, and its secret: every sign-in through it ends
     /// at once (the companion's own sessions are the app's to end). Whether there was one.
     pub async fn remove_companion(&self, k: &Kernel, tenant: Uuid, name: &str) -> Result<bool> {
+        crate::sandbox::not_dry("a companion's client removed")?;
         let scope = Scope::Workspace(tenant);
         self.remove(k, scope, &format!("{CLIENT_SECRET}{name}")).await?;
         let app = self.owner().to_string();

@@ -1164,3 +1164,218 @@ mod tests {
         assert!(allowed(&ctx, &cap(Operation::Action("see".into()))), "given");
     }
 }
+
+/// What a dry run would do (A4-A5-A10 A5.5): its result, the records it would change (field names only, never values),
+/// the events it would raise, whether its key was used before, and why it would be refused, if it would.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct DryRun {
+    pub result: Value,
+    pub changes: Vec<Value>,
+    pub events: Vec<String>,
+    pub would_repeat: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+/// A batch's answer (A5.6): each step's receipt, and whether the batch's key had been used before with these steps.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct BatchReceipt {
+    pub repeated: bool,
+    pub receipts: Vec<Receipt>,
+}
+
+/// Most steps one batch takes.
+pub const MAX_BATCH_STEPS: usize = 50;
+
+/// What an agent's dry run or batch runs in (A2-A3 8): the agent's table decides first, a forbidden class is refused, and
+/// the run's allowance is `allow` of the classes; both settings are on `tx`. None for anyone else.
+async fn agent_run_on(
+    k: &Kernel,
+    ctx: &Ctx,
+    tx: &mut Tx,
+    allow: impl FnOnce(&crate::agent::AgentCtx) -> std::collections::BTreeSet<ferrum_meta::agents::Class>,
+) -> Result<Option<std::sync::Arc<crate::agent::AgentRun>>> {
+    let Some(a) = ctx.agent.clone() else { return Ok(None) };
+    let run = std::sync::Arc::new(crate::agent::AgentRun::new(a.id, allow(&a), None, false));
+    let _ = run.money.set(crate::agent::RunMoney { tenant: ctx.tenant, day: ctx.today(), ceilings: a.limits.money.clone() });
+    let consumers = std::sync::Arc::new(crate::agent::KernelConsumers::load(k, tx, &ctx.schema, ctx.tenant, None).await?);
+    let _ = run.consumers.set(consumers);
+    sqlx::query("select set_config('ferrum.agent', $1, true), set_config('ferrum.agent_run', $2, true)")
+        .bind(a.id.to_string())
+        .bind(run.setting())
+        .execute(&mut **tx)
+        .await?;
+    crate::agent::open_run(tx, &run).await?;
+    Ok(Some(run))
+}
+
+/// `fut` inside `run` when there is one.
+async fn in_run<T>(run: Option<std::sync::Arc<crate::agent::AgentRun>>, fut: impl std::future::Future<Output = T>) -> T {
+    match run {
+        Some(r) => crate::db::Trace::in_run(r).scope(fut).await,
+        None => fut.await,
+    }
+}
+
+/// An agent's key in the gate's own namespace (`~agent:{id}:{key}`); anyone else's as given.
+fn scoped_key(ctx: &Ctx, key: &str) -> String {
+    match &ctx.agent {
+        Some(a) => format!("{AGENT_KEYS}{}:{key}", a.id),
+        None => key.to_string(),
+    }
+}
+
+impl Kernel {
+    /// A dry run of `inv` (A5.5): run in its transaction as the real call would, with the same rights, what it would
+    /// change and raise read from that transaction's audit lines and events, then rolled back, always. Nothing outside is
+    /// reached (`sandbox::DRY_RUN`: calls, the vault's writing verbs, the file store), no number burnt, its key left free.
+    /// A refusal inside it is its answer. For an agent its table decides first (forbidden: refused) and it runs within
+    /// the call's own classes (A2-A3 8).
+    pub async fn invoke_dry(&self, ctx: &Ctx, inv: Invocation) -> Result<DryRun> {
+        reserved_key(&inv)?;
+        let cap = self.capability_as(ctx, &inv.capability, false)?;
+        if !matches!(cap.effect, Effect::TransactionalAction | Effect::ExternalEffect) || matches!(cap.operation, Operation::Call) {
+            return Err(refused(Code::SchemaInvalid, format!("a dry run cannot run {}: only a change made in a transaction is tried", cap.id)));
+        }
+        crate::sandbox::dry_run(async {
+            let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+            let mut classes = std::collections::BTreeSet::new();
+            if let Some(a) = &ctx.agent {
+                let consumers = crate::agent::KernelConsumers::load(self, &mut tx, &ctx.schema, ctx.tenant, None).await?;
+                classes = ferrum_meta::agents::classes(&ctx.schema, &cap, &inv.input, &consumers);
+                if ferrum_meta::agents::decide(&a.table, &classes) == ferrum_meta::agents::Decision::Forbidden {
+                    return Err(refused(Code::PermissionDenied, format!("{} is forbidden for this agent", cap.label)));
+                }
+            }
+            classes.insert(ferrum_meta::agents::Class::Transactional);
+            let run = agent_run_on(self, ctx, &mut tx, |_| classes).await?;
+            let key = scoped_key(ctx, inv.effect_key.as_deref().filter(|k| !k.trim().is_empty()).unwrap_or("dry-run"));
+            let step = Invocation { effect_key: Some(key), ..inv.clone() };
+            let out = in_run(run, self.run_capability(ctx, &mut tx, cap, &step, None)).await;
+            let (result, would_repeat, refused) = match out {
+                Ok(r) => (r.result, r.repeated, None),
+                Err(e) if matches!(e, Error::Db(_) | Error::Retryable(_)) => return Err(e),
+                Err(e) => (Value::Null, false, Some(format!("would be refused: {e}"))),
+            };
+            let changes: Vec<Value> = sqlx::query_scalar(
+                "select jsonb_build_object('entity', entity, 'record_id', record_id, 'action', action, \
+                   'fields', coalesce((select jsonb_agg(k) from jsonb_object_keys(case when jsonb_typeof(diff) = 'object' then diff else '{}' end) k), '[]')) \
+                 from audit_event where tenant_id = $1 and xid = pg_current_xact_id() order by id",
+            )
+            .bind(ctx.tenant)
+            .fetch_all(&mut *tx)
+            .await?;
+            let events: Vec<String> = sqlx::query_scalar("select topic from outbox where tenant_id = $1 and xid = pg_current_xact_id() order by id")
+                .bind(ctx.tenant)
+                .fetch_all(&mut *tx)
+                .await?;
+            tx.rollback().await?;
+            Ok(DryRun { result, changes, events, would_repeat, refused })
+        })
+        .await
+    }
+
+    /// `steps` (capability, input) under one key (A5.6): in one transaction, each step's receipt under `{key}#{n}`, all
+    /// or nothing; a step that would wait for an approval refuses the batch. The same key with the same steps answers
+    /// each step's receipt again (under the caller's rights now); with other steps, `input_changed`. `dry`: tried and
+    /// rolled back. For an agent: one run allowing what its table allows (a step needing a person refuses the batch, no
+    /// request is made), its money counted over the whole batch, its key `~agent:{id}:{key}` (A2-A3 8).
+    pub async fn invoke_batch(&self, ctx: &Ctx, key: &str, steps: &[(String, Value)], dry: bool) -> Result<BatchReceipt> {
+        let key = key.trim();
+        if !(8..=200).contains(&key.chars().count()) || key.starts_with(AGENT_KEYS) {
+            return Err(refused(Code::SchemaInvalid, "idempotency_key: 8 to 200 characters, not beginning ~agent:"));
+        }
+        if steps.is_empty() || steps.len() > MAX_BATCH_STEPS {
+            return Err(refused(Code::SchemaInvalid, format!("a batch takes 1 to {MAX_BATCH_STEPS} steps")));
+        }
+        let scoped = scoped_key(ctx, key);
+        let body: Vec<Value> = steps.iter().map(|(c, i)| json!({"capability": c, "input": ferrum_logic::capability::digestible(i)})).collect();
+        let digest = ferrum_logic::canonical::digest("ferrum.batch/1", &Value::Array(body)).map_err(|e| Error::internal(format!("{e:?}")))?;
+        let batch = async {
+            with_retry(|| async {
+                let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+                let claimed = sqlx::query(
+                    "insert into logic_effect (tenant_id, environment, capability, effect_key, input_digest, version, capability_digest, actor, caller, retention_days) \
+                     values ($1, 'production', 'ferrum.batch', $2, $3, $4, '', $5, null, 400) on conflict do nothing",
+                )
+                .bind(ctx.tenant)
+                .bind(&scoped)
+                .bind(&digest)
+                .bind(env!("CARGO_PKG_VERSION"))
+                .bind((!ctx.user.is_nil()).then_some(ctx.user))
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                    == 1;
+                if !claimed {
+                    let out = self.batch_again(ctx, &mut tx, &scoped, &digest, steps).await?;
+                    tx.commit().await?;
+                    return Ok(out);
+                }
+                let run = agent_run_on(self, ctx, &mut tx, |a| {
+                    a.table.iter().filter(|(_, d)| **d == ferrum_meta::agents::Decision::Allowed).map(|(c, _)| *c).collect()
+                })
+                .await?;
+                let mut receipts = Vec::with_capacity(steps.len());
+                for (n, (capability, input)) in steps.iter().enumerate() {
+                    let cap = self.capability_as(ctx, capability, false)?;
+                    let step = Invocation { effect_key: Some(format!("{scoped}#{n}")), ..Invocation::new(capability, input.clone()) };
+                    let r = in_run(run.clone(), self.run_capability(ctx, &mut tx, cap, &step, None)).await?;
+                    if r.result.get("_approval").is_some() {
+                        return Err(refused(Code::Conflict, format!("a batch does it or fails; step {n} waits for an approval")));
+                    }
+                    receipts.push(Receipt { agent: ctx.agent.as_ref().map(|a| a.id), ..r });
+                }
+                if let Some(a) = &ctx.agent {
+                    crate::agent_gate::still(&mut tx, ctx.tenant, a).await?;
+                }
+                sqlx::query("update logic_effect set result = $3 where tenant_id = $1 and environment = 'production' and capability = 'ferrum.batch' and effect_key = $2")
+                    .bind(ctx.tenant)
+                    .bind(&scoped)
+                    .bind(json!(receipts.len()))
+                    .execute(&mut *tx)
+                    .await?;
+                match dry {
+                    true => tx.rollback().await?,
+                    false => tx.commit().await?,
+                }
+                Ok(BatchReceipt { repeated: false, receipts })
+            })
+            .await
+        };
+        match dry {
+            true => crate::sandbox::dry_run(batch).await,
+            false => batch.await,
+        }
+    }
+
+    /// A batch's key used before (A5.6, A2-A3 8): other steps are `input_changed`; the same ones answer each step's
+    /// receipt again through `repeat`, as the caller may see it now.
+    async fn batch_again(&self, ctx: &Ctx, tx: &mut Tx, scoped: &str, digest: &str, steps: &[(String, Value)]) -> Result<BatchReceipt> {
+        let was: String = sqlx::query_scalar(
+            "select input_digest from logic_effect where tenant_id = $1 and environment = 'production' and capability = 'ferrum.batch' and effect_key = $2",
+        )
+        .bind(ctx.tenant)
+        .bind(scoped)
+        .fetch_one(&mut **tx)
+        .await?;
+        if was != digest {
+            return Err(refused(Code::InputChanged, "this batch's key was used for other steps: use a new key for a new batch"));
+        }
+        let mut receipts = Vec::with_capacity(steps.len());
+        for (n, (capability, _)) in steps.iter().enumerate() {
+            let cap = self.capability_as(ctx, capability, false)?;
+            let step_key = format!("{scoped}#{n}");
+            let step_digest: String = sqlx::query_scalar(
+                "select input_digest from logic_effect where tenant_id = $1 and environment = 'production' and capability = $2 and effect_key = $3",
+            )
+            .bind(ctx.tenant)
+            .bind(&cap.id)
+            .bind(&step_key)
+            .fetch_one(&mut **tx)
+            .await?;
+            receipts.push(self.repeat(ctx, tx, &cap, "production", &step_key, &step_digest, None).await?);
+        }
+        Ok(BatchReceipt { repeated: true, receipts })
+    }
+}

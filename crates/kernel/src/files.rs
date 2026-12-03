@@ -147,6 +147,7 @@ impl FileKind {
     /// Keeps `data` as a file of the kind in `tenant`'s storage, tied to `id` (whatever the app names it by: an artifact,
     /// a backup): counted against the workspace's storage and scanned as an upload is. `{id, file_name, size, sha256}`.
     pub async fn keep(&self, k: &Kernel, tenant: Uuid, id: Uuid, file_name: &str, content_type: &str, data: &[u8]) -> Result<Value> {
+        crate::sandbox::not_dry("a file kept")?;
         self.given(k)?;
         let ctx = Ctx::system(tenant, k.registry.schema(tenant).await?);
         k.check_storage_quota(tenant, data.len() as u64).await?;
@@ -282,6 +283,7 @@ impl Kernel {
         data: &[u8],
         scanned: &str,
     ) -> Result<Value> {
+        crate::sandbox::not_dry("a file stored")?;
         let id = Uuid::now_v7();
         self.file_store()?.put(&object_key(ctx.tenant, id), data).await?;
         let sha = hex::encode(Sha256::digest(data));
@@ -302,6 +304,7 @@ impl Kernel {
         sha: &str,
         scanned: &str,
     ) -> Result<Value> {
+        crate::sandbox::not_dry("a file recorded")?;
         let name: String = file_name.chars().filter(|c| !c.is_control() && *c != '/' && *c != '\\').take(200).collect();
         let name = if name.trim().is_empty() { "file.bin".to_string() } else { name };
         let ctype = content_type.to_lowercase();

@@ -104,7 +104,7 @@ fn amount(
 
 /// The statement before an agent's call commits (2.7.8): the agent active, unexpired, at the revision it ran under, and
 /// agents on in the workspace; else the call rolls back (409). No lock is held: a pause commits at once.
-async fn still(tx: &mut Tx, tenant: Uuid, a: &AgentCtx) -> Result<()> {
+pub(crate) async fn still(tx: &mut Tx, tenant: Uuid, a: &AgentCtx) -> Result<()> {
     let ok: Option<bool> = sqlx::query_scalar(
         "select a.state = 'active' and (a.expires_at is null or a.expires_at > now()) and a.revision = $3 \
                 and coalesce(t.settings -> 'agents' ->> 'enabled', 'true') <> 'false' \
