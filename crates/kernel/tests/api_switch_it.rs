@@ -27,6 +27,11 @@ fn package(name: &str, manifest: &str, entities: &str) -> ferrum_meta::Package {
 }
 
 fn catalog() -> Catalog {
+    Catalog::from_packages(packages()).expect("catalog")
+}
+
+/// core, base, sales, pay: in that order.
+fn packages() -> Vec<ferrum_meta::Package> {
     let core = ferrum_meta::catalog::load_package_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/core")).expect("core");
     let base = package(
         "base",
@@ -45,7 +50,7 @@ fn catalog() -> Catalog {
          fields: [{name: title, type: data}, {name: source_entity, type: data}, {name: source_id, type: data}]\n  \
          actions: [{name: refund, label: Refund, permission: write}, {name: void, label: Void, permission: write}]\n",
     );
-    Catalog::from_packages(vec![core, base, sales, pay]).expect("catalog")
+    vec![core, base, sales, pay]
 }
 
 fn hooks() -> HookRegistry {
@@ -109,6 +114,13 @@ impl World {
         }
     }
 
+    /// Sets `app` at `level` as API access does: asked first, then confirmed by a step-up taken after the ask (R24).
+    async fn set(&self, app: &str, level: Level) {
+        let screen = Ctx { made: ferrum_kernel::ctx::Made::Screen, ..self.admin.clone() };
+        let _ = self.k.set_api_level(&screen, app, level).await;
+        self.k.set_api_level(&self.confirmed(), app, level).await.expect("the level");
+    }
+
     async fn key(&self, apps: Option<&[String]>, operations: Option<&[String]>) -> String {
         let screen = Ctx { made: ferrum_kernel::ctx::Made::Screen, ..self.admin.clone() };
         self.k.create_api_key_narrowed(&screen, "server", None, &[], apps, operations).await.expect("a key").1
@@ -166,7 +178,7 @@ fn an_app_off_answers_not_found_to_keys_agents_customer_apps_sockets_and_dav_whi
     run(async {
         let w = World::new().await;
         let key = w.key(None, None).await;
-        w.k.set_api_level(&w.confirmed(), "erp", Level::Off).await.unwrap();
+        w.set("erp", Level::Off).await;
         // Guard: `switched` in request_ctx_held (the limit), and `admits`' level check.
         let r = w.as_key(&key, |k, ctx| async move { k.invoke(&ctx, Invocation::new("base.account.list", json!({}))).await.map(|_| ()) }).await;
         not_found(r, "a key on an app switched off");
@@ -182,7 +194,7 @@ fn an_app_off_answers_not_found_to_keys_agents_customer_apps_sockets_and_dav_whi
 fn turning_an_app_off_closes_the_apps_built_on_it() {
     run(async {
         let w = World::new().await;
-        w.k.set_api_level(&w.confirmed(), "erp", Level::Off).await.unwrap();
+        w.set("erp", Level::Off).await;
         let schema = w.k.registry.schema(w.admin.tenant).await.unwrap();
         let levels = ferrum_kernel::api::levels(&w.k, &schema);
         // Guard: the loop in `levels` that carries `off` up to what is built on it.
@@ -199,7 +211,7 @@ fn the_switch_reaches_another_replica_at_its_next_request() {
         let db = Db::connect(DbConfig { url: w.url.clone(), max_connections: 5, ..Default::default() }).await.unwrap();
         let other = Kernel::boot(db, catalog(), hooks(), KernelSettings::default(), None).await.expect("second replica");
         assert_eq!(ferrum_kernel::api::levels(&other, &other.registry.schema(w.admin.tenant).await.unwrap()).get("erp"), Some(&Level::Server));
-        w.k.set_api_level(&w.confirmed(), "erp", Level::Public).await.unwrap();
+        w.set("erp", Level::Public).await;
         // Guard: Registry::bump_version in set_api_level.
         let mut seen = None;
         for _ in 0..50 {
@@ -223,6 +235,20 @@ fn the_setting_is_refused_in_a_settings_patch_a_pack_or_an_import() {
             other => panic!("the patch set the switch: {other:?}"),
         }
         assert_eq!(ferrum_kernel::api::levels(&w.k, &w.k.registry.schema(w.admin.tenant).await.unwrap()).get("erp"), Some(&Level::Server));
+        // A workspace made (signed up, imported, made from a pack's settings) carrying the switch: refused.
+        // Guard: the `api` refusal in create_tenant.
+        let made =
+            w.k.create_tenant(NewTenant {
+                slug: "sw2".into(),
+                name: "sw2".into(),
+                admin_email: "admin@sw2.test".into(),
+                admin_password: "Correct-Horse-9".into(),
+                admin_name: None,
+                packages: vec!["sales".into()],
+                settings: Some(patch),
+            })
+            .await;
+        assert!(matches!(made, Err(Error::Validation(_))), "{made:?}");
     });
 }
 
@@ -424,7 +450,7 @@ fn work_an_outside_caller_started_reaches_only_called_for_outside_floor_operatio
 fn work_a_program_started_reaches_no_off_app() {
     run(async {
         let w = World::new().await;
-        w.k.set_api_level(&w.confirmed(), "payments", Level::Off).await.unwrap();
+        w.set("payments", Level::Off).await;
         let key = w.key(None, None).await;
         // Guard: the `off` check in `reach`: the system context the app's work builds is held too.
         let r = w
@@ -434,5 +460,134 @@ fn work_a_program_started_reaches_no_off_app() {
             })
             .await;
         assert!(matches!(r, Err(Error::Forbidden(m)) if m.contains("switched off")), "an app switched off");
+    });
+}
+
+// ── What the switch leaves as it was, and what it stops besides operations (A11 2.3.2, 2.5) ──
+
+#[test]
+fn an_off_apps_events_are_not_delivered_to_webhooks() {
+    run(async {
+        let w = World::new().await;
+        let screen = Ctx { made: ferrum_kernel::ctx::Made::Screen, ..w.admin.clone() };
+        // A person's webhook on CRM's leads and one on Payments' intents (S14-1's).
+        let (leads, _) = w.k.create_person_webhook(&screen, "Leads", "http://127.0.0.1:9/leads", &["Lead.created".to_string()]).await.expect("a webhook");
+        let (intents, _) =
+            w.k.create_person_webhook(&screen, "Intents", "http://127.0.0.1:9/intents", &["Intent.created".to_string()]).await.expect("a webhook");
+        w.set("crm", Level::Off).await;
+        w.k.insert(&w.admin, "Lead", obj(json!({"title": "quiet"}))).await.unwrap();
+        intent(&w, "Lead", Uuid::now_v7()).await;
+        while w.k.dispatch_outbox_once().await.unwrap() > 0 {}
+        for _ in 0..3 {
+            w.k.deliver_webhooks_once().await.unwrap();
+        }
+        let status = |hook: Uuid| {
+            let k = w.k.clone();
+            async move {
+                let mut tx = k.db.system_tx().await.unwrap();
+                let rows: Vec<(String, Option<String>)> =
+                    sqlx::query_as("select status, last_error from webhook_delivery where webhook_id = $1").bind(hook).fetch_all(&mut *tx).await.unwrap();
+                tx.commit().await.unwrap();
+                rows
+            }
+        };
+        // Guard: the `api_event_off` skip in deliver_webhooks_now: the delivery is settled `skipped`, never sent or retried.
+        assert_eq!(status(leads).await, [("skipped".to_string(), Some(ferrum_kernel::api::SWITCHED_OFF.to_string()))]);
+        // Payments is not built on CRM: its delivery goes (and fails against the closed port, pending a retry).
+        assert!(status(intents).await.iter().all(|(s, _)| s != "skipped"), "an app still open is delivered");
+        assert!(w.k.api_event_off(w.admin.tenant, "Lead.created", Some("Lead")).await.unwrap());
+        assert!(!w.k.api_event_off(w.admin.tenant, "Intent.created", Some("Intent")).await.unwrap());
+    });
+}
+
+#[test]
+fn an_update_that_adds_operations_or_a_site_does_not_change_the_level() {
+    run(async {
+        let w = World::new().await;
+        w.set("crm", Level::Public).await;
+        w.set("payments", Level::Off).await;
+        let before = ferrum_kernel::api::levels(&w.k, &w.k.registry.schema(w.admin.tenant).await.unwrap());
+        // An update of CRM that declares a customer operation and registers a site: a new catalog and hooks on the same
+        // database, as a release is booted, and the workspace's packages synced to it.
+        let mut next = packages();
+        next[2] = package(
+            "sales",
+            "version: 0.2.0\ndepends: [base]\n",
+            "- name: Lead\n  label: Lead\n  kind: master\n  title_field: title\n  fields: [{name: title, type: data}, {name: account, type: link, to: Account}]\n  \
+             actions: [{name: enquire, label: Enquire, permission: read, read_only: true, contract: {effect: query, completion: Answered, audience: customer, returns: {type: object, properties: {ok: {type: boolean}}}}}]\n",
+        );
+        let next = Catalog::from_packages(next).expect("the update's catalog");
+        let db = Db::connect(DbConfig { url: w.url.clone(), max_connections: 5, ..Default::default() }).await.unwrap();
+        let mut h = hooks();
+        h.add_site("sales", Arc::new(NoSite));
+        let updated = Kernel::boot(db, next, h, KernelSettings::default(), None).await.expect("the update");
+        let after = ferrum_kernel::api::levels(&updated, &updated.registry.schema(w.admin.tenant).await.unwrap());
+        // Guard: `levels` reads the setting or DEFAULT_LEVEL only (no app's declaration, no site).
+        assert_eq!(before, after);
+        assert_eq!(after.get("crm"), Some(&Level::Public), "still what the person set");
+        assert_eq!(after.get("payments"), Some(&Level::Off));
+        assert_eq!(after.get("erp"), Some(&Level::Server), "nothing raised by an update");
+    });
+}
+
+/// A site that answers nothing: an update registering one.
+struct NoSite;
+
+#[async_trait::async_trait]
+impl ferrum_kernel::Site for NoSite {
+    async fn handle(&self, _: &Kernel, _: ferrum_kernel::SiteRequest) -> ferrum_kernel::Result<ferrum_kernel::SiteResponse> {
+        Ok(ferrum_kernel::SiteResponse::json(200, &json!({})))
+    }
+}
+
+#[test]
+fn an_overlay_cannot_mark_a_floor_entity_called_for_outside() {
+    run(async {
+        let w = World::new().await;
+        // A workspace's customization cannot say who calls a floor entity for outside callers (only its own package does).
+        let op: ferrum_meta::OverlayOp = serde_json::from_value(json!({
+            "op": "set_entity_property", "property": "called_for_outside",
+            "value": {"via": ["source_entity", "source_id"], "operations": ["read", "refund", "void"]}
+        }))
+        .unwrap();
+        // Guard: the refusal of any entity property not listed in effective.rs (`cannot be customized`).
+        let r = w.k.add_customization(&w.admin, "Intent", op, None).await;
+        assert!(r.is_err(), "a customization marked a floor entity: {r:?}");
+        // And a package's overlay on another package's floor entity is refused at load.
+        let marker = package(
+            "marker",
+            "depends: [pay]\noverlays:\n  - entity: Intent\n    ops:\n      - {op: set_entity_property, property: called_for_outside, value: {via: [source_entity, source_id], operations: [void]}}\n",
+            "[]",
+        );
+        let mut all = packages();
+        all.push(marker);
+        assert!(Catalog::from_packages(all).is_err(), "another package's overlay");
+        // So `void` stays out of reach of an outside caller's work.
+        let mine = Uuid::now_v7();
+        let ours = intent(&w, "Lead", mine).await;
+        let r = outside_work(&w, Some(("Lead", mine)), |k, sys| async move {
+            k.invoke(&sys, Invocation::new("pay.intent.void", json!({"id": ours}))).await.map(|_| ())
+        })
+        .await;
+        assert!(matches!(r, Err(Error::Forbidden(_))), "{r:?}");
+    });
+}
+
+#[test]
+fn a_return_address_off_the_keys_origins_is_refused() {
+    run(async {
+        let w = World::new().await;
+        let t = w.admin.tenant;
+        // No key on the request: the workspace's own hosts only, https only.
+        for bad in ["https://evil.example/back", "http://evil.example/back", "https://user@evil.example/", "javascript:alert(1)", "https:///x"] {
+            assert!(matches!(w.k.return_allowed(t, bad).await, Err(Error::Validation(_))), "{bad}");
+        }
+        // The workspace's own host, over https, is where a payer comes back to. (A publishable key's origins, which the
+        // door's mark carries, are proved at the customer door: customer_door_it, API-4.)
+        w.k.add_subdomain(t, "sw.ferrum.test").await.unwrap();
+        w.k.return_allowed(t, "https://sw.ferrum.test/paid?o=1").await.expect("the workspace's host");
+        // Guard: the whole host is compared, not its start.
+        assert!(w.k.return_allowed(t, "https://sw.ferrum.test.evil.example/paid").await.is_err(), "a host that only starts like it");
+        assert!(w.k.return_allowed(t, "http://sw.ferrum.test/paid").await.is_err(), "not https");
     });
 }

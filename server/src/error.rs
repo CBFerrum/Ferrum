@@ -78,6 +78,8 @@ impl ApiError {
             Error::Refused { code: "conflict", pointer: Some(other), .. } if other.starts_with('{') => {
                 json!({"error": "conflict", "message": e.to_string(), "other": serde_json::from_str::<serde_json::Value>(other).unwrap_or_default()})
             }
+            // A confirmation of one change names it (crate::controls::confirm_change, A11 R24): the web app's prompt shows it.
+            Error::Refused { code: "step_up", pointer: Some(change), .. } => json!({"error": "step_up", "message": e.to_string(), "change": change}),
             Error::Refused { pointer: Some(pointer), .. } => json!({"error": e.code(), "message": e.to_string(), "pointer": pointer}),
             _ => json!({"error": e.code(), "message": e.to_string()}),
         };

@@ -70,6 +70,10 @@ impl Kernel {
         let packages = self.registry.catalog().closure(&wanted).map_err(|e| Error::field("packages", e.to_string()))?;
         let hash = hash_password(t.admin_password.clone()).await?;
         let settings = t.settings.clone().unwrap_or_else(|| serde_json::json!({}));
+        // No default, sign-up or import opens an app to programs: only Kernel::set_api_level does (A11 2.3.2, R22).
+        if settings.get("api").is_some() {
+            return Err(Error::field("api", "set it in API access"));
+        }
         let tenant = Uuid::now_v7();
         let mut tx = self.db.system_tx().await?;
         sqlx::query("insert into tenant (id, slug, name, settings) values ($1, $2, $3, $4)")

@@ -37,12 +37,14 @@ pub struct ApiCall {
     /// A secret key's narrowing (A11 2.6.1): the owner apps and the operations (`id` or `{prefix}.*`) it reaches.
     pub apps: Option<Vec<String>>,
     pub operations: Option<Vec<String>>,
+    /// A publishable key's origins (API-4): where a payer may be sent back besides the workspace ([`crate::Kernel::return_allowed`]).
+    pub origins: Vec<String>,
     held: Mutex<BTreeSet<(String, Uuid)>>,
 }
 
 impl ApiCall {
     pub(crate) fn new(audience: Audience, key: Option<Uuid>) -> ApiCall {
-        ApiCall { audience, key, program: false, apps: None, operations: None, held: Mutex::new(BTreeSet::new()) }
+        ApiCall { audience, key, program: false, apps: None, operations: None, origins: Vec::new(), held: Mutex::new(BTreeSet::new()) }
     }
 
     /// A program's call, by the credential's kind.
@@ -151,12 +153,10 @@ pub const DEFAULT_LEVEL: Level = Level::Server;
 /// The app id of the workspace's own entities (made in the builder).
 pub const WORKSPACE_APP: &str = "workspace";
 
-/// Each app installed in the workspace at its effective level: its setting or [`DEFAULT_LEVEL`], and `off` when an app it
-/// is built on (through its packages' `depends`) is effectively `off`. The workspace's own entities are [`WORKSPACE_APP`].
-pub fn levels(k: &crate::Kernel, schema: &ferrum_meta::Schema) -> std::collections::BTreeMap<String, Level> {
-    use std::collections::BTreeMap;
+/// Each installed app with the other apps it is built on (through its packages' `depends`, transitively).
+pub fn app_depends(k: &crate::Kernel, schema: &ferrum_meta::Schema) -> std::collections::BTreeMap<String, BTreeSet<String>> {
     let owner = |p: &str| k.hooks.package_owner(p).map(str::to_string);
-    let mut apps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut apps: std::collections::BTreeMap<String, BTreeSet<String>> = std::collections::BTreeMap::new();
     for p in &schema.packages {
         let Some(app) = owner(p) else { continue };
         let deps = apps.entry(app.clone()).or_default();
@@ -171,6 +171,14 @@ pub fn levels(k: &crate::Kernel, schema: &ferrum_meta::Schema) -> std::collectio
             }
         }
     }
+    apps
+}
+
+/// Each app installed in the workspace at its effective level: its setting or [`DEFAULT_LEVEL`], and `off` when an app it
+/// is built on (through its packages' `depends`) is effectively `off`. The workspace's own entities are [`WORKSPACE_APP`].
+pub fn levels(k: &crate::Kernel, schema: &ferrum_meta::Schema) -> std::collections::BTreeMap<String, Level> {
+    use std::collections::BTreeMap;
+    let apps = app_depends(k, schema);
     let own = |a: &str| schema.api.apps.get(a).copied().unwrap_or(DEFAULT_LEVEL);
     let mut out: BTreeMap<String, Level> = apps.keys().map(|a| (a.clone(), own(a))).collect();
     out.insert(WORKSPACE_APP.into(), own(WORKSPACE_APP));
@@ -362,7 +370,7 @@ impl crate::Kernel {
                 Level::Public => format!("Open {app} to customer apps"),
                 _ => format!("Open {app} to programs"),
             };
-            crate::controls::confirm_change(ctx, &words, &format!("api_level:{app}:{level:?}"))?;
+            crate::controls::confirm_change(self, ctx, &words, &format!("api_level:{app}:{}", level_word(level))).await?;
         }
         let mut tx = self.db.system_tenant_tx(ctx.tenant).await?;
         sqlx::query(
@@ -372,13 +380,280 @@ impl crate::Kernel {
         )
         .bind(ctx.tenant)
         .bind(app)
-        .bind(serde_json::to_value(level).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default())
+        .bind(level_word(level))
         .execute(&mut *tx)
         .await?;
         crate::registry::Registry::bump_version(&mut tx, ctx.tenant).await?;
         crate::audit::record_admin(&mut tx, ctx, "Tenant", ctx.tenant, "api_level", None, serde_json::json!({"app": app, "from": was, "to": level})).await?;
         tx.commit().await?;
         Ok(serde_json::json!({"app": app, "level": level, "was": was}))
+    }
+}
+
+/// The word a level is kept and shown as (`off`, `server`, `public`).
+pub fn level_word(level: Level) -> &'static str {
+    match level {
+        Level::Off => "off",
+        Level::Server => "server",
+        Level::Public => "public",
+    }
+}
+
+/// The effective level of the app owning `package`; `None` for the platform's own packages, which no switch closes.
+pub fn package_level(k: &crate::Kernel, schema: &ferrum_meta::Schema, package: &str) -> Option<Level> {
+    let app = k.hooks.package_owner(package)?;
+    Some(levels(k, schema).get(app).copied().unwrap_or(DEFAULT_LEVEL))
+}
+
+/// What a webhook delivery of an event of an app switched off says: it is not sent, and not retried (A11 2.5).
+pub const SWITCHED_OFF: &str = "its app is switched off for programs in this workspace";
+
+/// What an `api_key` row says of itself on a listing (A11 2.6.1: the narrowing is shown on every listing).
+const KEY_JSON: &str = "jsonb_build_object('id', k.id, 'name', k.name, 'prefix', 'fk_' || k.prefix || '_…', 'owner', jsonb_build_object('id', u.id, 'name', \
+     u.full_name, 'email', u.email), 'integration', u.email like '%@' || 'integrations.ferrum.invalid', 'scope', k.scope, 'networks', \
+     coalesce(k.networks, '{}'), 'apps', k.apps, 'operations', k.operations, 'per_minute', k.per_minute, 'per_day', k.per_day, 'api_version', \
+     k.api_version, 'rotated_from', k.rotated_from, 'log_until', k.log_until, 'created_at', k.created_at, 'expires_at', k.expires_at, 'revoked_at', \
+     k.revoked_at, 'last_used_at', k.last_used_at)";
+
+/// The address an integration's service account has: one per integration, never a mailbox.
+pub const INTEGRATION_DOMAIN: &str = "integrations.ferrum.invalid";
+
+/// At most this many integrations a workspace (A11 2.6.1).
+const MAX_INTEGRATIONS: i64 = 50;
+
+/// A secret key's narrowing, all optional (A11 2.6.1): checked when the key is made, shown on every listing.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Narrowing {
+    /// The owner apps of the operations it reaches (at most 50 installed apps).
+    pub apps: Option<Vec<String>>,
+    /// The operations it reaches: capability ids or `{prefix}.*` (at most 200).
+    pub operations: Option<Vec<String>>,
+    /// Calls a minute (1 to 100,000); else its owner's user budget.
+    pub per_minute: Option<i32>,
+    /// Calls a UTC day (1 to 100,000,000); none by default.
+    pub per_day: Option<i64>,
+}
+
+impl crate::Kernel {
+    /// Whether an event (its `topic`, and the record's `entity` when it has one) belongs to an app effectively `off` in
+    /// `tenant` (A11 2.5 "Deliveries"): its webhook delivery is then `skipped`, with [`SWITCHED_OFF`]. A topic of no app's
+    /// (the platform's own) is never off.
+    pub async fn api_event_off(&self, tenant: Uuid, topic: &str, entity: Option<&str>) -> crate::error::Result<bool> {
+        let schema = self.registry.schema(tenant).await?;
+        let head = topic.split('.').next().unwrap_or_default();
+        let package = entity
+            .or(Some(head))
+            .and_then(|e| schema.entities.values().find(|x| x.def.name == e || ferrum_logic::capability::snake(&x.def.name) == e))
+            .map(|e| match e.custom {
+                true => WORKSPACE_APP.to_string(),
+                false => e.package.clone(),
+            })
+            .unwrap_or_else(|| head.to_string());
+        let level = match package.as_str() {
+            WORKSPACE_APP => levels(self, &schema).get(WORKSPACE_APP).copied(),
+            p => package_level(self, &schema, p),
+        };
+        Ok(level == Some(Level::Off))
+    }
+
+    /// Whether a payer (or anyone an operation sends on) may be sent back to `url` (A11 R16; API-3b): `https`, on a host
+    /// of workspace `tenant` or the installation's public host, or on an origin of the publishable key the request came
+    /// through (the request's mark). Refused with a field error on `return_url` otherwise. Payments and Commerce ask it.
+    pub async fn return_allowed(&self, tenant: Uuid, url: &str) -> crate::error::Result<()> {
+        let refuse = || crate::error::Error::field("return_url", "the payer is sent back only to an https address of this workspace or of the app calling");
+        let rest = url.strip_prefix("https://").ok_or_else(refuse)?;
+        let authority = rest.split(['/', '?', '#']).next().filter(|h| !h.is_empty() && !h.contains('@') && !h.contains('\\')).ok_or_else(refuse)?;
+        let authority = authority.to_ascii_lowercase();
+        let host = authority.split(':').next().unwrap_or_default().to_string();
+        // An origin of the calling key: exactly `https://host[:port]`, as the key keeps it.
+        let origin = format!("https://{authority}");
+        if call().is_some_and(|c| c.origins.iter().any(|o| o.eq_ignore_ascii_case(&origin))) {
+            return Ok(());
+        }
+        let public =
+            self.settings.public_url.as_deref().and_then(|u| u.split("://").nth(1)).and_then(|r| r.split(['/', ':']).next()).map(str::to_ascii_lowercase);
+        if public.as_deref() == Some(host.as_str()) || self.tenant_for_host(&host).await? == Some(tenant) {
+            return Ok(());
+        }
+        Err(refuse())
+    }
+
+    /// Makes an integration (A11 2.6.1, 2.12): a service account `{slug}@integrations.ferrum.invalid` whose role
+    /// `Integration: {name}` the administrator edits in Roles; its keys outlive any person. An administrator at a screen;
+    /// at most 50 a workspace; a name in use is a conflict. Audited.
+    pub async fn create_integration(&self, ctx: &Ctx, name: &str) -> crate::error::Result<serde_json::Value> {
+        ctx.person_only("making an integration")?;
+        if !ctx.is_admin {
+            return Err(crate::error::Error::Forbidden("only administrators make integrations".into()));
+        }
+        let name = name.trim();
+        let slug: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let slug = slug.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
+        if name.is_empty() || name.chars().count() > 100 || slug.is_empty() || slug.len() > 60 {
+            return Err(crate::error::Error::field("name", "1 to 100 characters, with a letter or a digit"));
+        }
+        let email = format!("{slug}@{INTEGRATION_DOMAIN}");
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let (taken, count): (bool, i64) = sqlx::query_as(
+            "select coalesce(bool_or(email = $2), false), count(*) from app_user \
+             where tenant_id = $1 and kind = 'service' and is_active and email like '%@' || $3",
+        )
+        .bind(ctx.tenant)
+        .bind(&email)
+        .bind(INTEGRATION_DOMAIN)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if taken {
+            return Err(crate::error::Error::Conflict(format!("an integration named {name} exists")));
+        }
+        if count >= MAX_INTEGRATIONS {
+            return Err(crate::error::Error::field("name", format!("a workspace has at most {MAX_INTEGRATIONS} integrations")));
+        }
+        let role = format!("Integration: {name}");
+        let id = self.ensure_service_account(ctx, &email, name, &role).await?;
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        crate::audit::record_admin(&mut tx, ctx, "Integration", id, "create", None, serde_json::json!({"name": name, "role": role})).await?;
+        tx.commit().await?;
+        Ok(serde_json::json!({"id": id, "name": name, "role": role}))
+    }
+
+    /// Ends integration `id` (A11 2.12): its account off and every key of it revoked, in one transaction. An
+    /// administrator at a screen. Audited.
+    pub async fn delete_integration(&self, ctx: &Ctx, id: Uuid) -> crate::error::Result<()> {
+        ctx.person_only("ending an integration")?;
+        if !ctx.is_admin {
+            return Err(crate::error::Error::Forbidden("only administrators end integrations".into()));
+        }
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let off = sqlx::query(
+            "update app_user set is_active = false, token_version = token_version + 1 \
+             where tenant_id = $1 and id = $2 and kind = 'service' and email like '%@' || $3",
+        )
+        .bind(ctx.tenant)
+        .bind(id)
+        .bind(INTEGRATION_DOMAIN)
+        .execute(&mut *tx)
+        .await?;
+        if off.rows_affected() == 0 {
+            return Err(crate::error::Error::NotFound("integration".into()));
+        }
+        sqlx::query("update api_key set revoked_at = now() where tenant_id = $1 and user_id = $2 and revoked_at is null")
+            .bind(ctx.tenant)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        crate::audit::record_admin(&mut tx, ctx, "Integration", id, "delete", None, serde_json::json!({})).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// A key for integration `id` (A11 2.12), as a person's key is made (`networks`, `expires_at`, the narrowing): an
+    /// administrator at a screen, confirming that change (R24). Shown once; kept only as a digest.
+    pub async fn create_integration_key(
+        &self,
+        ctx: &Ctx,
+        id: Uuid,
+        name: &str,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+        networks: &[String],
+        narrowing: &Narrowing,
+    ) -> crate::error::Result<(Uuid, String)> {
+        ctx.person_only("making an integration's key")?;
+        if !ctx.is_admin {
+            return Err(crate::error::Error::Forbidden("only administrators make an integration's keys".into()));
+        }
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let integration: Option<String> =
+            sqlx::query_scalar("select full_name from app_user where tenant_id = $1 and id = $2 and kind = 'service' and is_active and email like '%@' || $3")
+                .bind(ctx.tenant)
+                .bind(id)
+                .bind(INTEGRATION_DOMAIN)
+                .fetch_optional(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        let integration = integration.ok_or_else(|| crate::error::Error::NotFound("integration".into()))?;
+        crate::controls::confirm_change(self, ctx, &format!("Make a key for the integration {integration}"), &format!("integration_key:{id}:{name}")).await?;
+        self.create_api_key_with(ctx, id, name, expires_at, networks, narrowing).await
+    }
+
+    /// The workspace's integrations, each with its role and keys (administrators).
+    pub async fn integrations(&self, ctx: &Ctx) -> crate::error::Result<Vec<serde_json::Value>> {
+        if !ctx.is_admin {
+            return Err(crate::error::Error::Forbidden("only administrators see integrations".into()));
+        }
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+            "select jsonb_build_object('id', u.id, 'name', u.full_name, 'role', 'Integration: ' || u.full_name, 'keys', \
+               coalesce((select jsonb_agg(jsonb_build_object('id', k.id, 'name', k.name, 'apps', k.apps, 'operations', k.operations, \
+                 'expires_at', k.expires_at, 'last_used_at', k.last_used_at) order by k.created_at) \
+                 from api_key k where k.tenant_id = u.tenant_id and k.user_id = u.id and k.revoked_at is null), '[]')) \
+             from app_user u where u.tenant_id = $1 and u.kind = 'service' and u.is_active and u.email like '%@' || $2 order by u.full_name",
+        )
+        .bind(ctx.tenant)
+        .bind(INTEGRATION_DOMAIN)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(rows)
+    }
+
+    /// Administration → API access (A11 2.5 "What a workspace sees", 2.12 `GET /api/admin/api`): every installed app with
+    /// its level, its effective level and what closes it, what it is built on and its customer-facing operations; every
+    /// key (people's and integrations'), with its narrowing; the integrations. Publishable keys (API-4), the calls
+    /// (API-6) and deprecated operations still called (API-6) are filled by those slices. Administrators.
+    pub async fn api_overview(&self, ctx: &Ctx) -> crate::error::Result<serde_json::Value> {
+        if !ctx.is_admin {
+            return Err(crate::error::Error::Forbidden("only administrators see API access".into()));
+        }
+        let schema = &ctx.schema;
+        let effective = levels(self, schema);
+        let depends = app_depends(self, schema);
+        let mut apps = Vec::new();
+        for (app, eff) in &effective {
+            let deps: Vec<&String> = depends.get(app).into_iter().flatten().collect();
+            let closed_by: Vec<&&String> = deps.iter().filter(|d| effective.get(d.as_str()) == Some(&Level::Off)).collect();
+            let (mut customer, mut anyone) = (0usize, 0usize);
+            let mine = |e: &ferrum_meta::EffEntity| match app.as_str() {
+                WORKSPACE_APP => e.custom,
+                a => !e.custom && self.hooks.package_owner(&e.package) == Some(a),
+            };
+            for e in schema.entities.values().filter(|e| mine(e)) {
+                let audiences = e
+                    .def
+                    .actions
+                    .iter()
+                    .map(ferrum_meta::api::audience_of)
+                    .chain(e.def.api.iter().flat_map(|a| a.read.as_ref().map(|r| r.audience).into_iter().chain(a.list.as_ref().map(|l| l.audience))));
+                for a in audiences {
+                    match a {
+                        Audience::Customer => customer += 1,
+                        Audience::Anyone => anyone += 1,
+                        Audience::Staff => {}
+                    }
+                }
+            }
+            let site = schema.packages.iter().any(|p| self.hooks.package_owner(p) == Some(app.as_str()) && self.hooks.site(p).is_some());
+            apps.push(serde_json::json!({
+                "app": app, "name": app,
+                "level": level_word(schema.api.apps.get(app).copied().unwrap_or(DEFAULT_LEVEL)), "effective": level_word(*eff),
+                "closed_by": closed_by, "depends_on": deps, "site": site,
+                "operations": {"customer": customer, "anyone": anyone}, "last_call": null, "calls_30d": null,
+            }));
+        }
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let keys: Vec<serde_json::Value> = sqlx::query_scalar(&format!(
+            "select {KEY_JSON} from api_key k join app_user u on u.tenant_id = k.tenant_id and u.id = k.user_id \
+             where k.tenant_id = $1 and k.agent_id is null and k.revoked_at is null order by k.created_at desc limit 500"
+        ))
+        .bind(ctx.tenant)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(serde_json::json!({
+            "apps": apps, "keys": keys, "publishable": [], "integrations": self.integrations(ctx).await?, "deprecated": [],
+        }))
     }
 }
 

@@ -224,6 +224,11 @@ async fn answer(
     let schema = st.kernel.registry.schema(tenant).await?;
     let site = st.kernel.hooks.site(&package).filter(|_| schema.packages.contains(&package)).cloned();
     let site = site.ok_or_else(|| ApiError(Error::NotFound(format!("package {package}"))))?;
+    // An app switched off answers as if absent: its pages, links, devices and mail stop (A11 2.5, R1). At `server` and
+    // `public` its own routes answer as today.
+    if ferrum_kernel::api::package_level(&st.kernel, &schema, &package) == Some(ferrum_kernel::api::Level::Off) {
+        return Err(ApiError(Error::NotFound(format!("package {package}"))));
+    }
     let user = site_user(st, &headers, &method, tenant, Some(&package)).await?;
     let body = read_body(&headers, body, site.max_body_for(method.as_str(), &path)).await?;
     let req = request(tenant, user, method, &uri, path, query, &headers, body)?;

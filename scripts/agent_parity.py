@@ -344,6 +344,8 @@ DOOR_CLIENT = re.compile(r"\breqwest\s*::\s*(Client|ClientBuilder|get)\b|\b(TcpS
 DOOR_POOL = re.compile(r"\bdb\s*\.\s*pool\b")
 # The agents' marks, but the stamp given to `ferrum_agent_free`, which is how a selection asks it.
 DOOR_MARKS = re.compile(r"ferrum\.agent|\bagent_moved\b|(?<!ferrum_agent_free\()\bagent_stamp\b")
+# What opens an app or makes a key (A11 2.5): only a person at a screen does, so app code calling one is a door to read.
+DOOR_API = re.compile(r"\.\s*(set_api_level|create_publishable_key|update_publishable_key|make_renderer_secret|create_integration|create_integration_key|rotate_api_key)\s*\(")
 IMPL = re.compile(r"\bimpl\s*(?:<[^>]*>\s*)?(?:[\w:]+::)?(EventSink|JobHandler)\s+for\s+\w+")
 
 
@@ -375,6 +377,7 @@ def doors(app: str, root: Path) -> list:
         found += [(m.start(), "a client of its own") for m in DOOR_CLIENT.finditer(bare)]
         found += [(m.start(), "Db.pool") for m in DOOR_POOL.finditer(bare)]
         found += [(m.start(), "the agents' marks") for m in DOOR_MARKS.finditer(code)]
+        found += [(m.start(), f"opens an app or makes a key: {m.group(1)}") for m in DOOR_API.finditer(bare)]
         for m in IMPL.finditer(bare):
             body = code[m.end():closing(bare, bare.index("{", m.end()))]
             if "fn agent_classes" not in body:

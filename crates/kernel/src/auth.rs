@@ -575,8 +575,24 @@ impl Kernel {
         apps: Option<&[String]>,
         operations: Option<&[String]>,
     ) -> Result<(Uuid, String)> {
+        let narrowing = crate::api::Narrowing { apps: apps.map(<[String]>::to_vec), operations: operations.map(<[String]>::to_vec), ..Default::default() };
+        self.create_api_key_with(ctx, ctx.user, name, expires_at, networks, &narrowing).await
+    }
+
+    /// A key of `user` (the person at the screen, or an administrator's for an integration) with `narrowing` (A11 2.6.1,
+    /// 2.12 `POST /api/auth/api_keys`): every part checked when made. A key with `apps` or `operations` works only at
+    /// the capability door; `per_minute` and `per_day` are its own limits. Audited with its narrowing.
+    pub async fn create_api_key_with(
+        &self,
+        ctx: &Ctx,
+        user: Uuid,
+        name: &str,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+        networks: &[String],
+        narrowing: &crate::api::Narrowing,
+    ) -> Result<(Uuid, String)> {
         let installed = crate::api::levels(self, &ctx.schema);
-        if let Some(a) = apps {
+        if let Some(a) = &narrowing.apps {
             if a.is_empty() || a.len() > 50 {
                 return Err(Error::field("apps", "1 to 50 apps"));
             }
@@ -584,22 +600,39 @@ impl Kernel {
                 return Err(Error::field("apps", format!("{x} is not an app installed here")));
             }
         }
-        if let Some(o) = operations {
+        if let Some(o) = &narrowing.operations {
             let shaped = regex::Regex::new(r"^[a-z0-9_]+(\.[a-z0-9_]+){0,2}(\.\*)?$").expect("pattern");
             if o.is_empty() || o.len() > 200 || o.iter().any(|x| !shaped.is_match(x)) {
                 return Err(Error::field("operations", "1 to 200 operations, each an id or a prefix ending .*"));
             }
         }
-        let (id, key) = self.create_api_key_on(ctx, ctx.user, name, expires_at, None, networks).await?;
+        if narrowing.per_minute.is_some_and(|n| !(1..=100_000).contains(&n)) {
+            return Err(Error::field("per_minute", "1 to 100,000 calls a minute"));
+        }
+        if narrowing.per_day.is_some_and(|n| !(1..=100_000_000).contains(&n)) {
+            return Err(Error::field("per_day", "1 to 100,000,000 calls a day"));
+        }
+        let (id, key) = self.create_api_key_on(ctx, user, name, expires_at, None, networks).await?;
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
-        sqlx::query("update api_key set apps = $3, operations = $4 where tenant_id = $1 and id = $2")
+        sqlx::query("update api_key set apps = $3, operations = $4, per_minute = $5, per_day = $6 where tenant_id = $1 and id = $2")
             .bind(ctx.tenant)
             .bind(id)
-            .bind(apps)
-            .bind(operations)
+            .bind(&narrowing.apps)
+            .bind(&narrowing.operations)
+            .bind(narrowing.per_minute)
+            .bind(narrowing.per_day)
             .execute(&mut *tx)
             .await?;
-        crate::audit::record_admin(&mut tx, ctx, "ApiKey", id, "narrow", None, serde_json::json!({"apps": apps, "operations": operations})).await?;
+        crate::audit::record_admin(
+            &mut tx,
+            ctx,
+            "ApiKey",
+            id,
+            "narrow",
+            None,
+            serde_json::json!({"user": user, "apps": narrowing.apps, "operations": narrowing.operations, "per_minute": narrowing.per_minute, "per_day": narrowing.per_day}),
+        )
+        .await?;
         tx.commit().await?;
         Ok((id, key))
     }

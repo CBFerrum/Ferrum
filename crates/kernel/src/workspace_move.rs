@@ -88,6 +88,8 @@ pub(crate) const LEFT_BEHIND: &[&str] = &[
     // A sign-in to a companion in progress, and its access token (crate::oidc): minutes, and the browser's. The sign-ins
     // through companions travel: the target tells their apps that they ended, as the sessions they came from stay here.
     "oidc_code",
+    // A confirmation of one change (crate::controls::confirm_change): minutes, and the step-up of a session left here.
+    "change_confirmation",
 ];
 
 /// Columns a read changes (when a key or a person was last seen): left out of the comparison that proves nothing changed

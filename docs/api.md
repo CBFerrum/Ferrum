@@ -1322,6 +1322,27 @@ A customization keeps what it replaced (`was`) when it is made or kept: a field'
 property, a whole workflow (`set_workflow`) or print template (`set_print_template`), `null` where
 the packages had none. An app's plan says the same before anyone agrees to it (below).
 
+## API access — `/api/admin/api` (administrators; A11 2.5, 2.12)
+
+Each installed app has a level for programs: `off` (people at screens only: its operations answer 404 to keys, agents
+and customer apps, its entities are hidden from them, its events are not delivered to webhooks (`skipped`), and its own
+`/api/site` routes answer 404), `server` (every app's default: secret keys and agents reach it with their rights), or
+`public` (customer apps too). An app is never more open than an app it is built on. The workspace's own entities are the
+app `workspace`. No install, update, pack, import or settings patch changes a level (`api` in a settings document is
+refused: "set it in API access").
+
+- `GET /api/admin/api` → `{apps: [{app, name, level, effective, closed_by, depends_on, site, operations: {customer, anyone},
+  last_call, calls_30d}], keys, publishable, integrations, deprecated}`.
+- `PUT /api/admin/api/apps/{app} {level: "off"|"server"|"public"}` → the app's row. A raise is confirmed for that very
+  change: the first answer is 403 `step_up` with `change` (the words to show, "Open shop to customer apps"); a step-up
+  taken after that answer confirms it once. A step-up taken before, or spent on another change, confirms nothing.
+- `GET|POST /api/admin/integrations {name}` → `{id, name, role}`: a service account whose role `Integration: {name}` is
+  edited in Roles; its keys outlive any person. `DELETE /api/admin/integrations/{id}` turns it off and revokes its keys.
+  `POST /api/admin/integrations/{id}/keys` (as `POST /api/auth/api_keys`, confirmed for that change) → `{id, key}`, shown once.
+- `POST /api/auth/api_keys` also takes `apps` (owner apps, ≤ 50), `operations` (capability ids or `{prefix}.*`, ≤ 200),
+  `per_minute`, `per_day`; a key narrowed so works only at the capability door. `POST /api/auth/api_keys/{id}/rotate
+  {overlap_hours: 1-168, default 24}` → a new key with the same narrowing; the old one works until the overlap ends.
+
 ## SCIM 2.0 — `/api/scim/v2` ([identity lifecycle](identity-lifecycle.md))
 
 For identity providers, with an API key of scope `scim`, which opens nothing else: `Users` and

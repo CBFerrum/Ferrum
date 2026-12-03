@@ -67,3 +67,112 @@ fn a_new_trace_inside_a_marked_request_keeps_the_mark() {
         assert!(Trace::call().is_none());
     });
 }
+
+// ── `call_tx`'s runner for a query (A11 2.14.2; API-3b) ──
+
+mod call_tx_runner {
+    use ferrum_kernel::auth::Held;
+    use ferrum_kernel::capability::Invocation;
+    use ferrum_kernel::zones::{Credential, Entry, Placed, Zones};
+    use ferrum_kernel::{Ctx, Doc, DocHook, HookCtx, HookRegistry, Made};
+    use ferrum_meta::{MetaError, Package};
+    use ferrum_testkit::{App, Kit, database, obj, uid};
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    const CARRIER: &str = "package: carrier\nversion: 1.0.0\ndepends: [core]\n";
+    const PARCEL: &str = r#"
+- name: Parcel
+  label: Parcel
+  kind: master
+  title_field: title
+  fields:
+    - {name: title, type: data, required: true}
+  actions:
+    - name: peek
+      label: Peek
+      permission: read
+      read_only: true
+      hidden: true
+      contract: {effect: query, completion: "What the parcel is", returns: {type: object, properties: {title: {type: string}}}}
+"#;
+    const SHOP: &str = "package: shop\nversion: 0.1.0\ndepends: [carrier]\nuses:\n  - {capability: carrier.parcel.peek, version: '^1'}\n";
+
+    /// How the context the carrier's query ran under was made, for each call.
+    static SEEN: std::sync::Mutex<Vec<Made>> = std::sync::Mutex::new(Vec::new());
+
+    struct Carrier;
+
+    #[async_trait::async_trait]
+    impl DocHook for Carrier {
+        async fn action(&self, hc: &mut HookCtx<'_>, name: &str, doc: &Doc, _: &Value) -> ferrum_kernel::Result<Option<Value>> {
+            Ok((name == "peek").then(|| {
+                SEEN.lock().unwrap().push(hc.ctx.made);
+                json!({"title": doc["title"]})
+            }))
+        }
+    }
+
+    fn load(files: &[(&str, &str)]) -> Result<Vec<Package>, MetaError> {
+        let files: BTreeMap<String, String> = files.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        Ok(vec![ferrum_meta::catalog::load_package_files(&files)?])
+    }
+
+    fn entry(credential: Credential) -> Arc<Entry> {
+        Arc::new(Entry { zones: Arc::new(Zones::default()), placed: Placed::Nowhere, address: "192.0.2.10".into(), credential })
+    }
+
+    #[test]
+    fn an_outside_callers_query_through_call_tx_runs_as_the_system_and_a_staff_keys_as_itself() {
+        super::run(async {
+            let apps = [
+                App {
+                    id: "carrier",
+                    packages: || load(&[("package.yaml", CARRIER), ("entities/parcel.yaml", PARCEL)]),
+                    register: |h: &mut HookRegistry| {
+                        h.register("Parcel", Arc::new(Carrier));
+                    },
+                    reports: Vec::new,
+                },
+                App { id: "shop", packages: || load(&[("package.yaml", SHOP)]), register: |_| {}, reports: Vec::new },
+            ];
+            let kit = Kit::boot(&database("FERRUM_TEST_DATABASE_URL"), &apps).await;
+            let k = kit.k.clone();
+            let ws = kit.workspace("calls", &["shop"], Value::Null).await;
+            let parcel = uid(&k.insert(&ws.admin, "Parcel", obj(json!({"title": "Box"}))).await.unwrap());
+            let peek = Invocation::new("carrier.parcel.peek", json!({"id": parcel, "params": {}}));
+            // A portal person (who may read no parcel) at a portal screen: the request is marked as a customer's.
+            let pat = ws.user("pat@calls.test", &[]).await;
+            k.set_user_kind(&ws.admin, pat.user, "portal").await.unwrap();
+            let (k1, v1, p1, t) = (k.clone(), kit.vault("shop"), peek.clone(), ws.tenant);
+            let outside = ferrum_kernel::api::request_scope(None, async move {
+                let me = k1.request_ctx_held(t, pat.user, None, "it".into(), &entry(Credential::Cookie), Held::Screen).await.unwrap();
+                let mut tx = k1.db.tenant_tx(t).await.unwrap();
+                let r = k1.call_tx(&v1, &me, &mut tx, &p1).await.map(|r| r.result);
+                tx.commit().await.unwrap();
+                r
+            })
+            .await;
+            assert_eq!(outside.expect("the shop's query for an outside caller")["title"], "Box");
+            // Guard: `outside` in call_tx's runner: the query ran as the system, held by reach.
+            assert_eq!(SEEN.lock().unwrap().last(), Some(&Made::System));
+            // A member's key: the query is the key's own, never past its owner's reach (K0-1).
+            let screen = ferrum_testkit::at_screen(&k, &ws.admin).await;
+            let (_, key) = k.create_api_key_on(&screen, ws.admin.user, "server", None, None, &[]).await.unwrap();
+            let (k2, v2, p2) = (k.clone(), kit.vault("shop"), peek.clone());
+            let staff = ferrum_kernel::api::request_scope(None, async move {
+                let (s, _, _, _) = k2.verify_key(&key, "192.0.2.10").await.unwrap();
+                let ctx: Ctx =
+                    k2.request_ctx_held(s.tenant, s.user, Some(s.token_version), "it".into(), &entry(Credential::ApiKey), Held::Program).await.unwrap();
+                let mut tx = k2.db.tenant_tx(t).await.unwrap();
+                let r = k2.call_tx(&v2, &ctx, &mut tx, &p2).await.map(|r| r.result);
+                tx.commit().await.unwrap();
+                r
+            })
+            .await;
+            staff.expect("the shop's query for a key");
+            assert_eq!(SEEN.lock().unwrap().last(), Some(&Made::Key), "a staff key's query runs as itself");
+        });
+    }
+}

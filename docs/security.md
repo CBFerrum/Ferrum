@@ -456,3 +456,17 @@ Known and accepted:
   and, in CI, Keycloak, not yet against AD FS, Entra ID, Okta or Shibboleth.
 * Workspace administrators author print templates (sandboxed as above), automations and roles:
   they are trusted with their workspace.
+
+## Programs and the per-app switch (A11 2.5, 2.6.1; API-3b)
+
+- Every program's context (a key, a bare token, an OAuth token, an agent) is narrowed to the apps the workspace's API
+  access leaves open (`Kernel::request_ctx_held`, `api::switched`): one limit every read and write path already asks.
+- The app's own work for a program's or an outside caller's request is held by `api::reach`, which reads the request's
+  mark (set only by the platform), never the context: nothing of an app switched off; for an outside caller, a floor
+  operation only where the floor entity's own package lists it in `called_for_outside`, for a record the caller holds.
+- Opening an app, an integration's key: an administrator at a screen, confirming that very change once
+  (`controls::confirm_change`, table `change_confirmation`). Keys, agents, automations, jobs and an app's calls are
+  never at a screen.
+- A secret key is shown once and kept only as a SHA-256 digest; a narrowed key never reaches more than its owner.
+- A payer is sent back only to `https` on a host of the workspace, the installation's public host, or an origin of the
+  calling publishable key (`Kernel::return_allowed`).

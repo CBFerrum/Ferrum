@@ -1,0 +1,118 @@
+//! Administration → API access (gapclose/design/A11-app-apis.md 2.5, 2.12; API-3b): each app's level, the keys with
+//! their narrowing, and integrations. Every change is an administrator's at a screen, which the kernel asks; a raise, and
+//! an integration's key, are confirmed for that very change (403 `step_up` naming it in `change`, R24).
+
+use crate::error::ApiResult;
+use crate::extract::Auth;
+use crate::state::app_state;
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
+use ferrum_kernel::api::{Level, Narrowing};
+use loco_rs::app::AppContext;
+use loco_rs::controller::Routes;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+/// The overview, each app named as its manifest names it.
+async fn overview_of(app: &AppContext, ctx: &ferrum_kernel::Ctx) -> ApiResult<Value> {
+    let st = app_state(app)?;
+    let mut v = st.kernel.api_overview(ctx).await?;
+    let names: std::collections::BTreeMap<String, String> =
+        st.apps.shell_apps(ctx.tenant).await?.into_iter().map(|a| (a.id.clone(), a.manifest.name.clone())).collect();
+    for a in v["apps"].as_array_mut().into_iter().flatten() {
+        if let Some(n) = a["app"].as_str().and_then(|id| names.get(id)) {
+            a["name"] = json!(n);
+        }
+    }
+    Ok(v)
+}
+
+/// `GET /api/admin/api`.
+async fn overview(Auth(ctx): Auth, State(app): State<AppContext>) -> ApiResult<Response> {
+    Ok(Json(overview_of(&app, &ctx).await?).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetLevel {
+    level: Level,
+}
+
+/// `PUT /api/admin/api/apps/{app} {level}` → the app's row as the overview shows it.
+async fn set_level(Auth(ctx): Auth, State(app): State<AppContext>, Path(id): Path<String>, Json(body): Json<SetLevel>) -> ApiResult<Response> {
+    let st = app_state(&app)?;
+    st.kernel.set_api_level(&ctx, &id, body.level).await?;
+    // The schema moved: the overview is read with the new one.
+    let ctx = ferrum_kernel::Ctx { schema: st.kernel.registry.schema(ctx.tenant).await?, ..ctx };
+    let v = overview_of(&app, &ctx).await?;
+    let row = v["apps"].as_array().into_iter().flatten().find(|a| a["app"] == id.as_str()).cloned().unwrap_or(Value::Null);
+    Ok(Json(row).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewIntegration {
+    name: String,
+}
+
+/// `POST /api/admin/integrations {name}` → `{id, name, role}`.
+async fn create_integration(Auth(ctx): Auth, State(app): State<AppContext>, Json(body): Json<NewIntegration>) -> ApiResult<Response> {
+    let made = app_state(&app)?.kernel.create_integration(&ctx, &body.name).await?;
+    Ok((StatusCode::CREATED, Json(made)).into_response())
+}
+
+/// `GET /api/admin/integrations`.
+async fn integrations(Auth(ctx): Auth, State(app): State<AppContext>) -> ApiResult<Response> {
+    Ok(Json(json!({"integrations": app_state(&app)?.kernel.integrations(&ctx).await?})).into_response())
+}
+
+/// `DELETE /api/admin/integrations/{id}`: its account off and its keys revoked.
+async fn delete_integration(Auth(ctx): Auth, State(app): State<AppContext>, Path(id): Path<Uuid>) -> ApiResult<Response> {
+    app_state(&app)?.kernel.delete_integration(&ctx, id).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// A key as `POST /api/auth/api_keys` takes it, with its narrowing.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NewKey {
+    pub name: String,
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub networks: Vec<String>,
+    pub apps: Option<Vec<String>>,
+    pub operations: Option<Vec<String>>,
+    pub per_minute: Option<i32>,
+    pub per_day: Option<i64>,
+}
+
+impl NewKey {
+    pub(crate) fn narrowing(&self) -> Narrowing {
+        Narrowing { apps: self.apps.clone(), operations: self.operations.clone(), per_minute: self.per_minute, per_day: self.per_day }
+    }
+}
+
+/// `POST /api/admin/integrations/{id}/keys` → `{id, key}`, shown once.
+async fn integration_key(Auth(ctx): Auth, State(app): State<AppContext>, Path(id): Path<Uuid>, Json(body): Json<NewKey>) -> ApiResult<Response> {
+    let name = body.name.trim();
+    if name.is_empty() || name.len() > 100 {
+        return Err(ferrum_kernel::Error::field("name", "is required (max 100 characters)").into());
+    }
+    let (key_id, key) = app_state(&app)?.kernel.create_integration_key(&ctx, id, name, body.expires_at, &body.networks, &body.narrowing()).await?;
+    Ok((StatusCode::CREATED, Json(json!({"id": key_id, "key": key, "note": "Store this key now; it cannot be shown again."}))).into_response())
+}
+
+pub fn routes() -> Routes {
+    use axum::routing::{delete, get, post, put};
+    Routes::new()
+        .prefix("/api/admin")
+        .add("/api", get(overview))
+        .add("/api/apps/{app}", put(set_level))
+        .add("/integrations", get(integrations).post(create_integration))
+        .add("/integrations/{id}", delete(delete_integration))
+        .add("/integrations/{id}/keys", post(integration_key))
+}

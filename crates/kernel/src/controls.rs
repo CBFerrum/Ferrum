@@ -456,14 +456,52 @@ mod tests {
     }
 }
 
-/// A confirmation of one change (A11 2.12, R24; API-3b): a person who proved who they are within the last five minutes,
-/// else 403 `step_up` whose words name the change (`words`), which the web app's prompt shows. `digest` names the change.
-// ponytail: the proof is a recent step-up, not yet a one-use proof bound to `digest`; FE-API-1's prompt and a
-// `confirmation` row spent once by digest make it one (A11 R24).
-pub fn confirm_change(ctx: &Ctx, words: &str, digest: &str) -> Result<()> {
-    let _ = digest;
-    match ctx.stepped_up_within(300) {
-        true => Ok(()),
-        false => Err(Error::Refused { code: "step_up", status: 403, message: format!("confirm it is you to do this: {words}"), pointer: None }),
+/// A confirmation of one change (A11 2.5, 2.12, R24; API-3b): `change` names it exactly (`api_level:commerce:public`),
+/// `words` say it to the person ("Open commerce to customer apps"). Passes only for a person at a screen whose step-up
+/// was taken after this very change was first refused to them, and only once: the first call (or any call without such
+/// a step-up) records the ask and answers 403 `step_up` naming the change (`pointer`: the words, which the server puts
+/// in the answer's `change`); a step-up taken before the ask (for something else) or already spent on another change
+/// opens nothing (the unique step-up index). The ask is kept in a transaction of its own, so the refusal keeps it.
+// ponytail: the confirmation is spent when given, not when the change commits; a change that then fails asks again.
+pub async fn confirm_change(k: &crate::Kernel, ctx: &Ctx, words: &str, change: &str) -> Result<()> {
+    ctx.person_only(words)?;
+    let digest = crate::auth::sha256_hex(change);
+    let fresh = match ctx.proof {
+        crate::controls::Proof::Person { at: Some(at), .. } if Utc::now() - at <= chrono::Duration::seconds(300) => Some(at),
+        _ => None,
+    };
+    if let Some(at) = fresh {
+        let mut tx = k.db.tenant_tx(ctx.tenant).await?;
+        let used = sqlx::query(
+            "update change_confirmation set used_at = now(), step_up_at = $4 \
+             where tenant_id = $1 and user_id = $2 and digest = $3 and used_at is null and asked_at < $4",
+        )
+        .bind(ctx.tenant)
+        .bind(ctx.user)
+        .bind(&digest)
+        .bind(at)
+        .execute(&mut *tx)
+        .await;
+        match used {
+            Ok(r) if r.rows_affected() == 1 => {
+                tx.commit().await?;
+                return Ok(());
+            }
+            // Spent on another change already (the unique step-up index), or no ask before it: asked again below.
+            Ok(_) | Err(sqlx::Error::Database(_)) => drop(tx),
+            Err(e) => return Err(e.into()),
+        }
     }
+    let mut tx = k.db.tenant_tx(ctx.tenant).await?;
+    sqlx::query(
+        "insert into change_confirmation (tenant_id, user_id, digest) values ($1, $2, $3) \
+         on conflict (tenant_id, user_id, digest) do update set asked_at = now(), step_up_at = null, used_at = null",
+    )
+    .bind(ctx.tenant)
+    .bind(ctx.user)
+    .bind(&digest)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Err(Error::Refused { code: "step_up", status: 403, message: format!("confirm it is you to do this: {words}"), pointer: Some(words.to_string()) })
 }

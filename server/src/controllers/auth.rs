@@ -1350,6 +1350,11 @@ struct KeyReq {
     /// The networks it works from (`10.0.0.0/8`, `2001:db8::/32`); none: anywhere.
     #[serde(default)]
     networks: Vec<String>,
+    /// A server's narrowing (A11 2.6.1): the owner apps and operations it reaches, its own limits. Not with `scope`.
+    apps: Option<Vec<String>>,
+    operations: Option<Vec<String>>,
+    per_minute: Option<i32>,
+    per_day: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -1372,25 +1377,43 @@ async fn create_key(Auth(ctx): Auth, State(app): State<AppContext>, Json(req): J
     if st.kernel.directory().await? == Some(ctx.tenant) {
         return Err(ApiError(Error::Forbidden("make API keys in the workspace they are for".into())));
     }
-    let (id, key) = st.kernel.create_api_key_on(&ctx, ctx.user, req.name.trim(), req.expires_at, req.scope.as_deref(), &req.networks).await?;
+    let narrowed = req.apps.is_some() || req.operations.is_some() || req.per_minute.is_some() || req.per_day.is_some();
+    let (id, key) = match narrowed {
+        // A narrowed key is a server's key for the capability door: no single-purpose scope beside it (api_key_narrowed_whole).
+        true if req.scope.is_some() => return Err(ApiError(Error::field("scope", "a key narrowed to apps or operations has no scope"))),
+        true => {
+            let narrowing = ferrum_kernel::api::Narrowing { apps: req.apps, operations: req.operations, per_minute: req.per_minute, per_day: req.per_day };
+            st.kernel.create_api_key_with(&ctx, ctx.user, req.name.trim(), req.expires_at, &req.networks, &narrowing).await?
+        }
+        false => st.kernel.create_api_key_on(&ctx, ctx.user, req.name.trim(), req.expires_at, req.scope.as_deref(), &req.networks).await?,
+    };
     Ok((StatusCode::CREATED, Json(json!({"id": id, "key": key, "note": "Store this key now; it cannot be shown again."}))).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rotate {
+    overlap_hours: Option<i64>,
+}
+
+/// `POST /api/auth/api_keys/{id}/rotate {overlap_hours: 1-168, default 24}` → the new key, shown once; the old one works
+/// until the overlap ends (A11 2.6.1).
+async fn rotate_key(Auth(ctx): Auth, State(app): State<AppContext>, Path(id): Path<Uuid>, Json(req): Json<Rotate>) -> ApiResult<Response> {
+    let overlap = req.overlap_hours.unwrap_or(24);
+    let (new_id, key) = app_state(&app)?.kernel.rotate_api_key(&ctx, id, overlap).await?;
+    Ok((StatusCode::CREATED, Json(json!({"id": new_id, "key": key, "overlap_hours": overlap, "note": "Store this key now; it cannot be shown again."})))
+        .into_response())
 }
 
 async fn list_keys(Auth(ctx): Auth, State(app): State<AppContext>) -> ApiResult<Response> {
     let st = app_state(&app)?;
     let mut tx = st.kernel.db.tenant_tx(ctx.tenant).await?;
-    let rows: Vec<(
-        Uuid,
-        String,
-        String,
-        chrono::DateTime<chrono::Utc>,
-        Option<chrono::DateTime<chrono::Utc>>,
-        Option<chrono::DateTime<chrono::Utc>>,
-        Option<chrono::DateTime<chrono::Utc>>,
-        Option<String>,
-        Option<Vec<String>>,
-    )> = sqlx::query_as(
-        "select id, name, prefix, created_at, expires_at, revoked_at, last_used_at, scope, networks from api_key where tenant_id = $1 and user_id = $2 and agent_id is null order by created_at desc",
+    // Each key with its narrowing, as every listing shows it (A11 2.6.1).
+    let keys: Vec<Value> = sqlx::query_scalar(
+        "select jsonb_build_object('id', id, 'name', name, 'prefix', 'fk_' || prefix || '_…', 'created_at', created_at, 'expires_at', expires_at, \
+           'revoked_at', revoked_at, 'last_used_at', last_used_at, 'scope', scope, 'networks', coalesce(networks, '{}'), 'apps', apps, \
+           'operations', operations, 'per_minute', per_minute, 'per_day', per_day, 'rotated_from', rotated_from, 'log_until', log_until) \
+         from api_key where tenant_id = $1 and user_id = $2 and agent_id is null order by created_at desc",
     )
     .bind(ctx.tenant)
     .bind(ctx.user)
@@ -1398,13 +1421,6 @@ async fn list_keys(Auth(ctx): Auth, State(app): State<AppContext>) -> ApiResult<
     .await
     .map_err(Error::from)?;
     tx.commit().await.map_err(Error::from)?;
-    let keys: Vec<Value> = rows
-        .into_iter()
-        .map(|(id, name, prefix, created, expires, revoked, used, scope, networks)| {
-            json!({"id": id, "name": name, "prefix": format!("fk_{prefix}_…"), "created_at": created, "expires_at": expires, "revoked_at": revoked, "last_used_at": used, "scope": scope,
-                   "networks": networks.unwrap_or_default()})
-        })
-        .collect();
     Ok(Json(json!({"keys": keys})).into_response())
 }
 
@@ -1460,6 +1476,7 @@ pub fn routes() -> Routes {
         .add("/password", post(change_password))
         .add("/api_keys", get(list_keys).post(create_key))
         .add("/api_keys/{id}", delete(revoke_key).patch(update_key))
+        .add("/api_keys/{id}/rotate", post(rotate_key))
 }
 
 #[cfg(test)]

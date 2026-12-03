@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod admin;
 pub mod agents;
+pub mod api_admin;
 pub mod apps;
 pub mod assistant;
 pub mod auth;
