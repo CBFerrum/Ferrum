@@ -188,9 +188,7 @@ releases the file.
   `file_info`); `Kernel::keep_file_from(ctx, attach_to, name, type, path, derived_from)` keeps a file of any size from a
   path in pieces while hashing it, counted against the quota. `derived_from`: the source's scan state for a file the app
   made from a stored one (not scanned again); `None` scans it as an upload.
-- `Kernel::convert_to_pdf(name, bytes)`: an office file as a PDF through the renderer (`FERRUM_PDF_URL`,
-  `/forms/libreoffice/convert`), up to a minute, never inside a transaction; `Unavailable` without a renderer, `Invalid`
-  for a file it cannot convert.
+- `Kernel::convert_to_pdf(name, bytes)`: see *Office files to PDF* below.
 - A parser of untrusted bytes runs as a **helper**: declared in the app's registration
   (`hooks.add_helper("<app>.<what>", f)`, `f(input, args) -> Result<Vec<u8>, String>`) and run with
   `Kernel::run_helper(name, args, input, Limits { memory_mb, cpu_secs, wall_secs, max_output })` in a process of its own
@@ -205,6 +203,19 @@ releases the file.
 - `Kernel::shared()` gives the kernel owned (`Arc`), for what must be `'static` (a WebDAV file system).
 - `ferrum_record_held(tenant, entity, record)` (SQL, stable): whether a legal hold is in force on a record, for an app's
   own `where` clauses (purges and pruning keep what is held).
+
+## Office files to PDF
+
+`Kernel::convert_to_pdf(&self, file_name: &str, bytes: &[u8]) -> Result<Vec<u8>>` turns a document, sheet or deck into
+a PDF through the renderer's LibreOffice route (`{FERRUM_PDF_URL}/forms/libreoffice/convert`); `Kernel::pdf_enabled()`
+says whether a renderer is configured. Sign, Drive and Contracts use it.
+
+- Only office files: the lower-cased extension of `file_name` is one of `doc, docx, odt, rtf, xls, xlsx, ods, ppt,
+  pptx, odp, txt`; anything else is `Invalid("{ext} files cannot be converted")` before a request is built.
+- The file goes as one `files` part named by its base name, kept to letters, digits, `.`, `-` and `_`.
+- `Unavailable` where no renderer is configured: leave a draft and tell the person why. `Invalid` when the converter
+  refuses the file.
+- Up to a minute: never inside a transaction. Keep the PDF with `store_file` afterwards.
 
 ## What never to do
 
