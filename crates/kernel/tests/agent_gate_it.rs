@@ -1229,3 +1229,20 @@ fn agent_dry_run_of_forbidden_is_refused() {
         refused(trace.scope(g.k().invoke_dry(&g.actx, unclassified)).await.map(|d| d.result), "agent step", "needs a person");
     });
 }
+
+/// Review M6: an agent's list is cut to its records per call, and its rows a minute are counted across lists.
+#[test]
+fn an_agents_lists_keep_to_its_records_per_call_and_rows_per_minute() {
+    run(async {
+        let g = gate("gate-rows", json!({}), json!({"records_per_call": 2, "rows_per_minute": 3})).await;
+        for n in 0..3 {
+            g.k().insert(&g.owner, "GateNote", obj(json!({"body": format!("note {n}")}))).await.unwrap();
+        }
+        let q = ferrum_kernel::ListQuery { limit: Some(50), ..Default::default() };
+        let page = g.k().list(&g.actx, "GateNote", &q).await.expect("a page");
+        assert_eq!(page.rows.len(), 2, "its records per call (guard: list-records-per-call)");
+        let again = g.k().list(&g.actx, "GateNote", &q).await;
+        assert!(matches!(again, Err(ferrum_kernel::Error::TooManyRequests(_))), "four rows in a minute of three (guard: list-rows-per-minute): {again:?}");
+        assert_eq!(g.k().list(&g.owner, "GateNote", &q).await.unwrap().rows.len(), 3, "a person's as before");
+    });
+}

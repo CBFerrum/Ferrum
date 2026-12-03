@@ -215,6 +215,14 @@ impl Kernel {
         let mut tx = self.db.tenant_tx_with_timeout(ctx.tenant, timeout_ms).await?;
         let page = self.list_tx(ctx, &mut tx, entity, q, action).await?;
         tx.commit().await?;
+        // And at most its rows a minute, across replicas (review M6).
+        if let Some(a) = &ctx.agent {
+            let key = format!("agent-rows|{}|{}", ctx.tenant, a.id);
+            let rows = self.db.count_hits(&key, std::time::Duration::from_secs(60), page.rows.len() as i32).await?;
+            if rows > i64::from(a.limits.rows_per_minute) {
+                return Err(Error::TooManyRequests("this agent read more rows this minute than its limit allows".into()));
+            }
+        }
         Ok(page)
     }
 
@@ -228,6 +236,8 @@ impl Kernel {
         guard_kind(&ent)?;
         let scope = row_scope(ctx, &ent, action)?;
         let limit = q.limit.unwrap_or(20).clamp(1, MAX_LIMIT) as i64;
+        // An agent reads at most its records per call, by every path that lists (review M6).
+        let limit = ctx.agent.as_ref().map_or(limit, |a| limit.min(i64::from(a.limits.records_per_call.max(1))));
         let offset = q.offset.unwrap_or(0);
         if offset > MAX_OFFSET {
             return Err(Error::invalid(format!("offset is limited to {MAX_OFFSET}; use cursor pagination")));
