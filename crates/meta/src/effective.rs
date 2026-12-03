@@ -1148,6 +1148,12 @@ pub fn build(catalog: &Catalog, installed: &[String], tenant: &[Overlay], versio
             warnings.push(SchemaWarning { entity: name.clone(), message: format!("customizations ignored: {m}") });
         }
     }
+    // One reporting line per workspace (S9 §2.3.2): two entities declaring one would make two lines of one person.
+    let lines: Vec<&str> = defs_snapshot.values().filter(|d| d.reporting_line.is_some()).map(|d| d.name.as_str()).collect();
+    if let [a, b, ..] = lines.as_slice() {
+        let (a, b) = if a < b { (a, b) } else { (b, a) };
+        return invalid(format!("{a} and {b} both declare a reporting line"));
+    }
     for name in broken {
         if let Some(b) = building.get_mut(&name) {
             if b.custom {

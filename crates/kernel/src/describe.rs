@@ -142,6 +142,10 @@ pub fn describe(ctx: &Ctx, ent: &EffEntity) -> Value {
         "title_field": ent.def.title_field,
         "submittable": ent.def.submittable,
         "mergeable": ent.def.mergeable,
+        // S9: one record may be shared; its history is read "as of"; its records are teams.
+        "shareable": ent.def.shareable,
+        "history": ent.def.history,
+        "team": ent.def.team.as_ref().map(|t| serde_json::json!({"for": t.entities})),
         "linked_from": linked_from(ctx, &ent.def.name),
         "company_scoped": ent.def.company_scoped,
         "numbering": ent.def.numbering,

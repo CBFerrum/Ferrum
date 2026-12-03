@@ -1065,7 +1065,7 @@ fn a_one_step_sender_moves_from_waiting_to_done_inside_its_run() {
         let (_admin, agent) = sender(kit, &ws, &clerk).await;
         let make = Invocation::new("origintest.invite.create", json!({"values": {"subject": "Join", "status": "Scheduled"}})).key("one-step-1");
         let id = uid(&agent_run(agent, &[Class::Transactional, Class::External], false, k.invoke(&clerk, make)).await.expect("left waiting").result);
-        let stamp = |k: &Kernel| {
+        let stamp = || {
             let tenant = ws.tenant;
             async move {
                 let mut tx = k.db.tenant_tx(tenant).await.unwrap();
@@ -1079,7 +1079,7 @@ fn a_one_step_sender_moves_from_waiting_to_done_inside_its_run() {
                 (status, stamp.unwrap_or(Value::Null))
             }
         };
-        assert!(stamp(k).await.1.is_object(), "stamped with its agent");
+        assert!(stamp().await.1.is_object(), "stamped with its agent");
         // Outside its run: FA003.
         refused(k.update(&clerk, "Invite", id, obj(json!({"status": "Sent"})), None).await, "agent fence", "moves only inside Kernel::restore_record");
         // Inside it, into a value neither done nor ended: FA006, naming the done values it may move to.
@@ -1088,7 +1088,7 @@ fn a_one_step_sender_moves_from_waiting_to_done_inside_its_run() {
         // Inside it, straight to done: the stamp cleared.
         let sent = k.restore_record(ws.tenant, "Invite", id, || k.update(&clerk, "Invite", id, obj(json!({"status": "Sent"})), None)).await;
         assert!(matches!(sent, Ok(Restored::Done(_))), "a_one_step_sender_moves_from_waiting_to_done_inside_its_run: {sent:?}");
-        assert_eq!(stamp(k).await, ("Sent".to_string(), Value::Null), "sent: the stamp is gone");
+        assert_eq!(stamp().await, ("Sent".to_string(), Value::Null), "sent: the stamp is gone");
     });
 }
 

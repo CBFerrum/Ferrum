@@ -5,7 +5,7 @@
 
 use crate::util::{s, set};
 use async_trait::async_trait;
-use ferrum_kernel::{Doc, DocHook, HookCtx, Result, Tx};
+use ferrum_kernel::{Ctx, Doc, DocHook, HookCtx, Result, Tx};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -78,8 +78,12 @@ impl DocHook for CountryHook {
 }
 
 /// Fills the codes of `entity`'s records that have a country but no code yet (records from before
-/// `country_code`); returns the countries it does not recognise. The names stay as typed.
-pub async fn backfill(tx: &mut Tx, tenant: Uuid, entity: &str) -> Result<Vec<String>> {
+/// `country_code`), in the workspace of `ctx` (the system's); returns the countries it does not recognise. The names
+/// stay as typed. On a `history: true` entity each row it fills is a `derived` event on its trail (S9 R20), as the
+/// kernel's backfill runner records them.
+pub async fn backfill(ctx: &Ctx, tx: &mut Tx, entity: &str) -> Result<Vec<String>> {
+    let tenant = ctx.tenant;
+    let history = ctx.schema.entity(entity).is_some_and(|e| e.def.history);
     let table = ferrum_kernel::ddl::q(&ferrum_meta::table_for(entity));
     let typed: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "select distinct country from {table} where tenant_id = $1 and country_code is null and coalesce(country, '') <> ''"
@@ -93,12 +97,19 @@ pub async fn backfill(tx: &mut Tx, tenant: Uuid, entity: &str) -> Result<Vec<Str
             unknown.push(name);
             continue;
         };
-        sqlx::query(sqlx::AssertSqlSafe(format!("update {table} set country_code = $3 where tenant_id = $1 and country = $2 and country_code is null")))
-            .bind(tenant)
-            .bind(&name)
-            .bind(code)
-            .execute(&mut **tx)
-            .await?;
+        let filled: Vec<(Uuid, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "update {table} set country_code = $3 where tenant_id = $1 and country = $2 and country_code is null returning id, version"
+        )))
+        .bind(tenant)
+        .bind(&name)
+        .bind(code)
+        .fetch_all(&mut **tx)
+        .await?;
+        if history {
+            for (id, version) in filled {
+                ferrum_kernel::audit::record(tx, ctx, entity, id, "derived", Some(version), serde_json::json!({"country_code": [null, code]})).await?;
+            }
+        }
     }
     Ok(unknown)
 }

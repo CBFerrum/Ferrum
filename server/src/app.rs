@@ -701,6 +701,7 @@ impl Hooks for App {
             .add_route(controllers::docs::routes())
             .add_route(controllers::collab::routes())
             .add_route(controllers::prefs::routes())
+            .add_route(controllers::reporting::routes())
             .add_route(controllers::admin::routes())
             .add_route(controllers::api_admin::routes())
             .add_route(controllers::api_admin::usage_routes())
@@ -1051,8 +1052,6 @@ async fn speculation_csp(req: axum::extract::Request, next: axum::middleware::Ne
     res
 }
 
-/// The push services notifications go to (`settings.push_services`): the browsers' own unless
-/// the operator lists others.
 /// The operator's plans (`FERRUM_PLANS`, JSON: `{"free": {"people": 5, "storage_bytes": 1073741824}}`)
 /// and who may make a workspace (`FERRUM_SIGNUP=open`, with `FERRUM_SIGNUP_DOMAINS`,
 /// `FERRUM_SIGNUP_PACKAGES`, `FERRUM_SIGNUP_PLAN` and `FERRUM_SIGNUP_PER_ADDRESS`). Sign-up needs
@@ -1163,10 +1162,19 @@ pub(crate) fn connection_upload_bytes(mb: Option<String>) -> u64 {
     mb.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(25) << 20
 }
 
-/// The browsers' own push services, and those the operator lists added to them (a relay for the native shells, S13):
-/// the platform names no relay of its own.
+/// The push services notifications go to (`settings.push_services`): the browsers' own when none is listed; a list
+/// starting with `+` adds to them (a relay for the native shells, S13); any other list is all there is, so an operator's
+/// narrowed list stays narrowed (review L11). The platform names no relay of its own.
 pub(crate) fn push_services(listed: &str) -> Vec<String> {
-    let mut out: Vec<String> = ferrum_kernel::webpush::PUSH_SERVICES.iter().map(|s| s.to_string()).collect();
+    let listed = listed.trim();
+    let (add, listed) = match listed.strip_prefix('+') {
+        Some(rest) => (true, rest),
+        None => (listed.is_empty(), listed),
+    };
+    let mut out: Vec<String> = match add {
+        true => ferrum_kernel::webpush::PUSH_SERVICES.iter().map(|s| s.to_string()).collect(),
+        false => Vec::new(),
+    };
     for host in listed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         if !out.iter().any(|h| h == host) {
             out.push(host.to_string());
@@ -1202,10 +1210,11 @@ mod tests {
     fn listed_push_services_add_to_the_browsers_own() {
         let defaults: Vec<String> = ferrum_kernel::webpush::PUSH_SERVICES.iter().map(|s| s.to_string()).collect();
         assert_eq!(super::push_services(""), defaults, "the browsers' own; no relay of the platform's");
-        let listed = super::push_services(" relay.example.net, fcm.googleapis.com ,");
-        assert!(defaults.iter().all(|d| listed.contains(d)), "never in place of them: {listed:?}");
+        let listed = super::push_services(" + relay.example.net, fcm.googleapis.com ,");
+        assert!(defaults.iter().all(|d| listed.contains(d)), "added to them: {listed:?}");
         assert_eq!(listed.iter().filter(|h| *h == "fcm.googleapis.com").count(), 1);
         assert!(listed.contains(&"relay.example.net".to_string()));
+        assert_eq!(super::push_services("fcm.googleapis.com"), vec!["fcm.googleapis.com".to_string()], "a_narrowed_list_stays_narrowed");
     }
 
     #[test]

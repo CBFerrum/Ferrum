@@ -464,6 +464,11 @@ fn a_derived_file_takes_its_sources_state() {
         let made = id_of(&k.keep_file_from(&admin, None, "thumb.jpg", "image/jpeg", &path, Some(source)).await.expect("kept"));
         assert_eq!(scan_state(&k, made).await.0, "unscanned", "the source's state, not clean on the caller's word");
         assert_eq!(stand.scans.load(Ordering::SeqCst), before, "derived bytes are not scanned again");
+        // Review M9: the source is read as the caller reads it; someone else's unattached file is not theirs.
+        let mut stranger = admin.clone();
+        (stranger.is_admin, stranger.user) = (false, Uuid::now_v7());
+        let refused = k.keep_file_from(&stranger, None, "thumb.jpg", "image/jpeg", &path, Some(source)).await;
+        assert!(matches!(&refused, Err(Error::NotFound(_)) | Err(Error::Forbidden(_))), "a_derived_file_needs_a_readable_source: {refused:?}");
         let mut tx = k.db.system_tx().await.unwrap();
         sqlx::query("update file_object set scan_status = 'infected', scan_finding = 'Test.Sig' where id = $1").bind(source).execute(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
@@ -488,6 +493,11 @@ fn bytes_swapped_between_scan_and_store_are_refused() {
         let kept = k.keep_file_from(&admin, None, "report.txt", "text/plain", &path, None).await.expect("unchanged bytes are kept");
         assert_eq!(scan_state(&k, id_of(&kept)).await.0, "clean");
         let _ = std::fs::remove_file(path);
+        // Past the scanner's limit nothing is read to compare: kept, as an upload of it would be, unscanned (review H2).
+        let big = temp_file("big", &vec![b'x'; LIMIT + 1]);
+        let kept = k.keep_file_from(&admin, None, "big.bin", "application/octet-stream", &big, None).await;
+        assert_eq!(scan_state(&k, id_of(&kept.expect("a_file_past_the_scanners_limit_is_kept"))).await.0, "unscanned");
+        let _ = std::fs::remove_file(big);
     });
 }
 

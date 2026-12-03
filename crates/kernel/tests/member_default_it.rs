@@ -190,3 +190,89 @@ fn an_upgrade_that_drops_the_mark_takes_it_from_everyone() {
         assert_eq!(said, 1, "the audit trail says the package took it");
     });
 }
+
+#[test]
+fn an_administrator_gives_it_no_wider_rule() {
+    let _one = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    run(async {
+        let (_, ws) = workspace("md-admin").await;
+        // Review H1: where rights are computed, not only where packages load.
+        for rule in [json!({"entity": "Board", "read": true, "write": true}), json!({"entity": "*", "read": true})] {
+            let p: ferrum_meta::PermissionDef = serde_json::from_value(rule.clone()).unwrap();
+            let refused = ws.k.set_role_permission(&ws.admin, "Board Viewer", &p).await;
+            assert!(
+                matches!(&refused, Err(e) if e.to_string().contains("a role every member holds")),
+                "an_administrator_gives_it_no_wider_rule: {rule} {refused:?}"
+            );
+        }
+        let me = ws.user("member@md-admin.test", &[]).await;
+        forbidden(ws.k.insert(&me, "Board", obj(json!({"name": "Mine"}))).await, "still no write");
+        // Neither a portal mark (it is no portal role) nor a recipient (who holds it is written down nowhere).
+        assert!(ws.k.set_role_portal(&ws.admin, "Board Viewer", true).await.is_err(), "a_role_every_member_holds_is_no_portal_role");
+        let mut tx = ws.k.db.tenant_tx(ws.tenant).await.unwrap();
+        let named = ferrum_kernel::messages::recipients(&ws.k, &mut tx, &ws.admin, "Board", &json!({}), "role:Board Viewer").await;
+        assert!(matches!(&named, Err(e) if e.to_string().contains("is held by every member")), "a_recipient_never_names_it: {named:?}");
+    });
+}
+
+#[test]
+fn an_upgrade_turning_the_mark_on_over_wider_rules_is_refused() {
+    let _one = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    run(async {
+        let (kit, ws) = workspace("md-turn").await;
+        // As an earlier version had it: Board Viewer unmarked, and an administrator gave it write.
+        let mut tx = ws.k.db.system_tenant_tx(ws.tenant).await.unwrap();
+        sqlx::query("update role set member_default = false where tenant_id = $1 and name = 'Board Viewer'").bind(ws.tenant).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let p: ferrum_meta::PermissionDef = serde_json::from_value(json!({"entity": "Board", "read": true, "write": true})).unwrap();
+        ws.k.set_role_permission(&ws.admin, "Board Viewer", &p).await.expect("not marked yet");
+        let refused = kit.k.install_packages(ws.tenant, &["viewers".to_string()]).await;
+        assert!(
+            matches!(&refused, Err(e) if e.to_string().contains("a role every member holds grants read and named actions only")),
+            "an_upgrade_turning_the_mark_on_over_wider_rules_is_refused: {refused:?}"
+        );
+        let me = ws.user("member@md-turn.test", &[]).await;
+        assert!(me.default_roles.is_empty(), "the workspace keeps what it had");
+        // The rule gone, the upgrade marks it, and the audit trail says so.
+        let mut tx = ws.k.db.system_tenant_tx(ws.tenant).await.unwrap();
+        sqlx::query("delete from role_permission where tenant_id = $1 and role = 'Board Viewer' and not coalesce(packaged, false)")
+            .bind(ws.tenant)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        kit.k.install_packages(ws.tenant, &["viewers".to_string()]).await.expect("marked now");
+        let mut tx = ws.k.db.system_tenant_tx(ws.tenant).await.unwrap();
+        let said: i64 =
+            sqlx::query_scalar("select count(*) from audit_event where tenant_id = $1 and action = 'member_default' and diff ->> 'member_default' = 'true'")
+                .bind(ws.tenant)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(said, 1, "the mark turned on is audited");
+    });
+}
+
+#[test]
+fn a_solutions_account_and_a_support_grant_do_not_hold_it() {
+    let _one = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    run(async {
+        let (_, ws) = workspace("md-kinds").await;
+        for kind in ["service", "support"] {
+            let me = ws.user(&format!("{kind}@md-kinds.test"), &[]).await;
+            let mut tx = ws.k.db.system_tenant_tx(ws.tenant).await.unwrap();
+            sqlx::query("update app_user set kind = $3 where tenant_id = $1 and id = $2")
+                .bind(ws.tenant)
+                .bind(me.user)
+                .bind(kind)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            ws.k.invalidate_tenant_users(ws.tenant);
+            let me = ws.k.load_ctx(ws.tenant, me.user, None, "it".into()).await.unwrap();
+            assert!(me.default_roles.is_empty(), "a_{kind}_account_does_not_hold_it: {:?}", me.default_roles);
+        }
+    });
+}

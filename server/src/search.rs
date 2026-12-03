@@ -115,7 +115,7 @@ pub async fn search(k: &Arc<Kernel>, ctx: &Ctx, q: &str, limit: usize) -> Result
             let query = ListQuery { search: Some(q.clone()), fields: Some(fields), sort: Some("updated_at desc".into()), limit: Some(PER_ENTITY_ROWS), with_titles: linked, ..Default::default() };
             // Its statement ends at its own budget too: what the search no longer waits for (left out, past the deadline, or
             // the request dropped) is stopped by PostgreSQL, not left running and holding its connection.
-            let page = match tokio::time::timeout(PER_ENTITY, k.list_with_timeout(&ctx, &name, &query, PER_ENTITY.as_millis() as u64)).await {
+            let page = match tokio::time::timeout(PER_ENTITY, k.view_list_with_timeout(&ctx, &name, &query, PER_ENTITY.as_millis() as u64)).await {
                 Ok(Ok(page)) => page,
                 // Refused or failed (a field the person may not read, a broken custom entity): left out.
                 Ok(Err(_)) => return Some((name, None)),

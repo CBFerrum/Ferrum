@@ -589,6 +589,10 @@ async fn erase_account(tx: &mut Tx, ctx: &Ctx, id: Uuid, reason: &str) -> Result
     .await?;
     // Their second factor goes from the vault with it.
     crate::vault::kept::forget(tx, &crate::vault::kept::Place::totp(tenant, id)).await?;
+    // What was shared with them goes, and their waiting line changes (S9-2); their reporting links stay, pointing at the
+    // anonymised account.
+    sqlx::query("delete from record_share where tenant_id = $1 and user_id = $2").bind(tenant).bind(id).execute(&mut **tx).await?;
+    sqlx::query("delete from manager_change where tenant_id = $1 and (user_id = $2 or manager_id = $2)").bind(tenant).bind(id).execute(&mut **tx).await?;
     // Their agents are revoked for good, under names that name no one (A2-A3 F9); their keys go with theirs below.
     sqlx::query(
         "update agent set state = 'revoked', revoked_at = coalesce(revoked_at, now()), revoked_by = coalesce(revoked_by, $3), paused_by = null, \
@@ -783,7 +787,7 @@ impl Kernel {
                'held_by_every_portal_person', coalesce((select jsonb_agg(d.name order by d.name) from role d \
                  where d.tenant_id = u.tenant_id and d.portal and d.portal_default and u.kind = 'portal'), '[]'::jsonb), \
                'held_by_every_member', coalesce((select jsonb_agg(d.name order by d.name) from role d \
-                 where d.tenant_id = u.tenant_id and d.member_default and not d.portal and u.kind not in ('portal', 'guest')), '[]'::jsonb)) \
+                 where d.tenant_id = u.tenant_id and d.member_default and not d.portal and u.kind = 'member'), '[]'::jsonb)) \
              from app_user u where tenant_id = $1 and lower(email::text) = any($2)",
         )
         .bind(ctx.tenant)
@@ -1086,6 +1090,8 @@ impl Kernel {
                 erase_account(tx, ctx, id, reason).await?;
                 done += 1;
             }
+            // The receipts a restore brought back, whether or not the account still needed erasing (review M8).
+            erase_receipts_of(tx, ctx, id).await?;
         }
         let addresses: Vec<String> = addresses.into_iter().collect();
         forget_tool_results(tx, tenant, &journalled(erasure["records"].as_array().map(Vec::as_slice).unwrap_or_default())).await?;

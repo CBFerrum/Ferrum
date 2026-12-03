@@ -31,7 +31,7 @@ impl Kernel {
              (select coalesce(jsonb_agg(d.name order by d.name), '[]') from role d where d.tenant_id = u.tenant_id and d.portal and d.portal_default and u.kind = 'portal') \
                as held_by_every_portal_person, \
              (select coalesce(jsonb_agg(d.name order by d.name), '[]') from role d where d.tenant_id = u.tenant_id and d.member_default and not d.portal \
-               and u.kind not in ('portal', 'guest')) as held_by_every_member \
+               and u.kind = 'member') as held_by_every_member \
              from app_user u where u.tenant_id = $1 order by u.email"
         );
         let keys = rows!(

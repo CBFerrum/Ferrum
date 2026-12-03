@@ -23,7 +23,7 @@ use ferrum_kernel::ctx::RowScope;
 use ferrum_kernel::db::Heard;
 use ferrum_kernel::notify::LIVE_CHANNEL;
 use ferrum_kernel::outbox::Event;
-use ferrum_kernel::{Action, Ctx, Doc, EventSink, Kernel, row_scope, store};
+use ferrum_kernel::{Action, Ctx, Doc, EventSink, Kernel, store, view_scope};
 use ferrum_meta::{EffEntity, EntityKind, Schema};
 use futures_util::{SinkExt, StreamExt};
 use loco_rs::app::AppContext;
@@ -146,7 +146,9 @@ impl LiveHub {
         let (mut whole, mut scoped) = (vec![], vec![]);
         for c in self.conns.iter().filter(|c| c.ctx.tenant == tenant && c.entities.contains(entity)) {
             let Some(ent) = c.ctx.schema.entity(entity) else { continue };
-            match row_scope(&c.ctx, ent, Action::Read) {
+            // What each sees (S9 §2.4): the rules, the line's `read`, shares; each scoped one asked of the record as stored.
+            // ponytail: one `admits` per socket on the line or a share; the batched audience (§2.4) when sockets are many.
+            match view_scope(&c.ctx, ent, true) {
                 Ok(scope) if scope.is_unrestricted() => whole.push((*c.key(), c.tx.clone())),
                 Ok(scope) => scoped.push(Scoped { id: *c.key(), tx: c.tx.clone(), schema: c.ctx.schema.clone(), ent: ent.clone(), scope }),
                 Err(_) => {}

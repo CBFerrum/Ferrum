@@ -186,3 +186,39 @@ fn a_missing_package_is_skipped_not_fatal() {
         assert_eq!(installed(&k, tenant).await, vec!["core", "gone", "shop"], "skipped: this build has no package gone");
     });
 }
+
+#[test]
+fn what_the_workspace_has_is_not_installed_again() {
+    run(async {
+        let (k1, tenant) = shop_one().await;
+        // The administrator removed shop's own rule of its role: installing shop again would bring it back, as it would
+        // its seed records and default automations (review H1).
+        let mut tx = k1.db.system_tx().await.unwrap();
+        sqlx::query("delete from role_permission where tenant_id = $1 and role = 'Shopper'").bind(tenant).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let k = boot(new_catalog()).await;
+        assert_eq!(installed(&k, tenant).await, vec!["core", "pay", "shop"]);
+        assert_eq!(
+            scalar_i64(&k, "select count(*) from role_permission where tenant_id = $1 and role = 'Shopper'", tenant).await,
+            0,
+            "what_the_workspace_has_is_not_installed_again"
+        );
+    });
+}
+
+#[test]
+fn another_apps_package_waits_for_the_app_manager() {
+    run(async {
+        let (_, tenant) = shop_one().await;
+        let mut hooks = HookRegistry::default();
+        hooks.own("payments", &["pay".to_string()]);
+        let k = Kernel::boot(connect().await, new_catalog(), hooks, KernelSettings::default(), None).await.expect("boot");
+        assert_eq!(installed(&k, tenant).await, vec!["core", "shop"], "another_apps_package_waits_for_the_app_manager");
+        assert_eq!(scalar_i64(&k, INSTALLS, tenant).await, 0);
+        let needs = "select count(*) from audit_event where tenant_id = $1 and entity = 'Package' and action = 'needs'";
+        assert_eq!(scalar_i64(&k, needs, tenant).await, 1, "audited");
+        assert_eq!(scalar_i64(&k, "select count(*) from notification where tenant_id = $1", tenant).await, 1, "the administrator told");
+        assert_eq!(k.close_installed_packages().await.unwrap(), 0);
+        assert_eq!(scalar_i64(&k, needs, tenant).await, 1, "told once");
+    });
+}

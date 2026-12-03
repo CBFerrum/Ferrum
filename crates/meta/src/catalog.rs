@@ -310,6 +310,13 @@ impl Catalog {
                     return invalid(format!("{name}: document {} is for {}, which is not this package's or a dependency's", d.key, d.entity));
                 }
             }
+            // A team is shared on its own app's entities, or those of a package its app depends on (S9 §2.3.2).
+            for e in &p.entities {
+                let Some(team) = &e.team else { continue };
+                if team.entities.iter().any(|t| !self.entities.get(t).is_some_and(|(owner, _)| owner == name || deps.contains(owner))) {
+                    return invalid(format!("{name}: {}: a team is shared on its own app's shareable entities", e.name));
+                }
+            }
             // What its app calls of another's is within what it depends on: the other is installed wherever it is.
             for u in &p.manifest.uses {
                 let id = &u.capability;
@@ -377,24 +384,9 @@ impl Catalog {
                     return invalid(format!("{name}: role {}: a role every member holds is no portal or visitor role (member_default)", role.name));
                 }
                 if role.member_default
-                    && let Some(perm) = role.permissions.iter().find(|p| {
-                        p.write
-                            || p.create
-                            || p.delete
-                            || p.submit
-                            || p.cancel
-                            || p.export
-                            || p.import
-                            || !p.read_groups.is_empty()
-                            || !p.write_groups.is_empty()
-                            || !p.hide.is_empty()
-                            || p.if_owner
-                            || p.via.is_some()
-                            || p.shared.is_some()
-                            || !p.condition.is_empty()
-                    })
+                    && let Some((perm, why)) = role.permissions.iter().find_map(|p| p.member_default_problem().map(|why| (p, why)))
                 {
-                    return invalid(format!("{name}: role {} on {}: a role every member holds grants read and named actions only", role.name, perm.entity));
+                    return invalid(format!("{name}: role {} on {}: {why}", role.name, perm.entity));
                 }
                 for perm in &role.permissions {
                     if perm.entity != "*" && !self.entities.contains_key(&perm.entity) {
@@ -408,6 +400,9 @@ impl Catalog {
                             .map_err(|m| MetaError::Invalid(format!("{name}: role {} on {}: {m}", role.name, perm.entity)))?;
                     }
                     if let Some(why) = perm.unknown_action(def) {
+                        return invalid(format!("{name}: role {} on {}: {why}", role.name, perm.entity));
+                    }
+                    if let Some(why) = perm.below_problem() {
                         return invalid(format!("{name}: role {} on {}: {why}", role.name, perm.entity));
                     }
                     let personal = def.is_some_and(|e| {
@@ -998,6 +993,34 @@ pub(crate) fn validate_entity(e: &EntityDef, all: &HashMap<&str, &EntityDef>, cu
     for r in &e.reach_links {
         if !field(r).is_some_and(|f| f.ftype == FieldType::Link) {
             return Err(format!("reach_links: '{r}' is not a link field of {}", e.name));
+        }
+    }
+    // S9 §2.3.2: sharing, teams, history and reporting lines are for records people work on one by one.
+    let one_by_one = !matches!(e.kind, EntityKind::Child | EntityKind::Ledger | EntityKind::Settings);
+    if (e.shareable || e.history || e.reporting_line.is_some()) && !one_by_one {
+        return Err(format!("{} records are not shared one by one", e.label));
+    }
+    if let Some(line) = &e.reporting_line {
+        let person = field(&line.person).is_some_and(|f| matches!(f.ftype, FieldType::Data | FieldType::Email) && f.ftype.is_stored());
+        let manager = field(&line.manager).is_some_and(|f| f.ftype == FieldType::Link && f.to.as_deref() == Some(e.name.as_str()));
+        if !person || !manager {
+            return Err("a reporting line names the person's email field and a link to the manager's record of the same entity".into());
+        }
+    }
+    if let Some(team) = &e.team {
+        if team.members.is_empty() || team.members.len() > 4 {
+            return Err("a team names one to four paths to its members' emails".into());
+        }
+        for path in &team.members {
+            crate::via::resolve(&e.name, path, |n| if n == e.name { Some(e) } else { all.get(n).copied() })?;
+        }
+        if let Some(off) = &team.off
+            && !field(off).is_some_and(|f| f.ftype == FieldType::Check)
+        {
+            return Err(format!("team off: '{off}' is not a check field of {}", e.name));
+        }
+        if team.entities.iter().any(|t| !all.get(t.as_str()).is_some_and(|d| d.shareable)) {
+            return Err("a team is shared on its own app's shareable entities".into());
         }
     }
     let emailish = |f: &FieldDef| matches!(f.ftype, FieldType::Data | FieldType::Email);
@@ -2050,13 +2073,20 @@ mod tests {
             "if_owner: true",
             "read_groups: [x]",
             "hide: [name]",
-            "condition: {name: x}",
+            "submit: true",
+            "cancel: true",
+            "write_groups: [x]",
+            "via: owner.email",
+            "shared: read",
+            "where: {name: x}",
         ] {
             let e = with_role(&format!("{{name: Board Viewer, member_default: true, permissions: [{{entity: Board, read: true, {rule}}}]}}"))
                 .unwrap_err()
                 .to_string();
             assert!(e.contains("boards: role Board Viewer on Board: a role every member holds grants read and named actions only"), "{rule}: {e}");
         }
+        let e = with_role("{name: Board Viewer, member_default: true, permissions: [{entity: \"*\", read: true}]}").unwrap_err().to_string();
+        assert!(e.contains("boards: role Board Viewer on *: a role every member holds names each entity it reaches, never every entity"), "{e}");
     }
 
     #[test]

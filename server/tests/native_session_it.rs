@@ -31,6 +31,8 @@ struct World {
     admin: ferrum_kernel::Ctx,
     /// The administrator's token version, as a token names it.
     tv: i32,
+    /// The refresh token of the first-party client's grant to the administrator.
+    refresh: String,
 }
 
 fn router(base: &AppContext, st: &AppState) -> axum::Router {
@@ -70,7 +72,13 @@ async fn world() -> World {
     k.add_operator_host("acme", HOST, "shell", None).await.unwrap();
     let root = k.login("acme", "admin@acme.test", PASSWORD).await.unwrap();
     let admin = k.load_ctx(tenant, root.user, None, "it".into()).await.unwrap();
-    World { base, r, st, k, tenant, admin, tv: root.token_version }
+    // The operator's first-party client, and the person's grant to it, through the kernel's code flow (RFC 7636's pair).
+    let mut tx = k.db.system_tx().await.unwrap();
+    sqlx::query("insert into oauth_client (id, name, redirect_uris) values ('app:mobile', 'Ferrum', '{ferrum://callback}')").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let code = k.oauth_issue_code(&admin, "app:mobile", "ferrum://callback", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "S256").await.expect("a code");
+    let grant = k.oauth_redeem_code("app:mobile", &code, "ferrum://callback", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk").await.expect("a grant");
+    World { base, r, st, k, tenant, admin, tv: root.token_version, refresh: grant.refresh_token }
 }
 
 /// An access token as the token endpoint mints it for `client_id`, with `extra` claims.
@@ -227,8 +235,8 @@ fn the_session_is_listed_and_revocable() {
         w.k.end_session(w.tenant, sid.parse().unwrap()).await.unwrap();
         let (status, _) = get(&w.r, "/api/auth/me", &cookie).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "revoked");
-        let (_, again, _) = post(&w.r, HOST, Some(&token(&w, "app:mobile", &[])), IP).await;
-        assert_ne!(cookie_of(&again), Some(cookie), "each call is a new device session");
+        let (_, again, _) = post(&w.r, HOST, Some(&token(&w, "app:mobile", &[("n", json!(2))])), IP).await;
+        assert_ne!(cookie_of(&again), Some(cookie), "another token, another device session");
     });
 }
 
@@ -264,5 +272,92 @@ fn too_many_calls_are_slowed() {
             }
         }
         assert_eq!(last, StatusCode::TOO_MANY_REQUESTS, "the login limiter slows repeats");
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn a_token_opens_one_session() {
+    run(|| async {
+        let w = world().await;
+        let once = token(&w, "app:mobile", &[]);
+        assert_eq!(post(&w.r, HOST, Some(&once), IP).await.0, StatusCode::OK);
+        let (status, headers, _) = post(&w.r, HOST, Some(&once), IP).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "a_token_opens_one_session");
+        assert!(cookie_of(&headers).is_none());
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn revoking_the_grant_ends_its_sessions() {
+    run(|| async {
+        let w = world().await;
+        let (_, headers, _) = post(&w.r, HOST, Some(&token(&w, "app:mobile", &[])), IP).await;
+        let cookie = cookie_of(&headers).unwrap();
+        w.k.oauth_revoke(&w.refresh).await.unwrap();
+        let (status, _) = get(&w.r, "/api/auth/me", &cookie).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "revoking_the_grant_ends_its_sessions");
+        let (status, ..) = post(&w.r, HOST, Some(&token(&w, "app:mobile", &[("n", json!(2))])), IP).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "a revoked grant's token opens nothing");
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn the_first_party_client_outlives_the_idle_purge() {
+    run(|| async {
+        let w = world().await;
+        let mut tx = w.k.db.system_tx().await.unwrap();
+        sqlx::query("update oauth_client set created_at = now() - interval '400 days', last_used_at = null where id = 'app:mobile'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        w.k.oauth_purge().await.unwrap();
+        assert!(w.k.oauth_client("app:mobile").await.is_ok(), "the_first_party_client_outlives_the_idle_purge");
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn a_token_of_another_workspace_an_old_version_or_a_setup_token_opens_nothing() {
+    run(|| async {
+        let w = world().await;
+        // Review M6: the host is the token's workspace's.
+        let other =
+            w.k.create_tenant(NewTenant {
+                slug: "other".into(),
+                name: "Other".into(),
+                admin_email: "admin@other.test".into(),
+                admin_password: PASSWORD.into(),
+                admin_name: None,
+                packages: vec![],
+                settings: None,
+            })
+            .await
+            .unwrap();
+        // Its administrator holds a grant of the client there: only the host stands between that token and this host.
+        let them = w.k.login("other", "admin@other.test", PASSWORD).await.unwrap();
+        let their = w.k.load_ctx(other, them.user, None, "it".into()).await.unwrap();
+        let code = w.k.oauth_issue_code(&their, "app:mobile", "ferrum://callback", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "S256").await.unwrap();
+        w.k.oauth_redeem_code("app:mobile", &code, "ferrum://callback", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk").await.unwrap();
+        let mut claims = Map::new();
+        for (k, v) in [("tenant", json!(other.to_string())), ("tv", json!(them.token_version)), ("client_id", json!("app:mobile")), ("scope", json!("openid"))]
+        {
+            claims.insert(k.into(), v);
+        }
+        let theirs = w.st.sessions.sign(3600, them.user.to_string(), claims).unwrap();
+        let (status, headers, _) = post(&w.r, HOST, Some(&theirs), IP).await;
+        assert!(status.is_client_error(), "another_workspaces_token_on_this_host: {status}");
+        assert!(cookie_of(&headers).is_none(), "another_workspaces_token_on_this_host");
+        // A token minted before a password change or a sign-out everywhere.
+        let (status, headers, _) = post(&w.r, HOST, Some(&token(&w, "app:mobile", &[("tv", json!(w.tv - 1))])), IP).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "an_old_token_version_opens_nothing");
+        assert!(cookie_of(&headers).is_none());
+        // A token that only sets up two-step sign-in.
+        let (status, headers, _) = post(&w.r, HOST, Some(&token(&w, "app:mobile", &[("setup_2fa", json!(true))])), IP).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "a_setup_token_opens_nothing");
+        assert!(cookie_of(&headers).is_none());
     });
 }

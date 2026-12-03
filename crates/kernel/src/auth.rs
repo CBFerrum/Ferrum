@@ -922,17 +922,19 @@ impl Kernel {
                 .fetch_all(&mut *tx)
                 .await?
             }
-            // The roles given, and those every member holds (N1, `member_default`) and was not given.
+            // The roles given, and for a member (not a solution's `service` account, nor a time-boxed `support` grant) those
+            // every member holds (N1, `member_default`) and was not given.
             _ => {
                 sqlx::query_as(
                     "select role, expires_at, true from user_role where tenant_id = $1 and user_id = $2 and (expires_at is null or expires_at > now()) \
                      union all select r.name, null::timestamptz, false from role r where r.tenant_id = $1 and r.member_default and not r.portal \
-                       and not exists (select 1 from user_role ur where ur.tenant_id = r.tenant_id and ur.role = r.name and ur.user_id = $2 \
+                       and $3 and not exists (select 1 from user_role ur where ur.tenant_id = r.tenant_id and ur.role = r.name and ur.user_id = $2 \
                          and (ur.expires_at is null or ur.expires_at > now())) \
                      order by 1",
                 )
                 .bind(tenant)
                 .bind(user)
+                .bind(kind == "member")
                 .fetch_all(&mut *tx)
                 .await?
             }
@@ -1283,10 +1285,14 @@ impl Kernel {
             zone,
             proof,
             app: None,
+            // The signed-in person with their whole rights at a screen (S9 §2.4 "In person"): a key, an app's screen,
+            // an agent and a guest clear it where they narrow the context; `elevated` and `system_for` keep it.
+            in_person: made == crate::ctx::Made::Screen && !core.outside && core.kind != "service",
             made,
             effect_key: None,
             reads: Default::default(),
             agent: None,
+            keep_reach: None,
         })
     }
 
@@ -1828,6 +1834,10 @@ impl Kernel {
             }
         }
         let p = &PermissionDef { if_owner: p.if_owner || via.is_some(), via, ..p.clone() };
+        // S9 R10: `below` lists read, write or export, among the rule's own verbs, on an own-record rule.
+        if let Some(why) = p.below_problem() {
+            return Err(Error::field("below", why));
+        }
         // A rule naming a collection action reaches no record, so it narrows to none (API-2, as packages are checked).
         let scoped = !p.condition.is_empty() || p.via.is_some() || p.if_owner || p.shared.is_some();
         if scoped
@@ -1838,9 +1848,17 @@ impl Kernel {
         }
         let condition = (!p.condition.is_empty()).then(|| serde_json::to_value(&p.condition).unwrap_or_default());
         sqlx::query("insert into role (tenant_id, name) values ($1, $2) on conflict do nothing").bind(ctx.tenant).bind(role).execute(&mut **tx).await?;
-        let (portal, visitor): (bool, bool) =
-            sqlx::query_as("select portal, visitor from role where tenant_id = $1 and name = $2").bind(ctx.tenant).bind(role).fetch_one(&mut **tx).await?;
+        let (portal, visitor, member_default): (bool, bool, bool) =
+            sqlx::query_as("select portal, visitor, member_default from role where tenant_id = $1 and name = $2")
+                .bind(ctx.tenant)
+                .bind(role)
+                .fetch_one(&mut **tx)
+                .await?;
         if let Some(why) = portal.then(|| p.portal_problem(holds_personal(ctx, &p.entity))).flatten() {
+            return Err(Error::field("entity", why));
+        }
+        // Every member holds such a role at once (N1): it reads and runs named actions only, as the catalog checks.
+        if let Some(why) = member_default.then(|| p.member_default_problem()).flatten() {
             return Err(Error::field("entity", why));
         }
         // A visitor role holds only what rule 10 lets a stranger hold (A11 2.3.1), as a package's is checked at load.
@@ -1857,12 +1875,12 @@ impl Kernel {
         }
         sqlx::query(
             "insert into role_permission (tenant_id, role, entity, can_read, can_write, can_create, can_delete, can_submit, can_cancel, \
-             can_export, can_import, if_owner, read_groups, write_groups, match_rule, rule_key, via, actions, shared, hide, packaged) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, false) \
+             can_export, can_import, if_owner, read_groups, write_groups, match_rule, rule_key, via, actions, shared, hide, below, packaged) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, false) \
              on conflict (tenant_id, role, entity, if_owner, rule_key) do update set can_read = excluded.can_read, can_write = excluded.can_write, \
              can_create = excluded.can_create, can_delete = excluded.can_delete, can_submit = excluded.can_submit, can_cancel = excluded.can_cancel, \
              can_export = excluded.can_export, can_import = excluded.can_import, read_groups = excluded.read_groups, write_groups = excluded.write_groups, \
-             via = excluded.via, actions = excluded.actions, shared = excluded.shared, hide = excluded.hide, packaged = false",
+             via = excluded.via, actions = excluded.actions, shared = excluded.shared, hide = excluded.hide, below = excluded.below, packaged = false",
         )
         .bind(ctx.tenant)
         .bind(role)
@@ -1884,6 +1902,7 @@ impl Kernel {
         .bind(&p.actions)
         .bind(&p.shared)
         .bind(&p.hide)
+        .bind((!p.below.is_empty()).then_some(&p.below))
         .execute(&mut **tx)
         .await?;
         notify_users(tx, ctx.tenant, None).await
@@ -2140,17 +2159,29 @@ fn sweep_users<V>(users: &dashmap::DashMap<(Uuid, Uuid), (V, Instant)>, over: us
 }
 
 impl Kernel {
-    /// The active members holding `role` now (given, not expired; never a role held by default), with their
-    /// addresses lower-cased, ordered by address. Role-membership changes are already events: an app that caches
-    /// holders re-reads them on use.
-    pub async fn role_holders(&self, tx: &mut Tx, tenant: Uuid, role: &str) -> Result<Vec<(Uuid, String)>> {
+    /// The active members holding `role` now in `ctx`'s workspace (given, not expired; never a role held by default), with
+    /// their addresses lower-cased, ordered by address. Asked as `ctx`: an outside person (portal, guest) is refused, and
+    /// one kept to some legal entities (`Company` scopes) hears only of holders kept to none or sharing one of them.
+    /// Role-membership changes are already events: an app that caches holders re-reads them on use.
+    pub async fn role_holders(&self, ctx: &Ctx, tx: &mut Tx, role: &str) -> Result<Vec<(Uuid, String)>> {
+        if ctx.outside && !ctx.is_system {
+            return Err(Error::Forbidden("who holds a role is for the workspace's members".into()));
+        }
+        let walls: Vec<Uuid> = match ctx.is_admin || ctx.is_system {
+            true => Vec::new(),
+            false => ctx.scopes.get("Company").cloned().unwrap_or_default(),
+        };
         Ok(sqlx::query_as(
             "select u.id, lower(u.email::text) from user_role ur join app_user u on u.tenant_id = ur.tenant_id and u.id = ur.user_id \
              where ur.tenant_id = $1 and ur.role = $2 and u.is_active and u.kind = 'member' \
-             and (ur.expires_at is null or ur.expires_at > now()) order by 2",
+             and (ur.expires_at is null or ur.expires_at > now()) \
+             and (cardinality($3::uuid[]) = 0 or not exists (select 1 from user_scope s where s.tenant_id = u.tenant_id and s.user_id = u.id and s.entity = 'Company') \
+               or exists (select 1 from user_scope s where s.tenant_id = u.tenant_id and s.user_id = u.id and s.entity = 'Company' and s.value = any($3))) \
+             order by 2",
         )
-        .bind(tenant)
+        .bind(ctx.tenant)
         .bind(role)
+        .bind(&walls)
         .fetch_all(&mut **tx)
         .await?)
     }

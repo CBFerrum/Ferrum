@@ -147,8 +147,12 @@ impl Kernel {
     }
 }
 
-/// The extensions the LibreOffice route is given (lower-cased): documents, sheets, decks and plain text.
-pub const OFFICE_TYPES: [&str; 11] = ["doc", "docx", "odt", "rtf", "xls", "xlsx", "ods", "ppt", "pptx", "odp", "txt"];
+/// The extensions the LibreOffice route is given (lower-cased): documents, sheets, decks, drawings and plain text, with
+/// their templates and macro-enabled forms, and CSV (Sheets converts it), as the route took them before the list.
+pub const OFFICE_TYPES: [&str; 31] = [
+    "doc", "docx", "docm", "dot", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "txt", "xls", "xlsx", "xlsm", "xlsb", "xlt", "xltx", "ods", "ots", "fods",
+    "csv", "ppt", "pptx", "pptm", "pps", "ppsx", "pot", "potx", "odp", "otp", "odg",
+];
 
 /// The renderer's office request for `file_name`: (url, boundary, body), the file one `files` part named by its base
 /// name, kept to letters, digits, `.`, `-` and `_` so nothing can end the part's header. Refused for an extension not
@@ -220,6 +224,9 @@ mod tests {
 
     #[test]
     fn an_unknown_office_extension_is_refused() {
+        for name in ["prices.csv", "slides.pps", "drawing.odg"] {
+            assert!(office_request("http://gotenberg:3000", name, b"x").is_ok(), "what the route took before: {name}");
+        }
         for (name, ext) in [("setup.exe", "exe"), ("page.html", "html"), ("noextension", ""), ("evil.docx.exe", "exe")] {
             let refused = office_request("http://gotenberg:3000", name, b"MZ").unwrap_err();
             assert!(matches!(&refused, crate::Error::Invalid(m) if m == &format!("{ext} files cannot be converted")), "{name}: {refused:?}");

@@ -223,8 +223,25 @@ impl Kernel {
                 let c = q(&column);
                 format!("update {t} set {c} = $1::uuid where tenant_id = $2 and {c} = $3::uuid and $4 = $4")
             };
-            let moved =
-                sqlx::query(AssertSqlSafe(sql)).bind(&keep_text).bind(ctx.tenant).bind(&dup_text).bind(&column).execute(&mut *tx).await?.rows_affected();
+            // A `history` entity's own rows that moved are each a `derived` event on their trail (S9 R20).
+            let history = schema.entity(&reach.0).filter(|e| e.def.history && e.table == table).cloned();
+            let moved = if let Some(e) = history {
+                let rows: Vec<(Uuid, i32)> = sqlx::query_as(AssertSqlSafe(format!("{sql} returning id, version")))
+                    .bind(&keep_text)
+                    .bind(ctx.tenant)
+                    .bind(&dup_text)
+                    .bind(&column)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                for (row, version) in &rows {
+                    let now = if own && *row == keep { Value::Null } else { json!(keep_text) };
+                    let diff = serde_json::Map::from_iter([(column.clone(), json!([&dup_text, now]))]);
+                    audit::record(&mut tx, ctx, &e.def.name, *row, "derived", Some(*version), Value::Object(diff)).await?;
+                }
+                rows.len() as u64
+            } else {
+                sqlx::query(AssertSqlSafe(sql)).bind(&keep_text).bind(ctx.tenant).bind(&dup_text).bind(&column).execute(&mut *tx).await?.rows_affected()
+            };
             links += moved;
             if decides {
                 reach_moved += moved;
@@ -232,15 +249,85 @@ impl Kernel {
         }
         for link in schema.merge_links.iter().filter(|l| l.to == entity) {
             let sql = format!("update {t} set {c} = $1 where tenant_id = $2 and {c} = $3", t = q(&link.table), c = q(&link.column));
-            let moved = sqlx::query(AssertSqlSafe(sql)).bind(keep).bind(ctx.tenant).bind(duplicate).execute(&mut *tx).await?.rows_affected();
+            // A declared link in a `history` entity's own table: each moved row is a `derived` event, as above (S9 R20).
+            let history = schema.entities.values().find(|e| e.def.history && e.table == link.table).cloned();
+            let moved = if let Some(e) = history {
+                let rows: Vec<(Uuid, i32)> = sqlx::query_as(AssertSqlSafe(format!("{sql} returning id, version")))
+                    .bind(keep)
+                    .bind(ctx.tenant)
+                    .bind(duplicate)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                for (row, version) in &rows {
+                    let diff = serde_json::Map::from_iter([(link.column.clone(), json!([&dup_text, &keep_text]))]);
+                    audit::record(&mut tx, ctx, &e.def.name, *row, "derived", Some(*version), Value::Object(diff)).await?;
+                }
+                rows.len() as u64
+            } else {
+                sqlx::query(AssertSqlSafe(sql)).bind(keep).bind(ctx.tenant).bind(duplicate).execute(&mut *tx).await?.rows_affected()
+            };
             links += moved;
             if parties {
                 reach_moved += moved;
             }
         }
+        // The duplicate's shares move to the record that stays, keeping the wider access and the later end; shares made to
+        // a duplicate team move to the team that stays (S9-2). Each moved share changes who reaches a record, so it counts
+        // under R19 with the links: a merge carrying shares is an administrator's in person.
+        let mut shares_moved = sqlx::query(
+            "insert into record_share (tenant_id, id, entity, record_id, user_id, team_entity, team_id, access, expires_at, created_by, created_at) \
+             select tenant_id, gen_random_uuid(), entity, $1, user_id, team_entity, team_id, access, expires_at, created_by, created_at \
+             from record_share where tenant_id = $2 and entity = $3 and record_id = $4 and user_id is not null \
+             on conflict (tenant_id, entity, record_id, user_id) where user_id is not null do update set \
+               access = case when record_share.access = 'write' or excluded.access = 'write' then 'write' else 'read' end, \
+               expires_at = case when record_share.expires_at is null or excluded.expires_at is null then null \
+                                 else greatest(record_share.expires_at, excluded.expires_at) end",
+        )
+        .bind(keep)
+        .bind(ctx.tenant)
+        .bind(entity)
+        .bind(duplicate)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        // ponytail: a team share colliding with the kept record's own share of that team keeps the kept one's terms.
+        shares_moved += sqlx::query(
+            "insert into record_share (tenant_id, id, entity, record_id, user_id, team_entity, team_id, access, expires_at, created_by, created_at) \
+             select tenant_id, gen_random_uuid(), entity, $1, null, team_entity, team_id, access, expires_at, created_by, created_at \
+             from record_share where tenant_id = $2 and entity = $3 and record_id = $4 and team_id is not null on conflict do nothing",
+        )
+        .bind(keep)
+        .bind(ctx.tenant)
+        .bind(entity)
+        .bind(duplicate)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        sqlx::query("delete from record_share where tenant_id = $1 and entity = $2 and record_id = $3")
+            .bind(ctx.tenant)
+            .bind(entity)
+            .bind(duplicate)
+            .execute(&mut *tx)
+            .await?;
+        shares_moved += sqlx::query(
+            "update record_share set team_id = $1 where tenant_id = $2 and team_entity = $3 and team_id = $4 \
+                     and not exists (select 1 from record_share k where k.tenant_id = record_share.tenant_id and k.entity = record_share.entity \
+                     and k.record_id = record_share.record_id and k.team_entity = record_share.team_entity and k.team_id = $1)",
+        )
+        .bind(keep)
+        .bind(ctx.tenant)
+        .bind(entity)
+        .bind(duplicate)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        reach_moved += shares_moved;
         // Moving who reaches records is an administrator's: for anyone else the merge is taken back whole.
-        if reach_moved > 0 && !ctx.is_admin {
-            return Err(Error::Forbidden(format!("merging these moves {reach_moved} link(s) that decide who reaches records: an administrator merges them")));
+        // An administrator in person (S9 §2.4, R19): not their records key, an app screen or an agent.
+        if reach_moved > 0 && !(ctx.is_admin && ctx.in_person) {
+            return Err(Error::Forbidden(format!(
+                "merging these moves {reach_moved} link(s) or share(s) that decide who reaches records: an administrator merges them"
+            )));
         }
 
         // What hangs off the record comes along; a tag or follower both had stays once.

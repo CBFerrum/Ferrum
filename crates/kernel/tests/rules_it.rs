@@ -195,20 +195,38 @@ fn role_holders_are_active_members_with_an_unexpired_grant() {
         tx.commit().await.unwrap();
 
         let mut tx = k.db.tenant_tx(tenant).await.unwrap();
-        let holders = k.role_holders(&mut tx, tenant, "Approver").await.unwrap();
+        let holders = k.role_holders(&admin, &mut tx, "Approver").await.unwrap();
         assert_eq!(
             holders,
             vec![(amy, "amy@acme.test".to_string()), (zoe, "zoe@acme.test".to_string())],
             "active members with a grant that has not expired, by address, lower-cased; not {gone}, {lapsed} or {outside}"
         );
-        assert!(k.role_holders(&mut tx, tenant, "Nobody").await.unwrap().is_empty(), "a role no one was given");
+        assert!(k.role_holders(&admin, &mut tx, "Nobody").await.unwrap().is_empty(), "a role no one was given");
         // A role held by default (portal_default, member_default) is never a row of user_role, so it lists no one.
         sqlx::query("insert into role (tenant_id, name, portal, portal_default) values ($1, 'Visitors', true, true)")
             .bind(tenant)
             .execute(&mut *tx)
             .await
             .unwrap();
-        assert!(k.role_holders(&mut tx, tenant, "Visitors").await.unwrap().is_empty(), "held by default: no holders");
+        assert!(k.role_holders(&admin, &mut tx, "Visitors").await.unwrap().is_empty(), "held by default: no holders");
+        // Asked as someone (review M7): an outside person is refused; one kept to a legal entity hears of holders kept to
+        // none or to theirs.
+        let mut portal = admin.clone();
+        (portal.is_admin, portal.outside) = (false, true);
+        assert!(matches!(k.role_holders(&portal, &mut tx, "Approver").await, Err(Error::Forbidden(_))), "an_outside_person_is_refused");
+        let (here, there) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("insert into user_scope (tenant_id, user_id, entity, value) values ($1, $2, 'Company', $3)")
+            .bind(tenant)
+            .bind(amy)
+            .bind(there)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let mut walled = admin.clone();
+        walled.is_admin = false;
+        walled.scopes.insert("Company".into(), vec![here]);
+        let seen = k.role_holders(&walled, &mut tx, "Approver").await.unwrap();
+        assert_eq!(seen, vec![(zoe, "zoe@acme.test".to_string())], "holders_beyond_the_callers_legal_entity_are_left_out");
     });
 }
 

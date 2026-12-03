@@ -164,6 +164,17 @@ async fn scenario() {
     assert!(!contents.contains_key(&format!("files/{file}")) && !String::from_utf8_lossy(&contents["files/index.jsonl"]).contains(&file.to_string()));
     let notes: String = contents.iter().filter(|(n, _)| n.starts_with("records/Note/")).map(|(_, b)| String::from_utf8_lossy(b).to_string()).collect();
     assert!(notes.contains("a note"), "the record as before: {notes}");
+    // an_infected_file_is_not_in_an_export (S7-P1's filter): a file the scanner held back stays out, named as quarantined.
+    let attached_id: Uuid = attached["id"].as_str().unwrap().parse().unwrap();
+    let mut tx = k.db.system_tx().await.unwrap();
+    sqlx::query("update file_object set scan_status = 'infected', scan_finding = 'Test.Sig' where id = $1").bind(attached_id).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let (held, held_contents) = export(&k, &store, &admin).await;
+    assert!(!held_contents.contains_key(&format!("files/{attached_id}")), "an export");
+    assert!(held["files_left_out"].as_array().unwrap().iter().any(|f| f["why"] == json!("quarantined")), "{held}");
+    let mut tx = k.db.system_tx().await.unwrap();
+    sqlx::query("update file_object set scan_status = 'clean', scan_finding = null where id = $1").bind(attached_id).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
 
     // ── Cloud left the build: its kind is still nobody's through the platform's ways, and still left out ──
     let (bare, _) = kernel(&store, false).await;

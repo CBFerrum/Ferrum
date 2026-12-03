@@ -49,7 +49,7 @@ async fn scenario() {
     let (writer, hidden) = (Arc::new(std::sync::Mutex::new(Uuid::nil())), Uuid::now_v7());
     let mut hooks = HookRegistry::default();
     hooks.add_doc_host(PKG, Arc::new(Host { writer: writer.clone(), hidden }));
-    let k = Kernel::boot(db, catalog, hooks, KernelSettings::default(), 0).await.expect("boot");
+    let k = Kernel::boot(db, catalog, hooks, KernelSettings::default(), None).await.expect("boot");
     let tenant = k
         .create_tenant(NewTenant {
             slug: "acme".into(),

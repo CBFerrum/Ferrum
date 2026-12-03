@@ -111,8 +111,8 @@ pub(crate) fn tools(ctx: &Ctx) -> Vec<Value> {
         tool(
             "get_record",
             "Get record",
-            "One record with its child tables (and link titles).",
-            json!({"entity": entity_prop(), "id": id_prop()}),
+            "One record with its child tables (and link titles); with as_of, as it was then (history entities).",
+            json!({"entity": entity_prop(), "id": id_prop(), "as_of": {"type": "string", "description": "A date or an RFC 3339 moment"}}),
             &["entity", "id"],
             true,
             false,
@@ -671,10 +671,17 @@ async fn run_tool(k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Result<Val
                 with_count: false,
                 ..Default::default()
             };
-            let page = k.list(ctx, entity, &q).await?;
+            let page = k.view_list(ctx, entity, &q).await?;
             Ok(serde_json::to_value(page).map_err(Error::internal)?)
         }
-        "get_record" => Ok(record(k.get(ctx, arg(args, "entity")?, uuid_arg(args, "id")?, true).await?)),
+        "get_record" => match args.get("as_of").and_then(Value::as_str) {
+            // The record as it was then (S9-3), masked as the caller reads it now.
+            Some(as_of) => {
+                let at = ferrum_kernel::history::moment(ctx, as_of)?;
+                Ok(record(k.get_as_of(ctx, arg(args, "entity")?, uuid_arg(args, "id")?, at).await?))
+            }
+            None => Ok(record(k.view(ctx, arg(args, "entity")?, uuid_arg(args, "id")?, true).await?)),
+        },
         "preview_record" => Ok(record(k.preview(ctx, arg(args, "entity")?, object_arg(args, "data")?).await?)),
         // Every write is the record operation's capability through the gate, under the agent's key: the screen's and the
         // agent's change meet in one operation and one receipt store.

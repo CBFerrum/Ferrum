@@ -105,7 +105,7 @@ impl ferrum_kernel::files::FileStore for StorageFiles {
     }
     async fn copy(&self, from: &str, to: &str) -> Result<()> {
         // On the store's side: the bytes never pass through the server.
-        self.1.op.copy(from, to).await.map_err(|e| Error::Unavailable(format!("storage: {e}")))
+        self.1.op.copy(from, to).await.map(drop).map_err(|e| Error::Unavailable(format!("storage: {e}")))
     }
     async fn writer(&self, key: &str) -> Result<Box<dyn ferrum_kernel::files::ObjectWriter + '_>> {
         // In parts of the store's own size, as uploads in parts are joined (crate::objects).

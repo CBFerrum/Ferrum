@@ -491,7 +491,9 @@ async fn ui_current(st: &crate::state::AppState, ctx: &Ctx, headers: &HeaderMap)
         return Ok(());
     }
     let Some(installed) = st.apps.shell_apps(ctx.tenant).await?.into_iter().find(|a| a.id == app) else { return Ok(()) };
-    if st.shell.dev_ui(ctx.tenant, app).is_some() || installed.version == have {
+    // Only an OLDER page is refused: one newer than this replica's (a rolling deploy) or not a version number passes.
+    let older = matches!((semver::Version::parse(have), semver::Version::parse(&installed.version)), (Ok(h), Ok(n)) if h < n);
+    if st.shell.dev_ui(ctx.tenant, app).is_some() || !older {
         return Ok(());
     }
     Err(ApiError(Error::Refused {
@@ -583,6 +585,8 @@ impl FromRequestParts<AppContext> for Auth {
             }
             ctx.perms = Arc::new(ctx.perms.limited_to(&grants, &BTreeSet::new(), &ctx.schema));
             ctx.is_admin = false;
+            // A records key is a program with a narrowed credential, never the person in person (S9 R12, R19).
+            ctx.in_person = false;
         }
         // Support access is seen by the customer, request by request (crates/kernel/src/support.rs).
         if ctx.email.ends_with(ferrum_kernel::support::SUPPORT_DOMAIN) {
@@ -638,6 +642,8 @@ async fn screen_ctx(st: &crate::state::AppState, mut ctx: Ctx, app: &HeaderValue
     };
     ctx.perms = Arc::new(ctx.perms.limited_to(&entities, &own_entities, &ctx.schema));
     ctx.is_admin = false;
+    // An app's screen acts within its declaration, not with the person's whole rights (S9 R12, R19).
+    ctx.in_person = false;
     Ok(ctx)
 }
 

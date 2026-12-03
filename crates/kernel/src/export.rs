@@ -374,6 +374,13 @@ const TABLES: &[(&str, &str, &str)] = &[
     ("config/roles", "role", "select to_jsonb(t) - 'tenant_id' from role t where tenant_id = $1 order by name"),
     ("config/role-members", "user_role", "select to_jsonb(t) - 'tenant_id' from user_role t where tenant_id = $1 order by user_id, role"),
     ("config/record-scopes", "user_scope", "select to_jsonb(t) - 'tenant_id' from user_scope t where tenant_id = $1 order by user_id, entity, value"),
+    // Reporting lines (S9-1): whom each person reports to, and the changes waiting.
+    (
+        "config/reporting-lines",
+        "app_user",
+        "select jsonb_build_object('id', id, 'manager', manager_id, 'source', manager_source) from app_user where tenant_id = $1 and manager_id is not null order by id",
+    ),
+    ("config/reporting-line-changes", "manager_change", "select to_jsonb(t) - 'tenant_id' from manager_change t where tenant_id = $1 order by user_id"),
     ("config/permissions", "role_permission", "select to_jsonb(t) - 'tenant_id' from role_permission t where tenant_id = $1 order by role, entity"),
     ("config/customizations", "meta_overlay", "select to_jsonb(t) - 'tenant_id' from meta_overlay t where tenant_id = $1 order by seq"),
     ("config/automations", "automation", "select to_jsonb(t) - 'tenant_id' from automation t where tenant_id = $1 order by id"),
@@ -386,6 +393,7 @@ const TABLES: &[(&str, &str, &str)] = &[
     ("collaboration/comments", "record_comment", "select to_jsonb(t) - 'tenant_id' from record_comment t where tenant_id = $1"),
     ("collaboration/tags", "record_tag", "select to_jsonb(t) - 'tenant_id' from record_tag t where tenant_id = $1"),
     ("collaboration/assignments", "record_assignment", "select to_jsonb(t) - 'tenant_id' from record_assignment t where tenant_id = $1"),
+    ("collaboration/shares", "record_share", "select to_jsonb(t) - 'tenant_id' from record_share t where tenant_id = $1"),
     ("collaboration/followers", "record_follower", "select to_jsonb(t) - 'tenant_id' from record_follower t where tenant_id = $1"),
     ("compliance/legal-holds", "legal_hold", "select to_jsonb(t) - 'tenant_id' from legal_hold t where tenant_id = $1"),
 ];

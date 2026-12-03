@@ -132,6 +132,10 @@ impl Kernel {
         key: &str,
         digest: &str,
     ) -> Result<(Value, bool)> {
+        // An outside query keeps no receipt: the gate answers it afresh each time (N3).
+        if let Some(answer) = self.outside_from_screen(ctx, entity, Some(id), action, &params).await? {
+            return Ok((answer, false));
+        }
         let def = action_def(ctx, entity, action);
         // Refused before the key is claimed, and the action given only what it declares (API-0 part B).
         let params = match def {

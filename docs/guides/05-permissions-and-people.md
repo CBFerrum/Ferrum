@@ -241,6 +241,11 @@ Outside people hold the app's pages to the same accessibility and words as membe
 | One thing, one record, for whoever holds a link | a signed action link: `Kernel::issue_link(ctx, tx, entity, id, &LinkSpec { actions, show, params, expires_at, uses, recipient, .. })` in the app's transaction; `Kernel::revoke_action_links(tx, ctx, entity, record, Some(action) or None)` | [docs/api.md](../api.md), *Signed action links* |
 | A page anyone with a link opens | `shell.public` below one of the app's routes; no bar, no person, no referrer, kept out of search engines | [docs/plugins.md](../plugins.md), *Public pages* |
 | A published list | a workspace's `publish_list` customization | [docs/api.md](../api.md), *Customization* |
+| One record, with a member or a team (`shareable: true` on the entity) | `ferrum.share` / `ferrum.unshare`, by someone whose own rules let them change the record, in person | `crates/kernel/src/share.rs` |
+
+A share is checked against the giver's rights when it is made, and then extends reach to the record only: fields and
+actions stay the grantee's own. At use, the grantee's own role decides which fields they see and may write and what they
+may do, whatever the giver could.
 
 ## Approvals and second-person rules
 

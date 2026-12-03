@@ -31,6 +31,7 @@ pub mod operator;
 pub mod origins;
 pub mod plugins;
 pub mod prefs;
+pub mod reporting;
 pub mod scim;
 pub mod search;
 pub mod secrets;

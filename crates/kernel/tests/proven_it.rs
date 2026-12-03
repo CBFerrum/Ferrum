@@ -30,6 +30,8 @@ async fn portal_code(kit: &Kit, ws: &Workspace, email: &str) -> String {
     let me = ws.user(email, &[]).await;
     ws.k.set_user_kind(&ws.admin, me.user, "portal").await.unwrap();
     ws.k.send_sign_in_code(&ws.slug, email).await.unwrap();
+    // The mail is queued with the code; the outbox delivers it.
+    ws.drain().await;
     let mail = kit.mail().into_iter().rev().find(|m| m.to == email).expect("the code's mail");
     mail.subject.chars().take(6).collect()
 }
@@ -120,6 +122,13 @@ fn a_verified_message_code_proves_an_email_never_a_phone() {
         tx.commit().await.unwrap();
         assert!(said, "the number's code was right");
         assert_eq!(rows, 1, "a_verified_message_code_proves_an_email_never_a_phone: never a number");
+        // A code for a person with an address typed beside it may have gone in the app: it proves no address.
+        let code = message_code(&ws, "kim@proof-message.test").await;
+        let mut tx = ws.k.db.tenant_tx(ws.tenant).await.unwrap();
+        let to = Recipient { user: Some(ws.admin.user), email: Some("kim@proof-message.test".into()), ..Default::default() };
+        assert!(ws.k.verify_code(&mut tx, &ws.admin, "confirm", &to, &code).await.unwrap(), "the person's code was right");
+        tx.commit().await.unwrap();
+        assert!(!proven(&ws, "kim@proof-message.test").await, "a_code_to_a_person_proves_no_typed_address");
     });
 }
 

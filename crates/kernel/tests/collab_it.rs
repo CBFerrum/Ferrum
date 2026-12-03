@@ -397,6 +397,21 @@ async fn scenario() {
     assert_eq!(ATTACHED.lock().unwrap().len(), 1, "the PDF with the first");
     SENT.lock().unwrap().clear();
     ATTACHED.lock().unwrap().clear();
+    // an_infected_file_is_not_in_an_outbox_attachment (S7-P1's filter): a file the scanner held back after the mail was
+    // queued does not go out with it.
+    let mut tx = k.db.system_tx().await.unwrap();
+    sqlx::query("update file_object set scan_status = 'infected', scan_finding = 'Test.Sig' where id = $1").bind(pdf_id).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    k.email_record(&bea_ctx, "Customer", &doc, "buyer@globex.test", "Held back", "<p>hi</p>", &[pdf_id]).await.unwrap();
+    drain(&k).await;
+    assert!(ATTACHED.lock().unwrap().is_empty(), "an outbox attachment");
+    assert!(SENT.lock().unwrap().iter().all(|m| m.1 != "Held back"), "not sent without it either");
+    let mut tx = k.db.system_tx().await.unwrap();
+    // The mail that could not go is dropped, so no later retry of it lands in this scenario.
+    sqlx::query("delete from outbox where processed_at is null and last_error is not null").execute(&mut *tx).await.unwrap();
+    sqlx::query("update file_object set scan_status = 'clean', scan_finding = null where id = $1").bind(pdf_id).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    SENT.lock().unwrap().clear();
     let note = k.store_file(&rita_ctx, Some(("Customer", cid)), "note.txt", "text/plain", b"seen").await.unwrap();
     let note_id: Uuid = note["id"].as_str().unwrap().parse().unwrap();
     assert!(matches!(k.remove_file(&rita_ctx, note_id).await, Err(Error::Forbidden(_))));

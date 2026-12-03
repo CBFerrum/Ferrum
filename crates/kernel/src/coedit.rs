@@ -648,6 +648,8 @@ mod tests {
         let md = markdown(&doc);
         assert!(!md.contains('<') && md.contains("\\lt script\\gt "), "no tag a Markdown reader passes through: {md}");
         assert!(!word_body(&doc).contains("<script"), "Word holds it as text");
+        let md = markdown(&equations("|x|", 6.0));
+        assert!(!md.contains('|') && md.contains("\\vert x\\vert "), "a_bar_does_not_end_a_table_cell: {md}");
     }
 
     #[test]

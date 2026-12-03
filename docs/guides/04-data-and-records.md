@@ -344,6 +344,11 @@ kind (`--write` keeps the kinds given and writes `unclassified` for a new one, w
 write is a decision someone signs: prefer the kernel's calls, and when you write one, say in the pull request what
 it is and why the pipeline is not the place.
 
+An entity with `history: true` keeps every change of its record row from the moment history is turned on, engine
+writes, backfills and merges included (`GET /api/v1/{entity}/{id}?as_of=`), so `scripts/mutation_paths.py` fails any
+direct write to its table. Not kept: its lines, its secret fields, and the view and vote counters a published list
+moves (`count_views`, `votes`), which change without a version; "as of" leaves those out.
+
 What holds on every path, direct or not: row-level security keeps workspaces apart; a record under a legal hold is
 not deleted by any statement (the `ferrum_held` guard); actions are audited before their handlers run.
 

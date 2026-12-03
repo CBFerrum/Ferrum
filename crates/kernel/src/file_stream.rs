@@ -62,7 +62,9 @@ impl Kernel {
             None => {
                 // The same open file, read twice: a clone shares its offset, so the store pass starts again from 0.
                 let scan_file = file.try_clone().await.map_err(Error::internal)?;
-                let hash = std::sync::Arc::new(std::sync::Mutex::new(Sha256::new()));
+                // The digest and how many bytes it took: a scanner that reads nothing (none configured, a file past its
+                // limit) or stops early compares nothing, and the file takes the state an upload of it would take.
+                let hash = std::sync::Arc::new(std::sync::Mutex::new((Sha256::new(), 0u64)));
                 let h = hash.clone();
                 let pieces = futures::stream::unfold(Some(scan_file), move |f| {
                     let h = h.clone();
@@ -72,7 +74,10 @@ impl Kernel {
                         match (&mut f).take(PIECE).read_to_end(&mut buf).await {
                             Ok(0) => None,
                             Ok(_) => {
-                                h.lock().unwrap_or_else(|p| p.into_inner()).update(&buf);
+                                let mut h = h.lock().unwrap_or_else(|p| p.into_inner());
+                                h.0.update(&buf);
+                                h.1 += buf.len() as u64;
+                                drop(h);
                                 Some((Ok(buf), Some(f)))
                             }
                             Err(e) => Some((Err(Error::internal(e)), None)),
@@ -80,8 +85,8 @@ impl Kernel {
                     }
                 });
                 let status = self.scan_stream(ctx, file_name, size, Box::pin(pieces)).await?.to_string();
-                let digest = std::mem::take(&mut *hash.lock().unwrap_or_else(|p| p.into_inner())).finalize().to_vec();
-                (status, Some(digest))
+                let (digest, read) = std::mem::take(&mut *hash.lock().unwrap_or_else(|p| p.into_inner()));
+                (status, (read == size).then(|| digest.finalize().to_vec()))
             }
         };
         file.seek(std::io::SeekFrom::Start(0)).await.map_err(Error::internal)?;

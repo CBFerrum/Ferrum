@@ -32,7 +32,8 @@ fn work(input: &[u8], args: &Value) -> Result<Vec<u8>, String> {
         }
         Some("flood") => Ok(vec![b'x'; 1 << 20]),
         Some("panic") => panic!("a parser's bug"),
-        // Where it runs: its working directory, whether that was empty and private, and how many variables it was given.
+        // Where it runs: its working directory, whether that was empty and private, and how many variables it was given
+        // (macOS's CoreFoundation sets its own text encoding in the process as it starts: not given).
         Some("where") => {
             let dir = std::env::current_dir().map_err(|e| e.to_string())?;
             let empty = std::fs::read_dir(&dir).map_err(|e| e.to_string())?.next().is_none();
@@ -40,7 +41,10 @@ fn work(input: &[u8], args: &Value) -> Result<Vec<u8>, String> {
             let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&dir).map_err(|e| e.to_string())?.permissions()) & 0o777;
             #[cfg(not(unix))]
             let mode = 0o700;
-            Ok(serde_json::to_vec(&json!({"dir": dir, "empty": empty, "mode": mode, "vars": std::env::vars_os().count()})).unwrap())
+            Ok(serde_json::to_vec(
+                &json!({"dir": dir, "empty": empty, "mode": mode, "vars": std::env::vars_os().filter(|(k, _)| k != "__CF_USER_TEXT_ENCODING").count()}),
+            )
+            .unwrap())
         }
         // Starts a process of its own (marked by its argument), then outlives its wall time.
         Some("fork") => {
@@ -252,14 +256,14 @@ async fn scenario() {
     // ── keep_file_from_counts_quota_and_hashes ──
     let path = std::env::temp_dir().join(format!("ferrum-keep-{}", Uuid::now_v7()));
     tokio::fs::write(&path, &data).await.unwrap();
-    let kept = k.keep_file_from(&admin, None, "derived.bin", "application/octet-stream", &path, Some("clean")).await.unwrap();
+    let kept = k.keep_file_from(&admin, None, "derived.bin", "application/octet-stream", &path, None).await.unwrap();
     assert_eq!(kept["sha256"], json!(hex::encode(Sha256::digest(&data))), "hashed as it was written");
     assert_eq!(kept["size"], json!(data.len()));
     let kept_id: Uuid = kept["id"].as_str().unwrap().parse().unwrap();
     assert_eq!(k.read_file(&admin, kept_id).await.unwrap().2, data, "stored whole");
     assert!(
-        k.keep_file_from(&admin, None, "x.bin", "application/octet-stream", &path, Some("infected")).await.is_err(),
-        "a derived file is clean or unscanned"
+        matches!(k.keep_file_from(&admin, None, "x.bin", "application/octet-stream", &path, Some(id)).await, Err(Error::Refused { code: "quarantined", .. })),
+        "a file made from a held-back file takes its state: refused"
     );
     let mut tx = k.db.system_tx().await.unwrap();
     sqlx::query("update tenant set quotas = jsonb_build_object('storage_bytes', 1000) where id = $1").bind(tenant).execute(&mut *tx).await.unwrap();

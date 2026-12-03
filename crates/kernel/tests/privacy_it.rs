@@ -177,8 +177,8 @@ fn a_request_reaches_what_a_person_left() {
 /// approval's receipt keeps it.
 const TILLS: &str = "package: tills\nversion: 0.1.0\ndepends: [core]\npersonal_data:\n  - {entity: Till, match: email, erase: [holder, pin]}\n\
 roles:\n  - name: Manager\n    permissions:\n      - {entity: Till, read: true, write: true, create: true}\n";
-const TILL: &str = "- name: Till\n  label: Till\n  kind: master\n  fields:\n    - {name: holder, type: data}\n    - {name: email, type: email}\n    - {name: pin, type: secret}\n\
-  actions:\n    - {name: approve, label: Approve, permission: write, contract: {completion: The till is approved}}\n";
+const TILL: &str = "name: Till\nlabel: Till\nkind: master\nfields:\n  - {name: holder, type: data}\n  - {name: email, type: email}\n  - {name: pin, type: secret}\n\
+  actions:\n  - {name: approve, label: Approve, permission: write, contract: {completion: The till is approved}}\n";
 
 struct Tills;
 
@@ -259,10 +259,24 @@ fn a_receipt_of_the_erased_person_keeps_no_result() {
         assert_eq!(done.result["approved_by"], json!("ann@acme.test"), "the receipt keeps the approver's address");
         k.erase_personal_data(&ws.admin, "ann@acme.test", "Article 17 request").await.expect("erased");
         assert_eq!(receipt(k, ws.tenant, "approve-1").await, json!({"erased": true}), "the address is gone from the receipt");
-        // The key and digest stay: a repeat under it still answers once, with the blank result.
+        // The key and digest stay: a repeat under it still answers once, and nothing of the person (another caller is
+        // shown nothing of what someone else did, as every repeat).
         let again = k.invoke(&ws.admin, approve(till, "approve-1")).await.expect("a repeat");
         assert!(again.repeated, "{again:?}");
-        assert_eq!(again.result, json!({"erased": true}));
+        assert!(!again.result.to_string().contains("ann@acme.test"), "{again:?}");
+        // A restore from before the erasure brings the receipt back; the journal's replay blanks it again (review M8).
+        let mut tx = k.db.system_tx().await.unwrap();
+        sqlx::query("update logic_effect set result = '{\"approved_by\": \"ann@acme.test\"}' where tenant_id = $1 and effect_key = 'approve-1'")
+            .bind(ws.tenant)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let key = format!("{JOURNAL_PREFIX}{}/replay.json", ws.tenant);
+        let entry = json!({"tenant": ws.tenant, "erasure": {"account": approver.user, "records": [], "reason": "Article 17 request"}});
+        kit.files.put(&key, &serde_json::to_vec(&entry).unwrap()).await.unwrap();
+        k.reapply_erasure(&key).await.expect("replayed");
+        assert_eq!(receipt(k, ws.tenant, "approve-1").await, json!({"erased": true}), "a_replayed_erasure_blanks_the_receipt_again");
     });
 }
 

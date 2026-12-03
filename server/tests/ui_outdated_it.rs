@@ -143,6 +143,9 @@ fn a_write_from_an_older_interface_is_refused_ui_outdated() {
         let current = format!("crm@{}", w.crm);
         let (status, body) = send(&w.r, Method::POST, WRITE, Cred::Cookie(&w.cookie), Some(&current)).await;
         assert_ne!(status, StatusCode::CONFLICT, "the installed release writes: {body}");
+        // A page newer than this replica's release (a rolling deploy) is not refused (review L10).
+        let (status, body) = send(&w.r, Method::POST, WRITE, Cred::Cookie(&w.cookie), Some("crm@999.0.0")).await;
+        assert_ne!(status, StatusCode::CONFLICT, "a_newer_page_is_not_refused: {body}");
     });
 }
 

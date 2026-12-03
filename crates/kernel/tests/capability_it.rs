@@ -527,10 +527,18 @@ async fn scenario() {
     // ── N3: an_outside_answer_holds_no_connection, in_a_callers_transaction_it_answers_in_place ──
     let safes = count(&k, &clerk, "select count(*) from e_safe").await;
     outside.in_use.lock().unwrap().clear();
+    // What the pool lends before the call (a listener of the kernel's own may hold one): the call adds none while it waits.
+    let lent = k.db.pool.size() - k.db.pool.num_idle() as u32;
     let got = k.invoke(&clerk, Invocation::new("stockcap.safe.forecast", json!({"params": {}}))).await.expect("an_outside_answer_holds_no_connection");
     assert_eq!(got.result, json!({"forecast": safes + 1}), "an_outside_answer_holds_no_connection: the outside answer is the result");
     let seen = outside.in_use.lock().unwrap().clone();
-    assert!(!seen.is_empty() && seen.iter().all(|n| *n == 0), "an_outside_answer_holds_no_connection: no connection held while it waits, {seen:?}");
+    assert!(
+        !seen.is_empty() && seen.iter().all(|n| *n <= lent),
+        "an_outside_answer_holds_no_connection: no connection held while it waits, {seen:?} (lent before {lent})"
+    );
+    // A screen's run without a key is answered the same way, never with the hook's prepared read (N3, review 5).
+    let (screen, _) = k.run_collection(&clerk, "Safe", "forecast", json!({}), None).await.expect("a_screen_run_gets_the_outside_answer");
+    assert_eq!(screen, json!({"forecast": safes + 1}), "a_screen_run_gets_the_outside_answer");
     let mut tx = k.db.tenant_tx(clerk.tenant).await.unwrap();
     let in_place = k.invoke_tx(&clerk, &mut tx, &Invocation::new("stockcap.safe.forecast", json!({"params": {}}))).await;
     tx.commit().await.unwrap();

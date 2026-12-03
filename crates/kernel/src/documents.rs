@@ -254,7 +254,8 @@ async fn record_vars(
     // As the workspace holds it, within the caller's zone (crate::zones, level 2).
     let sys = Ctx::system_for(ctx);
     let view = if reader == Reader::Person { ctx } else { &sys };
-    let mut doc = k.get_tx(view, tx, &def.entity, id, false).await?;
+    // Printed as the person: what they see (S9 §2.4: the rules, the line's `read`, shares).
+    let mut doc = k.view_tx(view, tx, &def.entity, id, false).await?;
     k.add_titles(view, tx, &ent, std::slice::from_mut(&mut doc)).await?;
     if reader == Reader::Outside {
         crate::messages::without_secrets(&ctx.schema, &ent, &mut doc);
@@ -2270,7 +2271,7 @@ impl Kernel {
         }
         let (mut may_print, mut refusal, mut record_head) = (true, None::<String>, None::<String>);
         if let Some(id) = record {
-            let doc = Value::Object(self.get_tx(ctx, &mut tx, entity, id, false).await?);
+            let doc = Value::Object(self.view_tx(ctx, &mut tx, entity, id, false).await?);
             if let Err(why) = may_print_status(&ent, &doc, &settings) {
                 (may_print, refusal) = (false, Some(why));
             }
@@ -2351,7 +2352,7 @@ impl Kernel {
             tx.commit().await?;
             return self.render_document(ctx, &def.key, id, ask.language.as_deref(), ask.pdf).await;
         }
-        let doc = Value::Object(self.get_tx(ctx, &mut tx, entity, id, false).await?);
+        let doc = Value::Object(self.view_tx(ctx, &mut tx, entity, id, false).await?);
         let settings = print_settings(self, &mut tx, ctx).await?;
         may_print_status(&ent, &doc, &settings).map_err(Error::Forbidden)?;
         let p = render_page(self, &mut tx, ctx, &def, Some(id), ask, How { reader: Reader::Person, design: false, design_all: false }).await?;

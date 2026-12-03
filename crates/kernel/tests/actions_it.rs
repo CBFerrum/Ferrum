@@ -104,7 +104,10 @@ async fn scenario() {
     let url = std::env::var("FERRUM_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_test".into());
     let db = Db::connect(DbConfig { url, max_connections: 10, ..Default::default() }).await.expect("connect");
     sqlx::raw_sql("drop schema if exists public cascade; drop schema if exists vault cascade; create schema public;").execute(&db.pool).await.expect("reset");
-    let k = Kernel::boot(db, catalog(), HookRegistry::default(), KernelSettings::default(), None).await.expect("boot");
+    // `shop` is app shopapp's: its own context may write a versioned engine write (N4).
+    let mut hooks = HookRegistry::default();
+    hooks.own("shopapp", &["shop".to_string()]);
+    let k = Kernel::boot(db, catalog(), hooks, KernelSettings::default(), None).await.expect("boot");
     let w = workspace(&k, "acme").await;
     faults(&w).await;
     refused_in_words(&w).await;
@@ -126,7 +129,7 @@ async fn engine_versions(k: &Arc<Kernel>, w: &W) {
     k.update(&admin, "Shop", shop, obj(json!({"name": "Versioned 3"})), None).await.unwrap();
     assert_eq!(w.get("Shop", shop).await["version"], json!(3));
     let system = Ctx::system(w.tenant, admin.schema.clone());
-    let rows = |w: &W| {
+    let rows = || {
         let shop = shop.to_string();
         async move {
             let (outbox, audit) = (
@@ -136,7 +139,7 @@ async fn engine_versions(k: &Arc<Kernel>, w: &W) {
             (w.count(&outbox).await, w.count(&audit).await)
         }
     };
-    let before = rows(w).await;
+    let before = rows().await;
     let write = |values: Value, ctx: Ctx| {
         let k = k.clone();
         async move {
@@ -150,7 +153,7 @@ async fn engine_versions(k: &Arc<Kernel>, w: &W) {
     assert_eq!(write(json!({"status": "paid"}), system.clone()).await.unwrap(), 4, "a_versioned_engine_write_raises_the_version_once");
     let now = w.get("Shop", shop).await;
     assert_eq!((now["version"].clone(), now["status"].clone()), (json!(4), json!("paid")), "a_versioned_engine_write_raises_the_version_once");
-    assert_eq!(rows(w).await, before, "a_versioned_engine_write_raises_the_version_once: no event, no audit line");
+    assert_eq!(rows().await, before, "a_versioned_engine_write_raises_the_version_once: no event, no audit line");
     // a_versioned_engine_write_writes_nothing_when_nothing_differs
     assert_eq!(write(json!({"status": "paid"}), system.clone()).await.unwrap(), 4, "a_versioned_engine_write_writes_nothing_when_nothing_differs");
     assert_eq!(w.get("Shop", shop).await["version"], json!(4), "a_versioned_engine_write_writes_nothing_when_nothing_differs");
@@ -163,6 +166,8 @@ async fn engine_versions(k: &Arc<Kernel>, w: &W) {
         assert!(e.to_string().contains("Shop: a versioned engine write is its own app's"), "another_apps_context_is_refused: {e}");
     }
     assert!(write(json!({"status": "x"}), Ctx::system(w.tenant, admin.schema.clone())).await.is_ok());
+    let own = write(json!({"status": "own"}), Ctx { app: Some("shopapp".into()), ..admin.clone() }).await;
+    assert!(own.is_ok(), "the_owning_apps_context_writes: {own:?}");
     let missing = {
         let mut tx = k.db.tenant_tx(w.tenant).await.unwrap();
         k.set_values_versioned_tx(&system, &mut tx, "Shop", Uuid::now_v7(), obj(json!({"status": "x"}))).await

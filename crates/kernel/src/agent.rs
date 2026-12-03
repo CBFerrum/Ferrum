@@ -2236,6 +2236,8 @@ fn as_agent(ctx: &Ctx, a: &Row, ws: &Settings) -> Result<Ctx> {
     Ok(Ctx {
         perms: Arc::new(ctx.perms.limited_to(&grants.entities, &BTreeSet::new(), &ctx.schema)),
         is_admin: false,
+        // An agent is never its owner in person (S9 R12, R19).
+        in_person: false,
         admin_since: None,
         // Never the system, an app or a key's write, whatever context it was built from (AG-1-2-fix 8).
         is_system: false,

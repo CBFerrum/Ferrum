@@ -5,7 +5,7 @@
 //! if they were given them, or lost them. Nothing is changed by asking.
 
 use crate::Kernel;
-use crate::ctx::{Access, Action, Ctx, PermSet, row_scope};
+use crate::ctx::{Access, Action, Ctx, PermSet, Reach, edit_scope, export_scope, row_scope, view_scope};
 use crate::error::{Error, Result};
 use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
@@ -61,7 +61,14 @@ impl Kernel {
             })
             .collect();
         let verb = action.verb();
-        let scope = match row_scope(&who, &ent, action) {
+        // The scope requests build for this verb (S9 §2.4): the line and shares count where they count.
+        let built = match action {
+            Action::Read => view_scope(&who, &ent, true),
+            Action::Write => edit_scope(&who, &ent),
+            Action::Export => export_scope(&who, &ent),
+            _ => row_scope(&who, &ent, action),
+        };
+        let scope = match built {
             Ok(scope) => scope,
             Err(_) => {
                 let reason = format!("none of their roles allows them to {verb} {entity}");
@@ -79,22 +86,46 @@ impl Kernel {
             let system = Ctx::system(ctx.tenant, ctx.schema.clone());
             let doc = self.get(&system, entity, id, false).await?;
             let mut tx = self.db.tenant_tx(ctx.tenant).await?;
-            // Which rule reached it, and through which path (BD-02), looked up as requests do.
-            let by = if scope.grants.is_empty() {
-                if scope.matches(&doc) { Some(None) } else { None }
-            } else {
-                scope.reached_by(&mut tx, ctx.tenant, &doc).await?.map(Some)
+            // Which rule reached it, and through which path (BD-02), the line or a share (S9), looked up as requests do.
+            let mut by = scope.reached_by(&mut tx, ctx.tenant, &doc).await?;
+            let below = match by {
+                Some(Reach::Below(_)) => {
+                    let owner = doc.get("created_by").and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok());
+                    sqlx::query_as::<_, (String, i32)>(
+                        "select coalesce(nullif(u.full_name, ''), u.email::text), b.depth from person_below b join app_user u \
+                         on u.tenant_id = b.tenant_id and u.id = b.user_id where b.tenant_id = $1 and b.manager_id = $2 and b.user_id = $3",
+                    )
+                    .bind(ctx.tenant)
+                    .bind(who.user)
+                    .bind(owner)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                }
+                _ => None,
             };
             tx.commit().await?;
+            if scope.grants.is_empty() && !scope.matches(&doc) {
+                by = None;
+            }
             let reached = by.is_some();
-            let via = by.flatten().and_then(|i| scope.grants[i].via.as_ref()).map(|v| v.path.clone());
+            let rule = match by {
+                Some(Reach::Rule(i) | Reach::Below(i)) => scope.grants.get(i),
+                _ => None,
+            };
+            let via = rule.and_then(|g| g.via.as_ref()).map(|v| v.path.clone());
             answer["allowed"] = json!(reached);
-            answer["reason"] = json!(match (&via, reached) {
-                (Some(path), _) => format!("a rule of theirs reaches this {entity} through {path}, which leads to their email"),
-                (None, true) => format!("a rule of theirs reaches this {entity}"),
-                (None, false) => format!("their rules reach other records of {entity}, not this one"),
+            answer["reason"] = json!(match (by, &via) {
+                (Some(Reach::Below(_)), _) => match &below {
+                    Some((owner, depth)) =>
+                        format!("a rule of theirs reaches this {entity} through the reporting line: it is {owner}'s, who reports to them ({depth} levels down)"),
+                    None => format!("a rule of theirs reaches this {entity} through the reporting line"),
+                },
+                (Some(Reach::Shared), _) => "it was shared with them (or with a team of theirs): see its shares".to_string(),
+                (Some(_), Some(path)) => format!("a rule of theirs reaches this {entity} through {path}, which leads to their email"),
+                (Some(_), None) => format!("a rule of theirs reaches this {entity}"),
+                (None, _) => format!("their rules reach other records of {entity}, not this one"),
             });
-            answer["record"] = json!({"id": id, "reached": reached, "via": via});
+            answer["record"] = json!({"id": id, "reached": reached, "via": via, "by": by});
         }
         Ok(answer)
     }
