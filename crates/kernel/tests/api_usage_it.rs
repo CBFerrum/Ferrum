@@ -3,7 +3,7 @@
 //! notices. Against a real PostgreSQL (`FERRUM_TEST_DATABASE_URL`; the kit empties it).
 
 use ferrum_kernel::api::Narrowing;
-use ferrum_kernel::api_usage::{Call, KeyKind, REDACTED};
+use ferrum_kernel::api_usage::{Call, KeyKind, REDACTED, redact_input};
 use ferrum_kernel::{Ctx, HookRegistry, Made};
 use ferrum_meta::{MetaError, Package};
 use ferrum_testkit::{App, Kit, database, run};
@@ -18,6 +18,7 @@ const TAB: &str = r#"
   kind: master
   fields:
     - {name: qty, label: Qty, type: int}
+    - {name: lines, label: Lines, type: table, of: TabLine}
   actions:
     - name: look
       label: Look
@@ -33,15 +34,26 @@ const TAB: &str = r#"
       label: Pay
       permission: write
       params: [{name: card, label: Card, type: data, secret: true}, {name: note, label: Note, type: data}]
+- name: TabLine
+  label: Tab Line
+  kind: child
+  fields:
+    - {name: item, label: Item, type: data}
+    - {name: code, label: Code, type: secret}
 "#;
+/// Another app's overlay on Tab: an action with a secret parameter and a secret field (review N2).
+const TIPS: &str = "package: tips\nversion: 0.1.0\ndepends: [till]\nfield_prefix: tips_\noverlays:\n  - entity: Tab\n    ops:\n      - {op: add_action, action: {name: tip, label: Tip, permission: write, params: [{name: pin, label: PIN, type: data, secret: true}, {name: amount, label: Amount, type: int}]}}\n      - {op: add_field, field: {name: tips_code, label: Code, type: secret}}\n";
 
 fn load(files: &[(&str, &str)]) -> Result<Vec<Package>, MetaError> {
     let files: BTreeMap<String, String> = files.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     Ok(vec![ferrum_meta::catalog::load_package_files(&files)?])
 }
 
-fn apps() -> [App; 1] {
-    [App { id: "till", packages: || load(&[("package.yaml", TILL), ("entities/tab.yaml", TAB)]), register: |_: &mut HookRegistry| {}, reports: Vec::new }]
+fn apps() -> [App; 2] {
+    [
+        App { id: "till", packages: || load(&[("package.yaml", TILL), ("entities/tab.yaml", TAB)]), register: |_: &mut HookRegistry| {}, reports: Vec::new },
+        App { id: "tips", packages: || load(&[("package.yaml", TIPS)]), register: |_: &mut HookRegistry| {}, reports: Vec::new },
+    ]
 }
 
 fn screen(ctx: &Ctx) -> Ctx {
@@ -180,7 +192,7 @@ fn recording_keeps_no_token_handle_or_answer_once_value_and_lasts_a_day() {
         tx.commit().await.unwrap();
         // Guard: `redact_input` in note_call: the secret param, any token; `kept_output`: no handle, no answer-once value.
         assert_eq!(kept_in["params"]["card"], json!(REDACTED), "a secret parameter kept: {kept_in}");
-        assert_eq!(kept_in["params"]["nested"]["access_token"], json!(REDACTED), "{kept_in}");
+        assert_eq!(kept_in["params"]["nested"], json!(REDACTED), "an undeclared parameter kept: {kept_in}");
         assert_eq!(kept_in["params"]["note"], json!("kept"));
         assert!(kept_out.get("handle").is_none() && kept_out.get("answered_once").is_none(), "a handle or an answer-once value kept: {kept_out}");
         // Guard: readable only by whoever may manage the key (`manages_key`).
@@ -255,5 +267,36 @@ fn a_deprecated_operation_answers_sunset_and_tells_the_owner_once() {
         assert_eq!(told().await, 1, "told again before the sunset's last 14 days");
         let o = k.api_overview(&ws.admin).await.unwrap();
         assert_eq!(o["deprecated"][0]["calls"].as_i64(), Some(4), "{o}");
+    });
+}
+
+/// Review N2: what is recorded is redacted by the declaration: an overlay's secret parameter, a secret field an overlay
+/// adds, a secret field in a table's rows, anything undeclared; a platform operation keeps a marker; a body that maps to
+/// no declaration is not recorded.
+#[test]
+fn recording_redacts_by_the_declaration_overlays_rows_and_platform_operations() {
+    run(async {
+        let kit = Kit::boot(&database("FERRUM_TEST_DATABASE_URL"), &apps()).await;
+        let ws = kit.workspace("declared", &["till", "tips"], Value::Null).await;
+        let s = &ws.admin.schema;
+        // Guard: the operation found by its entity, so an overlay's action is found (`redact_input`).
+        let kept = redact_input(s, "tips.tab.tip", &json!({"id": Uuid::now_v7(), "params": {"pin": "1234", "amount": 3, "extra": "x"}})).unwrap();
+        assert_eq!(kept["params"]["pin"], json!(REDACTED), "an overlay's secret parameter kept: {kept}");
+        assert_eq!(kept["params"]["amount"], json!(3));
+        // Guard: `redact_params`' undeclared names.
+        assert_eq!(kept["params"]["extra"], json!(REDACTED), "an undeclared parameter kept: {kept}");
+        // Guard: `redact_values` walks a table's rows by their entity.
+        let input = json!({"values": {"qty": 1, "tips_code": "9", "lines": [{"item": "tea", "code": "77"}]}});
+        let kept = redact_input(s, "till.tab.create", &input).unwrap();
+        assert_eq!(kept["values"]["lines"][0]["code"], json!(REDACTED), "a secret field in a table's row kept: {kept}");
+        assert_eq!(kept["values"]["lines"][0]["item"], json!("tea"));
+        assert_eq!(kept["values"]["tips_code"], json!(REDACTED), "an overlay's secret field kept: {kept}");
+        assert_eq!(kept["values"]["qty"], json!(1));
+        // Guard: a platform operation keeps a marker only.
+        let kept = redact_input(s, "ferrum.call", &json!({"connection": "bank", "operation": "pay", "inputs": {"pin": "1234", "otp": "999"}})).unwrap();
+        assert!(!kept.to_string().contains("1234") && !kept.to_string().contains("999"), "a platform operation's input kept: {kept}");
+        // Guard: a body that maps to no declaration is not recorded.
+        assert!(redact_input(s, "till.tab.unknown", &json!({"params": {"pin": "1"}})).is_none(), "an unmapped body recorded");
+        assert!(redact_input(s, "till.nothing.read", &json!({"id": 1})).is_none(), "an unmapped body recorded");
     });
 }

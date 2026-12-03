@@ -11,7 +11,7 @@ use crate::Kernel;
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
 use chrono::{DateTime, NaiveDate, Utc};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -119,29 +119,86 @@ pub fn status_word(status: i64) -> &'static str {
     }
 }
 
-/// `input` of operation `id` as it may be kept (A11 2.10, written so, never redacted on reading): an action's secret
-/// parameters, a record's secret fields and any key naming a password, a secret or a token are [`REDACTED`].
-pub fn redact_input(schema: &ferrum_meta::Schema, id: &str, input: &Value) -> Value {
-    let mut out = input.clone();
-    let mut parts = id.splitn(3, '.');
-    if let (Some(pkg), Some(seg), Some(op)) = (parts.next(), parts.next(), parts.next())
-        && let Some(e) = schema.entities.values().find(|e| e.package == pkg && ferrum_logic::capability::snake(&e.def.name) == seg)
-    {
-        if let Some(a) = e.def.actions.iter().find(|a| a.name == op) {
-            for p in a.params.iter().filter(|p| p.secret) {
-                if let Some(v) = out.pointer_mut(&format!("/params/{}", p.name)) {
-                    *v = json!(REDACTED);
-                }
-            }
-        }
-        for f in e.def.fields.iter().filter(|f| f.ftype == ferrum_meta::FieldType::Secret) {
-            if let Some(v) = out.pointer_mut(&format!("/values/{}", f.name)) {
-                *v = json!(REDACTED);
-            }
-        }
+/// `input` of operation `id` as it may be kept (A11 2.10, written so, never redacted on reading; review N2). The
+/// declaration drives it: the operation is found by its entity as `capability_as` finds it (an overlay's action
+/// included), every parameter and field typed secret is [`REDACTED`] at any depth (rows of a table field, a `row` or a
+/// list's rows), and whatever the declaration does not name is [`REDACTED`] too. A platform operation (`ferrum.*`:
+/// `ferrum.call`'s `inputs` carry another system's credentials) keeps only a marker. `None`: the input maps to no
+/// declaration here, and is not recorded at all.
+pub fn redact_input(schema: &ferrum_meta::Schema, id: &str, input: &Value) -> Option<Value> {
+    if id.starts_with("ferrum.") {
+        return Some(json!({"input": REDACTED}));
     }
+    let mut parts = id.splitn(3, '.');
+    let (Some(_), Some(seg), Some(op)) = (parts.next(), parts.next(), parts.next()) else { return None };
+    let e = schema.entities.values().find(|e| ferrum_logic::capability::snake(&e.def.name) == seg)?;
+    let action = e.def.actions.iter().find(|a| a.name == op);
+    if action.is_none() && !op.starts_with("transition.") && !STANDARD_OPS.contains(&op) {
+        return None;
+    }
+    let Value::Object(given) = input else { return None };
+    let mut out = Map::new();
+    for (k, v) in given {
+        let kept = match k.as_str() {
+            "values" => redact_values(schema, e, v),
+            "params" => action.map_or_else(|| json!(REDACTED), |a| redact_params(&a.params, v)),
+            "id" | "submit" | "expected_version" | "filters" | "sort" | "limit" | "cursor" | "q" | "fields" => v.clone(),
+            _ => json!(REDACTED),
+        };
+        out.insert(k.clone(), kept);
+    }
+    let mut out = Value::Object(out);
     redact_named(&mut out);
-    bounded(out)
+    Some(bounded(out))
+}
+
+/// The operations every entity offers by name (capability.rs `entity_capabilities`).
+const STANDARD_OPS: &[&str] = &["read", "list", "create", "update", "delete", "submit", "cancel"];
+
+/// A record's values as kept: its secret fields, and anything it does not declare, [`REDACTED`]; a table field's rows by
+/// their own entity.
+fn redact_values(schema: &ferrum_meta::Schema, ent: &ferrum_meta::EffEntity, v: &Value) -> Value {
+    let Value::Object(m) = v else { return json!(REDACTED) };
+    let child = |table: &str| ent.children.get(table).and_then(|c| schema.entity(&c.entity));
+    Value::Object(
+        m.iter()
+            .map(|(k, x)| {
+                let kept = match ent.field(k) {
+                    Some(f) if f.ftype == ferrum_meta::FieldType::Table => match (child(k), x) {
+                        (Some(c), Value::Array(rows)) => Value::Array(rows.iter().map(|r| redact_values(schema, c, r)).collect()),
+                        _ => json!(REDACTED),
+                    },
+                    Some(f) if f.ftype != ferrum_meta::FieldType::Secret => x.clone(),
+                    _ if k == "id" || k == "idx" => x.clone(),
+                    _ => json!(REDACTED),
+                };
+                (k.clone(), kept)
+            })
+            .collect(),
+    )
+}
+
+/// An action's parameters as kept: secret ones, and any it does not declare, [`REDACTED`]; a `row`'s and a list's rows by
+/// their declared fields.
+fn redact_params(params: &[ferrum_meta::ActionParam], v: &Value) -> Value {
+    let Value::Object(m) = v else { return json!(REDACTED) };
+    Value::Object(
+        m.iter()
+            .map(|(k, x)| {
+                let kept = match params.iter().find(|p| &p.name == k) {
+                    Some(p) if p.secret => json!(REDACTED),
+                    Some(p) if p.ptype == "row" => redact_params(&p.fields, x),
+                    Some(p) if p.ptype == "list" && p.of.is_none() => match x {
+                        Value::Array(rows) => Value::Array(rows.iter().map(|r| redact_params(&p.fields, r)).collect()),
+                        _ => json!(REDACTED),
+                    },
+                    Some(_) => x.clone(),
+                    None => json!(REDACTED),
+                };
+                (k.clone(), kept)
+            })
+            .collect(),
+    )
 }
 
 /// Any value under a key naming a password, a secret, a token or a key's secret, at any depth.
@@ -208,7 +265,7 @@ impl Kernel {
         let (input, output) = match c.recording {
             true => {
                 let schema = self.registry.schema(c.tenant).await.ok();
-                let input = c.input.zip(schema.as_deref()).map(|(i, s)| redact_input(s, c.operation, i));
+                let input = c.input.zip(schema.as_deref()).and_then(|(i, s)| redact_input(s, c.operation, i));
                 (input, c.output.map(kept_output))
             }
             false => (None, None),
