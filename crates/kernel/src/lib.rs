@@ -662,6 +662,7 @@ impl Kernel {
         step("settling message deliveries that stopped mid-call", self.settle_stalled_messages().await);
         step("the vault's upkeep", vault::upkeep(self).await.map(|_| 0));
         step("queueing rescans of stored files", self.queue_rescans().await);
+        step("deleting sandboxes past their last day", self.end_sandboxes().await);
         let purged = step("purging events", self.purge_old_events(self.settings.event_retention_days).await)
             + step("purging operation receipts", self.purge_receipts().await)
             + step("purging the customer door's old handles", self.purge_handles().await)

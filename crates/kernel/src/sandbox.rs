@@ -354,7 +354,28 @@ impl Kernel {
         Ok(rows)
     }
 
-    /// Sandboxes kept past their last day (the doctor says so; nothing deletes them by itself): slug and last day.
+    /// Ends every sandbox of a workspace here past its last day (review N3): the daily upkeep deletes it, its copy and its
+    /// files ([`Kernel::delete_sandbox`]), so none outlives `sandbox_until` by more than a day. One that cannot be deleted
+    /// now is tried again the next day; the others go on. A copy from another installation (no `sandbox_of`) is the
+    /// operator's to delete, as before.
+    pub async fn end_sandboxes(&self) -> Result<u64> {
+        let mut tx = self.db.system_tx().await?;
+        let ended: Vec<String> =
+            sqlx::query_scalar("select slug from tenant where sandbox_of is not null and sandbox_until < current_date order by sandbox_until, slug")
+                .fetch_all(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        let (mut n, mut failed) = (0, None);
+        for slug in ended {
+            match self.delete_sandbox(&slug).await {
+                Ok(_) => n += 1,
+                Err(e) => failed = Some(e),
+            }
+        }
+        failed.map_or(Ok(n), Err)
+    }
+
+    /// Sandboxes kept past their last day (the doctor says so; the upkeep deletes a copy of a workspace here): slug and last day.
     pub async fn expired_sandboxes(&self) -> Result<Vec<(String, NaiveDate)>> {
         let mut tx = self.db.system_tx().await?;
         let rows = sqlx::query_as("select slug, sandbox_until from tenant where sandbox_until < current_date order by sandbox_until, slug")
@@ -837,7 +858,8 @@ impl Kernel {
         crate::tenant::check_slug(&name).map_err(|_| Error::field("as", "a workspace name: small letters, digits and dashes"))?;
         let mut tx = self.db.system_tx().await?;
         let (slug, live, taken): (String, i64, bool) = sqlx::query_as(
-            "select t.slug, (select count(*) from tenant s where s.sandbox_of = t.id and s.sandbox_until >= current_date), \
+            // Every sandbox not yet deleted counts, an ended one too until the upkeep deletes it (review N3).
+            "select t.slug, (select count(*) from tenant s where s.sandbox_of = t.id), \
                exists (select 1 from tenant x where x.slug = $2) or exists (select 1 from tenant_slug_retired r where r.slug = $2) \
              from tenant t where t.id = $1",
         )

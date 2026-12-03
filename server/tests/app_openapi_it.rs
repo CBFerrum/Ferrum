@@ -310,3 +310,30 @@ fn keys_made_in_a_sandbox_are_test_keys() {
         assert!(r.is_err(), "a sandbox's key reached the live workspace");
     });
 }
+
+/// Review N3: a sandbox ends. Past its last day the upkeep deletes it and its copy; until then an ended one still counts
+/// toward the workspace's sandboxes.
+#[test]
+#[serial]
+fn an_ended_sandbox_counts_until_the_upkeep_deletes_it() {
+    run(|| async {
+        let w = World::new().await;
+        let copy = sandbox(&w).await;
+        let mut tx = w.k.db.system_tx().await.unwrap();
+        sqlx::query("update tenant set sandbox_until = current_date - 1 where id = $1").bind(copy).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        // Guard: every sandbox not yet deleted counts (`request_sandbox`).
+        let until = chrono::Utc::now().date_naive() + chrono::Duration::days(7);
+        let again = w.k.request_sandbox(&screen(&w), "acme-again", until, 1, None).await;
+        assert!(matches!(again, Err(ferrum_kernel::Error::Conflict(_))), "an ended sandbox stopped counting: {again:?}");
+        // Guard: the upkeep's `end_sandboxes` deletes it.
+        assert_eq!(w.k.end_sandboxes().await.expect("ended"), 1, "a sandbox outlived its last day");
+        let mut tx = w.k.db.system_tx().await.unwrap();
+        let left: i64 = sqlx::query_scalar("select count(*) from tenant where id = $1").bind(copy).fetch_one(&mut *tx).await.unwrap();
+        let rows: i64 = sqlx::query_scalar("select count(*) from app_user where tenant_id = $1").bind(copy).fetch_one(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!((left, rows), (0, 0), "a sandbox outlived its last day");
+        // Its place is free again.
+        w.k.request_sandbox(&screen(&w), "acme-again", until, 1, None).await.expect("asked once the ended one is gone");
+    });
+}
