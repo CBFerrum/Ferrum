@@ -759,7 +759,8 @@ no cookie is read or set on it.
   record?, params?, view: number|series|table, format?, target?, direction?, tolerance_percent?}` shows what a query
   operation answers, invoked as the viewer: `number` expects `{value, unit?, as_of?, stale?, drill_down?}`, `series`
   `{points: [{start, value, partial?}], unit?}`, `table` `{columns, rows}`; it is left out where the operation is not
-  installed or not the viewer's. Charts add `matrix` (one measure over `x_field` columns and `group_field` rows) and
+  installed or not the viewer's; `studio.dashboard.data` is never a tile's operation, and a tile never runs inside
+  another. Nothing read for the assistant or an agent comes from or goes into the cache. Charts add `matrix` (one measure over `x_field` columns and `group_field` rows) and
   `table`. Items are also shared with people by address (`people`), and lists take `?package=`.
 
 ## Background jobs — `/api/jobs`

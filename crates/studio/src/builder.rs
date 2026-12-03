@@ -527,6 +527,10 @@ fn check_capability(k: &Kernel, ctx: &Ctx, b: &Block, standard: bool) -> Vec<Str
     if tolerance_percent.is_some_and(|t| t < Decimal::ZERO || t > Decimal::ONE_HUNDRED) {
         errs.push("tolerance_percent is 0 to 100".into());
     }
+    // A tile of a dashboard's whole data would read dashboards inside dashboards, without end.
+    if capability == "studio.dashboard.data" {
+        errs.push("a tile shows one figure, not a whole dashboard: use the dashboard's own charts and cards".into());
+    }
     match k.capability(ctx, capability) {
         Err(_) if standard => {}
         Err(e) => errs.push(format!("{capability}: {e}")),
@@ -1862,6 +1866,11 @@ async fn resolve_block_now(k: &Kernel, ctx: &Ctx, block: &Block, defs: &[FilterD
     })
 }
 
+tokio::task_local! {
+    /// Set while a capability tile's operation runs.
+    static IN_TILE: ();
+}
+
 /// A capability tile (design S8, P5), invoked as the viewer: left out when the operation is not installed here, is not
 /// the viewer's, or is about a record they cannot read; an error when it changes something or answers in another shape.
 async fn capability_tile(k: &Kernel, ctx: &Ctx, block: &Block) -> Result<Option<Value>> {
@@ -1869,6 +1878,11 @@ async fn capability_tile(k: &Kernel, ctx: &Ctx, block: &Block) -> Result<Option<
     let fail = |m: &str| -> Result<Option<Value>> {
         Ok(Some(json!({"type": "capability", "label": label, "view": view, "error": {"error": "invalid", "message": m}})))
     };
+    // One tile never runs inside another (a definition saved before tiles of dashboards were refused, or tiles that
+    // reach each other): each level would hold a connection of the replica's pool.
+    if IN_TILE.try_with(|_| ()).is_ok() {
+        return fail("a tile cannot show another tile's operation");
+    }
     let Ok(cap) = k.capability(ctx, capability) else { return Ok(None) };
     if cap.effect.changes() {
         return fail("a dashboard only reads; this operation changes something");
@@ -1889,7 +1903,7 @@ async fn capability_tile(k: &Kernel, ctx: &Ctx, block: &Block) -> Result<Option<
             _ => return fail("more than one record matches"),
         }
     }
-    let r = match k.invoke(ctx, Invocation::new(capability.clone(), input)).await {
+    let r = match IN_TILE.scope((), k.invoke(ctx, Invocation::new(capability.clone(), input))).await {
         Ok(r) => r.result,
         Err(e) if matches!(e.code(), "forbidden" | "not_found" | "permission_denied" | "capability_unavailable") => return Ok(None),
         Err(e) => return Ok(Some(json!({"type": "capability", "label": label, "view": view, "error": error_json(&e)}))),
@@ -1936,7 +1950,8 @@ async fn duplicate(hc: &mut HookCtx<'_>, id: Uuid, params: &Value) -> Result<Val
         for item in layout.as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
             for (key, entity) in [("chart", CHART), ("card", CARD)] {
                 let Some(wid) = item.get(key).and_then(Value::as_str).and_then(|v| v.parse::<Uuid>().ok()) else { continue };
-                let w = load_any(k, ctx, entity, wid).await?;
+                // Only what the caller may open is copied, as a shallow copy shows only that.
+                let w = load(k, ctx, entity, wid).await?;
                 let mut copy = copy_of(ctx, entity, &w);
                 let base = format!("{} (copy)", s(&w, "label").unwrap_or_default());
                 copy.insert("label".into(), json!(free_label(hc, entity, &base).await?));
@@ -1971,9 +1986,10 @@ fn copy_of(ctx: &Ctx, entity: &str, doc: &Doc) -> Doc {
     out
 }
 
-/// `base`, else `base 2`, `base 3`… : the first label no item of the workspace's own of `entity` holds.
+/// `base`, else `base 2`, `base 3`… : the first label no item of `entity` the caller can see holds (labels the caller
+/// cannot see may repeat: searching them would tell what others keep privately).
 async fn free_label(hc: &mut HookCtx<'_>, entity: &str, base: &str) -> Result<String> {
-    let sys = system(hc.ctx);
+    let sys = hc.ctx.clone();
     for n in 1..1000 {
         let label = if n == 1 { base.to_string() } else { format!("{base} {n}") };
         let found = hc.kernel.find_tx(&sys, hc.tx, entity, &[ferrum_kernel::Filter::eq("label", label.clone())], None, 100).await?;

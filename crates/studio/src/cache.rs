@@ -16,8 +16,9 @@ use uuid::Uuid;
 
 /// "Read again now" reads again only a value older than this.
 pub const FRESH_AFTER: Duration = Duration::from_secs(10);
-/// Values kept at most on one replica.
+/// Values kept at most on one replica, and the largest one kept (a larger one is read each time).
 pub const MAX_ENTRIES: usize = 20_000;
+pub const MAX_VALUE_BYTES: usize = 256 * 1024;
 /// Widget reads at once per workspace on one replica, and how long one waits for its turn.
 pub const PERMITS: usize = 6;
 /// How long a widget waits for its turn, in milliseconds (tests lower it).
@@ -38,12 +39,18 @@ pub fn ttl(refresh_interval: Option<i64>) -> Duration {
     Duration::from_secs(refresh_interval.filter(|s| *s > 0).unwrap_or(60).clamp(30, 300) as u64)
 }
 
-/// Whether what `ctx` reads may be kept: never in a workspace that records reads or asks a step-up to read.
+/// Whether what `ctx` reads may be kept: never for what goes to an outside provider or an agent (a person's screen
+/// values must not reach them past the workspace's egress policy), nor in a workspace that records reads or asks a
+/// step-up to read.
 // ponytail: the whole workspace, not the entities a widget reads; per entity when one marked entity should not cost the
 // rest their cache.
 pub fn cacheable(ctx: &Ctx) -> bool {
     let c = &ctx.schema.controls;
-    !c.unreadable && !c.reads.values().any(|all| *all) && !c.step_up.values().any(|(work, _)| work.contains("read"))
+    ctx.egress.is_none()
+        && ctx.agent.is_none()
+        && !c.unreadable
+        && !c.reads.values().any(|all| *all)
+        && !c.step_up.values().any(|(work, _)| work.contains("read"))
 }
 
 /// The key of `what` (the widget, its definition's version, the filter values) as `ctx` sees it.
@@ -99,7 +106,7 @@ where
         return Ok(k.value.clone());
     }
     let value = stamped(bounded(ctx.tenant, read).await?, now_text());
-    if value.get("error").is_none() {
+    if value.get("error").is_none() && value.to_string().len() <= MAX_VALUE_BYTES {
         put(key, value.clone());
     }
     Ok(value)

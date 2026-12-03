@@ -224,6 +224,7 @@ async fn scenario() {
     let reader_id = user("reader@deals.test", &["Deal Reader", "Studio User"]).await;
     let owner_id = user("owner@deals.test", &["Deal Owner", "Studio User"]).await;
     let outsider_id = user("outsider@deals.test", &["Studio User"]).await;
+    let owner2_id = user("owner2@deals.test", &["Deal Owner", "Studio User"]).await;
     let pat_id = user("pat@deals.test", &[]).await;
     let (viewer, reader, owner, outsider, pat) =
         (w.ctx(viewer_id).await, w.ctx(reader_id).await, w.ctx(owner_id).await, w.ctx(outsider_id).await, w.ctx(pat_id).await);
@@ -242,6 +243,12 @@ async fn scenario() {
     assert!(!read.contains_key("open"), "the reader may not read amounts: no number at all, {read:?}");
     assert!(read.contains_key("region"), "but counts by region");
     assert_eq!(w.open_deals(&owner, deals_board, false).await, Decimal::from(50), "the owner counts their own deals only");
+    // The viewer's screen value is kept; the same person through the assistant (egress: the money group withheld)
+    // must neither be served it nor read the amount.
+    let via = viewer.for_provider(ferrum_kernel::ctx::Egress::default());
+    let asked = w.board(&via, deals_board, false).await;
+    assert!(!asked.contains_key("open") && asked.contains_key("region"), "what goes to a provider is never served from the cache: {asked:?}");
+    assert!(!ferrum_studio::cache::cacheable(&via));
     let e = builder::dashboard_read(&k, &outsider, deals_board, &Map::new(), false).await.expect_err("not shared with the outsider");
     assert_eq!(e.code(), "not_found", "its existence is not disclosed");
 
@@ -373,6 +380,29 @@ async fn scenario() {
     assert!(format!("{e}").contains("one unique field"), "capability_tile_record_key_must_be_unique: {e}");
     let e = k.insert(&a, DASHBOARD, obj(json!({"label": "W", "layout": tile("nothing.here.value", json!({}))}))).await.expect_err("no such operation");
     assert!(format!("{e}").contains("nothing.here.value"), "{e}");
+    // A tile of a whole dashboard is refused when saved; one saved before (written here past the checks) runs one
+    // level and stops, never a dashboard inside a dashboard without end.
+    let e = k.insert(&a, DASHBOARD, obj(json!({"label": "W", "layout": tile("studio.dashboard.data", json!({}))}))).await.expect_err("a tile of a dashboard");
+    assert!(format!("{e}").contains("not a whole dashboard"), "{e}");
+    let looped = k
+        .insert(
+            &a,
+            DASHBOARD,
+            obj(json!({"label": "Loop", "sharing": "everyone", "layout": [{"i": "note", "x": 0, "y": 0, "w": 3, "h": 2, "type": "markdown", "content": "x"}]})),
+        )
+        .await
+        .unwrap();
+    let loop_id = uid(&looped["id"]);
+    let layout = json!([{"i": "note", "x": 0, "y": 0, "w": 3, "h": 2, "type": "markdown", "content": "x"},
+        {"i": "loop", "x": 3, "y": 0, "w": 3, "h": 2, "type": "capability", "label": "Loop", "capability": "studio.dashboard.data",
+         "params": {"dashboard": loop_id.to_string()}, "view": "number"}]);
+    let mut tx = k.db.system_tx().await.unwrap();
+    sqlx::query("update e_dashboard set layout = $1 where id = $2").bind(&layout).bind(loop_id).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let started = std::time::Instant::now();
+    let l = w.board(&a, loop_id, true).await;
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "it stops at once");
+    assert!(l["loop"]["error"]["message"].as_str().is_some_and(|m| m.contains("did not answer")), "the inner tile stopped, the outer one says why: {l:?}");
     // capability_tile_reads_as_the_viewer
     let tiles = k
         .insert(
@@ -395,6 +425,14 @@ async fn scenario() {
         assert_eq!(w.open_deals(&viewer, deals_board, false).await, Decimal::from(950), "two_people_never_share_a_cached_value");
         assert_eq!(w.open_deals(&owner, deals_board, false).await, Decimal::from(50), "two_people_never_share_a_cached_value");
     }
+    // Two people with the same roles and an own-records rule: identical rights, so only who they are keeps them apart.
+    let owner2 = w.ctx(owner2_id).await;
+    let theirs = w.board(&owner2, deals_board, false).await;
+    assert_ne!(
+        theirs.get("open").map(|o| o["value"].clone()),
+        Some(json!("50")),
+        "two_people_never_share_a_cached_value: the second owner made no open deal, {theirs:?}"
+    );
     // a_role_change_reads_again_at_once
     k.set_user_roles(&a, owner_id, &["Deal Viewer".into(), "Studio User".into()]).await.unwrap();
     let owner = w.ctx(owner_id).await;
