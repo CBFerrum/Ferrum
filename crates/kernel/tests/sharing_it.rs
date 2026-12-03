@@ -613,3 +613,20 @@ fn the_trail_shows_a_grantee_only_their_own_share() {
         assert_eq!(shares_seen(&s.w.k.audit_trail(&s.own, "S9Deal", s.deal).await.unwrap()).len(), 2, "the owner by rule sees every share");
     });
 }
+
+#[test]
+fn a_share_extends_reach_only_the_grantee_s_own_role_decides_fields() {
+    go(|| async {
+        let s = setup().await;
+        s.w.k.update(&s.own, "S9Deal", s.deal, obj(json!({"amount": 5})), None).await.unwrap();
+        let (hid_id, hid) = s.w.person("hid@s9.test", &["Hider"]).await;
+        share(&s.w, &s.own, s.deal, Some(hid_id), None, "write", None).await.unwrap();
+        // The giver reads and writes `amount`; the grantee's own role hides it.
+        assert_eq!(s.w.k.view(&s.own, "S9Deal", s.deal, false).await.unwrap()["amount"], json!(5));
+        let d = s.w.k.view(&hid, "S9Deal", s.deal, false).await.unwrap();
+        assert!(d.get("amount").is_none_or(Value::is_null), "read: their own role: {d:?}");
+        let e = s.w.k.update(&hid, "S9Deal", s.deal, obj(json!({"amount": 6})), None).await.unwrap_err();
+        assert!(matches!(&e, Error::Validation(v) if v[0].field == "amount"), "write: their own role: {e:?}");
+        s.w.k.update(&hid, "S9Deal", s.deal, obj(json!({"title": "renamed"})), None).await.unwrap();
+    });
+}
