@@ -14,7 +14,8 @@ listed statement's kind, and writes `unclassified` for a new one, which still fa
 
 A `history: true` entity's trail is complete from when its history was turned on (S9 R20), so a direct write to its
 table fails whatever the review says: it leaves no event, and "as of" would show today's value as the past. Such an app
-writes through the kernel (`set_values_tx`, which records the change). Backfills are listed with the entity they
+writes through the kernel (`set_values_tx`, which records the change). The platform's own crates and server are
+scanned for the same rule (a literal `e_*` name only; a table built with `format!` is not seen). Backfills are listed with the entity they
 change; the runner records a `derived` event per row it changes on a history entity.
 """
 
@@ -120,6 +121,16 @@ def backfills(app: str, root: Path) -> list:
     return out
 
 
+def platform_statements(root: Path) -> list:
+    """The platform's own direct writes (its crates and the server, not tests): only checked against history tables,
+    since the platform's engine writes are its own to keep right, not the apps' review's."""
+    found = []
+    for part in ("crates", "server"):
+        if (root / part).is_dir():
+            found += [(app, f"{part}/{rel}", w, fn, n) for app, rel, w, fn, n in statements("platform", root / part)]
+    return found
+
+
 def history_writes(code: list, tables: set) -> list:
     """The direct writes of `code` to a history entity's table: each fails the check."""
     return [c for c in code if c[2].split(" ")[-1] in tables]
@@ -178,8 +189,8 @@ def write(code: list, review: list) -> None:
 def main() -> int:
     repos = sorted(repositories().items())
     code = [s for app, root in repos for s in statements(app, root)]
-    tables = set().union(*(history_tables(root) for _, root in repos)) if repos else set()
-    kept = history_writes(code, tables)
+    tables = history_tables(ROOT).union(*(history_tables(root) for _, root in repos))
+    kept = history_writes(code + platform_statements(ROOT), tables)
     for c in kept:
         print(f"writes a history entity's table directly (S9 R20): {c[0]} {c[1]}:{c[4]} `{c[2]}` in `{c[3]}`: write it through the kernel")
     for b in (b for app, root in repos for b in backfills(app, root)):
