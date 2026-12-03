@@ -39,7 +39,7 @@ const ROLES: &str = r#"roles:
       - {entity: Deal, read: true}
   - name: Deal Owner
     permissions:
-      - {entity: Deal, read: true, create: true, if_owner: true, read_groups: [money]}
+      - {entity: Deal, read: true, create: true, if_owner: true, read_groups: [money], write_groups: [money]}
 "#;
 
 fn shared() -> Value {
