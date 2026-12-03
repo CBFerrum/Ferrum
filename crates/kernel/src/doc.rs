@@ -996,7 +996,10 @@ impl Kernel {
         guard_kind(&ent)?;
         let def = ent.def.actions.iter().find(|a| a.name == action).ok_or_else(|| Error::NotFound(format!("action {action}")))?;
         let scope = crate::ctx::action_gate(ctx, &ent, def)?;
-        shaped(&def.params, params)?;
+        // Required, undeclared and shape are refused here, before an approval parks anything (approval-params); every
+        // later use (its guard, the request, its effects, the app's handler) gets the checked value only (API-0 part B).
+        let checked = given_params(action, &def.params, params)?;
+        let params = &checked;
         let doc = self.load_marked(tx, ctx, &ent, id, !def.read_only).await?.ok_or_else(|| Error::NotFound(ent.def.label.clone()))?;
         if !scope.admits(tx, ctx.tenant, &doc).await? {
             return Err(Error::NotFound(ent.def.label.clone()));

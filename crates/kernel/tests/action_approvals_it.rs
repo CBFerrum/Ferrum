@@ -288,4 +288,42 @@ async fn scenario() {
     let s = other.decide_approval(&b1n, "Change", c8, true, Some("ok")).await.unwrap();
     assert_eq!(s["status"], json!("approved"), "{s}");
     assert_eq!(board.ran("C8"), [(changer, json!({"window": "Sun", "pin": PIN}))], "replayed with what was given, after the rotation");
+
+    // ───────────── an_action_missing_a_required_parameter_is_not_parked (approval-params) ─────────────
+    batch(vec![
+        op(
+            "Change",
+            json!({"op": "add_action", "action": {"name": "x_note", "label": "Note", "roles": ["Changer"],
+            "params": [{"name": "why", "label": "Why", "required": true}],
+            "effects": [{"type": "set_fields", "values": {"state": "params.why"}}]}}),
+        ),
+        op(
+            "Change",
+            json!({"op": "set_approval", "on": {"action": "x_note"}, "approval": {"steps": [{"label": "The board", "approvers": {"role": "Board"}}]}}),
+        ),
+    ])
+    .await
+    .expect("an action asking for a reason, approved first");
+    let c9 = change("C9").await;
+    let parked = |id: Uuid| {
+        let k = k.clone();
+        async move {
+            let mut tx = k.db.tenant_tx(tenant).await.unwrap();
+            let n: i64 = sqlx::query_scalar("select count(*) from approval_request where record_id = $1").bind(id).fetch_one(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+            n
+        }
+    };
+    // Guard: the checked params taken before `request_approval` in `action_given` (doc.rs): without it the request parks.
+    let e = k.run_action(&cc, "Change", c9, "x_note", json!({})).await.expect_err("a required parameter missing");
+    assert!(matches!(&e, Error::Validation(v) if v.iter().any(|f| f.field == "why")), "422 naming the field: {e}");
+    refused(k.run_action(&cc, "Change", c9, "x_note", json!({"why": "Audit", "stray": 1})).await, "stray: 'x_note' does not ask for this");
+    assert_eq!(parked(c9).await, 0, "nothing is parked for a person to approve");
+
+    // ───────────── an_approved_action_runs_with_the_parameters_asked (unchanged behaviour) ─────────────
+    let asked = k.run_action(&cc, "Change", c9, "x_note", json!({"why": "Audit"})).await.unwrap();
+    assert_eq!(asked["_approval"]["params"], json!({"why": "Audit"}), "{asked}");
+    assert_eq!(parked(c9).await, 1);
+    decide(b1.clone(), c9, true).await.unwrap();
+    assert_eq!(k.get(&admin, "Change", c9, false).await.unwrap()["state"], json!("Audit"), "ran with the parameters asked");
 }
