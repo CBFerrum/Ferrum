@@ -1527,6 +1527,9 @@ pub struct RoleDef {
     /// whose rules reach only the person's own records. Only a portal role may be one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub portal_default: bool,
+    /// Held by every member without being given it: read and named actions only. Never with `portal` or `visitor`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub member_default: bool,
     /// Held by anyone on the customer door, an anonymous visitor included (A11 2.3.1): only what
     /// [`PermissionDef::visitor_problem`] lets through. Never with `portal`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

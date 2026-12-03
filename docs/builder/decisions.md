@@ -2304,3 +2304,17 @@ closed refuses guarded writes (503). No third party: no captcha, nothing to see 
 **Why.** Every public write needs the same protections, and one implementation is easier to keep right than one per
 app (design S4 §2.8). A wrong code must never lock its person out (A11 D10), so the way past the hour's block on an
 address is work a stranger must spend per request, not a lock.
+
+## BD-96. A role every member holds
+
+**Decision.** A package role may say `member_default: true` (N1). Every active member (kind neither `portal` nor
+`guest`; a customer context takes the portal's roles) holds it without being given it: it is in `Ctx.default_roles`,
+counts for entity rights and a record's action and transition roles (`Ctx::has_record_role`), and nowhere a role is
+asked for by name (a task's role, a connection's or a capability's roles, a recipient, a conflict rule). It holds only
+`read` and named `actions`, never a portal or visitor mark; the package sets it, always (an upgrade without the mark
+takes it from everyone, on the audit trail); no route changes it. Studio ships `Dashboard Viewer`: every member may run
+the data of dashboards, charts and number cards shared with them; an item not shared answers `not_found`.
+
+**Why.** Sharing a dashboard with a person who holds no Studio role showed it but refused its figures at the gate;
+giving every person a role by hand is what a workspace forgets. Read and named actions only keep the default as narrow
+as what every member already sees.

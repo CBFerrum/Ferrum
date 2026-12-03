@@ -360,6 +360,29 @@ impl Catalog {
                 if role.visitor && role.portal {
                     return invalid(format!("{name}: role {}: a role is visitor or portal, never both", role.name));
                 }
+                if role.member_default && (role.portal || role.visitor) {
+                    return invalid(format!("{name}: role {}: a role every member holds is no portal or visitor role (member_default)", role.name));
+                }
+                if role.member_default
+                    && let Some(perm) = role.permissions.iter().find(|p| {
+                        p.write
+                            || p.create
+                            || p.delete
+                            || p.submit
+                            || p.cancel
+                            || p.export
+                            || p.import
+                            || !p.read_groups.is_empty()
+                            || !p.write_groups.is_empty()
+                            || !p.hide.is_empty()
+                            || p.if_owner
+                            || p.via.is_some()
+                            || p.shared.is_some()
+                            || !p.condition.is_empty()
+                    })
+                {
+                    return invalid(format!("{name}: role {} on {}: a role every member holds grants read and named actions only", role.name, perm.entity));
+                }
                 for perm in &role.permissions {
                     if perm.entity != "*" && !self.entities.contains_key(&perm.entity) {
                         return invalid(format!("{name}: role {} references unknown entity {}", role.name, perm.entity));
@@ -1960,5 +1983,45 @@ mod tests {
         let e =
             Catalog::from_packages(vec![core, aa, bb("{x: 0, y: 0, w: 3, h: 2, type: shortcut, label: Go, dashboard: Elsewhere}")]).unwrap_err().to_string();
         assert!(e.contains("names the Dashboard 'Elsewhere'"), "{e}");
+    }
+
+    /// A package `boards` with entity Board and `role` as its one role.
+    fn with_role(role: &str) -> std::result::Result<Catalog, MetaError> {
+        let boards = "[{name: Board, label: Board, kind: master, fields: [{name: name, type: data}], \
+                      actions: [{name: data, label: Data, collection: true, permission: read, read_only: true}]}]";
+        Catalog::from_packages(vec![
+            pkg("{package: core, version: '1'}", CORE),
+            pkg(&format!("{{package: boards, version: '0.1.0', depends: [core], roles: [{role}]}}"), boards),
+        ])
+    }
+
+    #[test]
+    fn a_member_default_role_is_never_portal_or_visitor() {
+        with_role("{name: Board Viewer, member_default: true, permissions: [{entity: Board, actions: [data]}]}").expect("a member's default role");
+        for marks in ["portal: true", "visitor: true"] {
+            let e = with_role(&format!("{{name: Board Viewer, member_default: true, {marks}, permissions: []}}")).unwrap_err().to_string();
+            assert!(e.contains("boards: role Board Viewer: a role every member holds is no portal or visitor role (member_default)"), "{marks}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_member_default_role_grants_read_and_actions_only() {
+        with_role("{name: Board Viewer, member_default: true, permissions: [{entity: Board, read: true, actions: [data]}]}").expect("read and an action");
+        for rule in [
+            "write: true",
+            "create: true",
+            "delete: true",
+            "export: true",
+            "import: true",
+            "if_owner: true",
+            "read_groups: [x]",
+            "hide: [name]",
+            "condition: {name: x}",
+        ] {
+            let e = with_role(&format!("{{name: Board Viewer, member_default: true, permissions: [{{entity: Board, read: true, {rule}}}]}}"))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("boards: role Board Viewer on Board: a role every member holds grants read and named actions only"), "{rule}: {e}");
+        }
     }
 }
