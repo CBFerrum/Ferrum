@@ -489,9 +489,12 @@ fn push_from_where_impl(
         if s.len() > 100 {
             return Err(Error::invalid("search text too long"));
         }
-        let mut cols: Vec<String> = vec!["a.number".into()];
+        // An outside caller searches only the fields the entity's `api` list block shows (A11 2.4 "Lists"), never the number.
+        let shown =
+            ctx.filter(|c| c.outside && !c.is_system).map(|_| ent.def.api.as_ref().and_then(|a| a.list.as_ref()).map(|l| l.fields.clone()).unwrap_or_default());
+        let mut cols: Vec<String> = if shown.is_some() { vec![] } else { vec!["a.number".into()] };
         for name in ent.def.title_field.iter().chain(ent.def.search_fields.iter()) {
-            if ctx.is_some_and(|c| !readable(c, ent, name)) {
+            if ctx.is_some_and(|c| !readable(c, ent, name)) || shown.as_ref().is_some_and(|f| !f.contains(name)) {
                 continue;
             }
             if let Some(e) = title_text(schema, ent, name, "a") {
@@ -499,6 +502,9 @@ fn push_from_where_impl(
             }
         }
         cols.dedup();
+        if cols.is_empty() {
+            return Err(Error::invalid("nothing here is searched"));
+        }
         qb.push(" and (");
         for (i, c) in cols.iter().enumerate() {
             if i > 0 {

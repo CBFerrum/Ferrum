@@ -1759,6 +1759,17 @@ impl Kernel {
     }
 
     pub async fn set_role_permission(&self, ctx: &Ctx, role: &str, p: &PermissionDef) -> Result<()> {
+        // A visitor role's rule faces strangers: an administrator at a screen, confirming that very rule (A11 2.12, R13, R24).
+        if self.role_is_visitor(ctx.tenant, role).await? {
+            ctx.person_only("changing what visitors reach")?;
+            crate::controls::confirm_change(
+                self,
+                ctx,
+                &format!("Let visitors reach {} through {role}", p.entity),
+                &format!("visitor_rule:{role}:{}", serde_json::to_string(p).unwrap_or_default()),
+            )
+            .await?;
+        }
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         self.set_role_permission_in(ctx, &mut tx, role, p).await?;
         tx.commit().await?;
@@ -1808,9 +1819,13 @@ impl Kernel {
         }
         let condition = (!p.condition.is_empty()).then(|| serde_json::to_value(&p.condition).unwrap_or_default());
         sqlx::query("insert into role (tenant_id, name) values ($1, $2) on conflict do nothing").bind(ctx.tenant).bind(role).execute(&mut **tx).await?;
-        let portal: bool =
-            sqlx::query_scalar("select portal from role where tenant_id = $1 and name = $2").bind(ctx.tenant).bind(role).fetch_one(&mut **tx).await?;
+        let (portal, visitor): (bool, bool) =
+            sqlx::query_as("select portal, visitor from role where tenant_id = $1 and name = $2").bind(ctx.tenant).bind(role).fetch_one(&mut **tx).await?;
         if let Some(why) = portal.then(|| p.portal_problem(holds_personal(ctx, &p.entity))).flatten() {
+            return Err(Error::field("entity", why));
+        }
+        // A visitor role holds only what rule 10 lets a stranger hold (A11 2.3.1), as a package's is checked at load.
+        if let Some(why) = visitor.then(|| visitor_problem(ctx, p)).flatten() {
             return Err(Error::field("entity", why));
         }
         // A portal path to a record whose people are named by identity fields ends at one (A11 2.3.1 rule 12, APIQ-2);
@@ -1932,6 +1947,90 @@ impl Kernel {
         notify_users(tx, ctx.tenant, None).await
     }
 
+    /// Whether `role` is one of the workspace's visitor roles.
+    async fn role_is_visitor(&self, tenant: Uuid, role: &str) -> Result<bool> {
+        let mut tx = self.db.tenant_tx(tenant).await?;
+        let v: Option<bool> =
+            sqlx::query_scalar("select visitor from role where tenant_id = $1 and name = $2").bind(tenant).bind(role).fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(v.unwrap_or(false))
+    }
+
+    /// Makes `role` a visitor role (held by anyone on the customer door, an anonymous visitor included) or not (A11 2.12
+    /// `PUT /api/admin/roles/{role}/visitor`): an administrator at a screen, confirming that very change when it turns it
+    /// on (R13, R24); refused while any rule already on the role could not be a visitor's (rule 10), naming them, and for a
+    /// portal role. Every visitor context's next request is decided by it (the users' generation moves).
+    pub async fn set_role_visitor(&self, ctx: &Ctx, role: &str, visitor: bool) -> Result<()> {
+        ctx.person_only("making a role a visitor role")?;
+        Self::require_admin(ctx)?;
+        let portal: Option<bool> = {
+            let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+            let p =
+                sqlx::query_scalar("select portal from role where tenant_id = $1 and name = $2").bind(ctx.tenant).bind(role).fetch_optional(&mut *tx).await?;
+            tx.commit().await?;
+            p
+        };
+        match portal {
+            None => return Err(Error::NotFound(format!("role {role}"))),
+            Some(true) if visitor => return Err(Error::field("visitor", "a role is a visitor role or a portal role, never both")),
+            _ => {}
+        }
+        if visitor {
+            let rules = self.role_rules(ctx, role).await?;
+            let problems: Vec<String> = rules.iter().filter_map(|p| visitor_problem(ctx, p)).collect();
+            if !problems.is_empty() {
+                return Err(Error::field("visitor", format!("its rules must change first: {}", problems.join("; "))));
+            }
+            crate::controls::confirm_change(self, ctx, &format!("Let anyone on a customer app hold {role}"), &format!("visitor_role:{role}")).await?;
+        }
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        sqlx::query("update role set visitor = $3 where tenant_id = $1 and name = $2").bind(ctx.tenant).bind(role).bind(visitor).execute(&mut *tx).await?;
+        crate::audit::record_admin(&mut tx, ctx, "Role", Uuid::nil(), "visitor", None, serde_json::json!({"role": role, "visitor": visitor})).await?;
+        notify_users(&mut tx, ctx.tenant, None).await?;
+        tx.commit().await?;
+        self.invalidate_tenant_users(ctx.tenant);
+        Ok(())
+    }
+
+    /// The rules on `role` as saved, for checking them all again.
+    async fn role_rules(&self, ctx: &Ctx, role: &str) -> Result<Vec<PermissionDef>> {
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(String, bool, bool, bool, bool, bool, bool, bool, bool, bool, Option<String>, Vec<String>, Vec<String>, Vec<String>, Option<String>, Option<serde_json::Value>)> =
+            sqlx::query_as(
+                "select entity, can_read, can_write, can_create, can_delete, can_submit, can_cancel, can_export, can_import, if_owner, via, actions,                    read_groups, write_groups, shared, match_rule from role_permission where tenant_id = $1 and role = $2 order by entity",
+            )
+            .bind(ctx.tenant)
+            .bind(role)
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(rows
+            .into_iter()
+            .map(|(entity, read, write, create, delete, submit, cancel, export, import, if_owner, via, actions, read_groups, write_groups, shared, rule)| {
+                PermissionDef {
+                    entity,
+                    read,
+                    write,
+                    create,
+                    delete,
+                    submit,
+                    cancel,
+                    export,
+                    import,
+                    if_owner,
+                    via,
+                    actions,
+                    read_groups,
+                    write_groups,
+                    shared,
+                    condition: rule.and_then(|r| serde_json::from_value(r).ok()).unwrap_or_default(),
+                    ..Default::default()
+                }
+            })
+            .collect())
+    }
+
     /// A role's portal mark and, when given, its default mark, in one transaction: both or neither (BD-89, second read).
     pub async fn set_role_portal_marks(&self, ctx: &Ctx, role: &str, portal: bool, default: Option<bool>) -> Result<()> {
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
@@ -1998,6 +2097,14 @@ fn admit_network(core: &CtxCore, tenant: Uuid, user: Uuid, entry: &crate::zones:
 
 /// Whether records of `entity` hold personal data in this workspace (see
 /// [`ferrum_meta::holds_personal_data`]); an entity not installed counts as holding it.
+/// Why rule `p` cannot be a visitor role's (A11 2.3.1 rule 10): the floor, then [`PermissionDef::visitor_problem`].
+fn visitor_problem(ctx: &Ctx, p: &PermissionDef) -> Option<String> {
+    if ferrum_meta::api::floor_entity(&ctx.schema, &ferrum_meta::api::floor_packages(&ctx.schema), &p.entity) {
+        return Some(format!("a visitor role never reaches {}: it is for staff only", p.entity));
+    }
+    p.visitor_problem(ctx.schema.entity(&p.entity).map(|e| &e.def), holds_personal(ctx, &p.entity))
+}
+
 fn holds_personal(ctx: &Ctx, entity: &str) -> bool {
     ctx.schema.entity(entity).is_none_or(|e| ferrum_meta::holds_personal_data(&e.def, |n| ctx.schema.personal_data.iter().any(|d| d.entity == n)))
 }

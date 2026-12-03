@@ -49,6 +49,49 @@ pub(crate) fn storage_of(objects: Arc<crate::objects::Objects>) -> Storage {
 /// 10 s fit inside it.
 const DRAIN: Duration = Duration::from_secs(20);
 
+/// The longest a client takes to send a request's line and headers, and the most they hold (A11 2.8 "Request head",
+/// R19): the server's own listener, so a deployment with nothing in front is not held open by slow heads.
+pub const HEAD_TIME: Duration = Duration::from_secs(10);
+pub const HEAD_BYTES: usize = 16 * 1024;
+
+/// Serves `app` on `listener` until `stop` resolves, then waits for the connections in flight: each connection's request
+/// head cut at `head` (time) and [`HEAD_BYTES`] (size) by hyper itself, upgrades (sockets) kept, the peer's address given
+/// to the handlers as axum's `ConnectInfo`.
+pub async fn serve_on(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    head: Duration,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+    use tower::Service;
+    let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    builder.http1().timer(TokioTimer::new()).header_read_timeout(head).max_buf_size(HEAD_BYTES);
+    let graceful = hyper_util::server::graceful::GracefulShutdown::new();
+    let mut make = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::pin!(stop);
+    loop {
+        let (stream, peer) = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok(a) => a,
+                // A failed accept (too many open files, a reset) is the connection's, never the server's end.
+                Err(_) => continue,
+            },
+            () = &mut stop => break,
+        };
+        let svc = make.call(peer).await.unwrap_or_else(|e| match e {});
+        let svc = hyper_util::service::TowerToHyperService::new(svc);
+        let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), svc).into_owned();
+        let conn = graceful.watch(conn);
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+    }
+    drop(listener);
+    graceful.shutdown().await;
+    Ok(())
+}
+
 #[async_trait]
 impl Hooks for App {
     /// The configuration as its files and the environment make it, with an outside database's certificate authority
@@ -81,7 +124,7 @@ impl Hooks for App {
         let listener = tokio::net::TcpListener::bind(format!("{}:{}", params.binding, params.port)).await?;
         let (fired, signalled) = tokio::sync::oneshot::channel::<()>();
         let stopping = ctx.clone();
-        let server = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(async move {
+        let server = serve_on(listener, app, HEAD_TIME, async move {
             loco_rs::boot::shutdown_signal().await;
             tracing::info!("shutting down: answering the requests in flight");
             if let Some(state) = stopping.shared_store.get::<AppState>() {
@@ -97,7 +140,7 @@ impl Hooks for App {
             }
         };
         tokio::select! {
-            served = server.into_future() => served?,
+            served = server => served?,
             () = drained => tracing::warn!("requests still in flight after {} s: stopping anyway", DRAIN.as_secs()),
         }
         Self::on_shutdown(ctx).await;

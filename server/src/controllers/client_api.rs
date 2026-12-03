@@ -84,6 +84,16 @@ impl Door {
         }
     }
 
+    /// Turns one workspace's door has (half its requests' share).
+    pub fn workspace_turns(&self) -> usize {
+        self.each
+    }
+
+    /// Turns all workspaces' doors have together on this replica (a quarter of its database connections).
+    pub fn replica_turns(&self) -> usize {
+        self.replica.available_permits()
+    }
+
     fn shed(&self, bound: &'static str) {
         *self.shed.lock().unwrap_or_else(|e| e.into_inner()).entry(bound).or_default() += 1;
     }
@@ -99,7 +109,7 @@ impl Door {
 }
 
 /// The turns a request holds while it works, given back when it is answered.
-struct Turns {
+pub struct Turns {
     _replica: OwnedSemaphorePermit,
     _pool: OwnedSemaphorePermit,
     _read: Option<OwnedSemaphorePermit>,
@@ -113,7 +123,7 @@ impl Drop for Turns {
 }
 
 /// Body bytes held while a body is read and worked on.
-struct BodyHold {
+pub struct BodyHold {
     bodies: Arc<Mutex<Bodies>>,
     tenant: Uuid,
     net: String,
@@ -372,12 +382,27 @@ async fn customer_code(State(app): State<AppContext>, Path(value): Path<String>,
     let email = crate::extract::named_address(&ask.email);
     let s = ferrum_kernel::guard::Submission { token, nonce, honeypot: None, client_ip: &f.ip, address: Some(&email) };
     st.kernel.guard_check(f.key.tenant_id, "customer.code", &s).await?;
-    let _ = ask.name;
     if !email.is_empty() {
         let slug = st.shell.workspace(f.key.tenant_id).await?.slug.clone();
-        // Whatever happened (an unknown address, a member, a limit): the same answer, in the same time.
-        // ponytail: sign-up by code from a door (a portal role's public sign-up) is not offered yet; a new address gets nothing.
-        let _ = st.kernel.send_sign_in_code_guarded(&slug, &email, true).await;
+        // Whatever happened (an unknown address, a member, a limit): the same answer, in the same time. With a name and a
+        // portal role open to public sign-up, a new address is sent the sign-up code (a portal person their sign-in code,
+        // anyone else nothing: `request_portal_signup`'s own rule); without, a portal person their sign-in code.
+        let name = ask.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+        match (name, st.kernel.door_signup_role(f.key.tenant_id).await.ok().flatten()) {
+            (Some(name), Some(role)) => {
+                let req = ferrum_kernel::portal_signup::SignupRequest {
+                    tenant: slug,
+                    role,
+                    name: name.to_string(),
+                    email: email.clone(),
+                    passes: Default::default(),
+                };
+                let _ = st.kernel.request_portal_signup(&req, &f.net).await;
+            }
+            _ => {
+                let _ = st.kernel.send_sign_in_code_guarded(&slug, &email, true).await;
+            }
+        }
     }
     if let Some(left) = Duration::from_millis(600).checked_sub(started.elapsed()) {
         tokio::time::sleep(left).await;
@@ -436,7 +461,7 @@ async fn customer_logout_all(State(app): State<AppContext>, Path(value): Path<St
 }
 
 /// The body, within the workspace's, the network's and the replica's bytes in flight, at its pace (A11 2.8 "Budgets").
-async fn read_body(st: &AppState, tenant: Uuid, net: &str, headers: &HeaderMap, body: Body) -> ApiResult<(Vec<u8>, BodyHold)> {
+pub async fn read_body(st: &AppState, tenant: Uuid, net: &str, headers: &HeaderMap, body: Body) -> ApiResult<(Vec<u8>, BodyHold)> {
     let told = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
     if told.is_some_and(|n| n > MAX_BODY) {
         return Err(ApiError(crate::error::too_large("a door's body is at most 64 KiB")));
@@ -460,20 +485,37 @@ async fn read_body(st: &AppState, tenant: Uuid, net: &str, headers: &HeaderMap, 
         *b.network.entry(net.to_string()).or_default() += 1;
         BodyHold { bodies: st.door.bodies.clone(), tenant, net: net.to_string(), bytes }
     };
-    // ponytail: the pace is held as "all of it within 10 s" (≥ 8 KiB/s for the largest body); a per-chunk pace when
-    // slow bodies are seen holding turns.
-    let _ = MIN_PACE;
-    let read = tokio::time::timeout(Duration::from_secs(BODY_SECS), axum::body::to_bytes(body, MAX_BODY)).await;
-    match read {
-        Ok(Ok(b)) => Ok((b.to_vec(), hold)),
-        Ok(Err(_)) => Err(ApiError(crate::error::too_large("a door's body is at most 64 KiB"))),
-        Err(_) => Err(refused("timeout", 408, "the body came too slowly")),
+    // All of it within 10 s, and once begun at no less than 8 KiB a second (one second's grace), never more than the body
+    // said it holds: a slow body is cut and its bytes released at once (the hold drops with the refusal).
+    use futures_util::StreamExt;
+    let slow = || refused("timeout", 408, "the body came too slowly");
+    let mut stream = body.into_data_stream();
+    let started = Instant::now();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.min(MAX_BODY));
+    loop {
+        let left = Duration::from_secs(BODY_SECS).checked_sub(started.elapsed()).ok_or_else(slow)?;
+        let due = (MIN_PACE * started.elapsed().as_secs() as usize).saturating_sub(MIN_PACE).min(bytes);
+        if out.len() < due {
+            st.door.shed("body_pace");
+            return Err(slow());
+        }
+        match tokio::time::timeout(left.min(Duration::from_secs(1)), stream.next()).await {
+            Ok(Some(Ok(chunk))) => {
+                out.extend_from_slice(&chunk);
+                if out.len() > MAX_BODY {
+                    return Err(ApiError(crate::error::too_large("a door's body is at most 64 KiB")));
+                }
+            }
+            Ok(Some(Err(_))) => return Err(refused("schema_invalid", 400, "the body could not be read")),
+            Ok(None) => return Ok((out, hold)),
+            Err(_) => {}
+        }
     }
 }
 
 /// The turns (A11 2.14.10 step 9): the replica's door (only if free), the workspace's pool (2 s), its two anonymous
 /// reads for an uncached anonymous query, one per network.
-async fn turns(st: &AppState, tenant: Uuid, net: &str, anonymous_read: bool) -> ApiResult<Turns> {
+pub async fn turns(st: &AppState, tenant: Uuid, net: &str, anonymous_read: bool) -> ApiResult<Turns> {
     let busy = || refused("busy", 429, "this workspace's door is busy; try again in a moment");
     let replica = st.door.replica.clone().try_acquire_owned().map_err(|_| {
         st.door.shed("replica");

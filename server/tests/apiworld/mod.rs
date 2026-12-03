@@ -33,9 +33,10 @@ fn manifest(id: &str) -> &'static str {
     }
 }
 
-/// The shop's entities and the operations the suites call: items (a staff query, an anonymous cacheable query, the
-/// `api` read and list blocks), carts a visitor starts with a solved challenge and then reaches only through the handle
-/// it is given (add an item, view it).
+/// The shop's entities and the operations the suites call: items (a staff query, an anonymous cacheable query, a query
+/// limited to three a minute a network, the `api` read and list blocks), carts a visitor starts with a solved challenge
+/// and then reaches only through the handle it is given (add an item, view it), and a customer reaches as their own by
+/// the cart's identity field `shopper` (read, list, view), through the portal role every portal person holds.
 pub const ITEMS: &str = r#"
 - name: Item
   label: Item
@@ -61,12 +62,23 @@ pub const ITEMS: &str = r#"
       params:
         - {name: qty, label: Quantity, type: int, required: true}
       contract: {effect: query, completion: "A price for the quantity", audience: anyone, cache: 60, returns: {type: object, additionalProperties: false, properties: {total: {type: string}}}}
+    - name: stock
+      label: Stock
+      permission: read
+      read_only: true
+      contract: {effect: query, completion: "How many are left", audience: anyone, rate: [{per: address, max: 3, seconds: 60}], returns: {type: object, additionalProperties: false, properties: {left: {type: integer}}}}
 - name: Cart
   label: Cart
   kind: master
+  title_field: note
   fields:
     - {name: note, label: Note, type: data}
     - {name: qty, label: Qty, type: int}
+    - {name: email, label: Email, type: data}
+    - {name: shopper, label: Shopper, type: link, to: User, identity: {verified: true, address: email}}
+  api:
+    read: {audience: customer, fields: [note, qty]}
+    list: {audience: customer, fields: [note, qty], sort: ["note asc"], limit: 50, search: true}
   actions:
     - name: start
       label: Start
@@ -121,7 +133,8 @@ impl ferrum_kernel::DocHook for Carts {
         if name != "start" {
             return Ok(None);
         }
-        let sys = Ctx::system(hc.ctx.tenant, hc.ctx.schema.clone());
+        // The system acting for the caller (`elevated`, as apps do): a customer's cart names them in `shopper`.
+        let sys = acting_for(hc.ctx);
         let note = params["note"].as_str().unwrap_or_default();
         let made = hc.kernel.insert_tx(&sys, hc.tx, "Cart", json!({"note": note, "qty": 0}).as_object().cloned().unwrap()).await?;
         Ok(Some(json!({"cart": made["id"], "secret": "kept"})))
@@ -145,10 +158,30 @@ impl ferrum_kernel::DocHook for Carts {
     }
 }
 
+/// The system acting for `ctx`'s person (as `ferrum_domain::util::elevated` makes it): every right, the person kept.
+fn acting_for(ctx: &Ctx) -> Ctx {
+    let mut c = ctx.clone();
+    c.is_system = true;
+    c.made = ferrum_kernel::Made::System;
+    c.is_admin = true;
+    c.perms = Arc::new(ferrum_kernel::PermSet { admin: true, limit: ctx.perms.limit.clone(), ..Default::default() });
+    c
+}
+
+/// The shop's items: `stock` answers how many are left.
+struct Items;
+
+#[async_trait]
+impl ferrum_kernel::DocHook for Items {
+    async fn action(&self, _: &mut ferrum_kernel::HookCtx<'_>, name: &str, _: &ferrum_kernel::Doc, _: &Value) -> ferrum_kernel::Result<Option<Value>> {
+        Ok((name == "stock").then(|| json!({"left": 7})))
+    }
+}
+
 fn packages_of(name: &str) -> Result<Vec<ferrum_meta::Package>, ferrum_meta::MetaError> {
     let (manifest, entities) = match name {
         "shop" => (
-            "package: shop\nversion: 0.1.0\ndepends: [core]\nroles:\n  - name: Shop Visitor\n    visitor: true\n    permissions:\n      - {entity: Item, read: true, actions: [quote]}\n      - {entity: Cart, actions: [start]}\n",
+            "package: shop\nversion: 0.1.0\ndepends: [core]\nroles:\n  - name: Shop Visitor\n    visitor: true\n    permissions:\n      - {entity: Item, read: true, actions: [quote, stock]}\n      - {entity: Cart, actions: [start]}\n  - name: Shop Customers\n    portal: true\n    portal_default: true\n    permissions:\n      - {entity: Cart, read: true, if_owner: true, actions: [view]}\n",
             ITEMS,
         ),
         _ => ("package: other\nversion: 0.1.0\ndepends: [shop]\n", LEDGER),
@@ -179,6 +212,7 @@ pub fn extend() {
                 register: |h: &mut HookRegistry| {
                     h.add_site("shop", Arc::new(Echo));
                     h.register("Cart", Arc::new(Carts));
+                    h.register("Item", Arc::new(Items));
                 },
                 reports: Vec::new,
                 maintenance: |_, _| Box::pin(async { Ok(()) }),
@@ -208,6 +242,21 @@ pub fn run<F: std::future::Future<Output = ()> + Send + 'static>(f: impl FnOnce(
     rt.block_on(async { tokio::spawn(f()).await.unwrap() });
 }
 
+/// The server as the binary boots it, on database `url` (as it is: nothing reset): its state and its router.
+async fn boot(url: &str) -> (AppState, axum::Router) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut config = Environment::Test.load_from_folder(&dir.join("config")).expect("config/test.yaml");
+    ferrum_server::settings::set_database_url(&mut config, url.to_string());
+    if let Some(s) = config.settings.as_mut() {
+        s["packages_dir"] = json!(dir.join("../packages").to_string_lossy());
+    }
+    let base = <App as Hooks>::after_context(AppContext::builder(Environment::Test, config).build()).await.expect("boot");
+    let st = base.shared_store.get::<AppState>().expect("state");
+    let router = App::routes(&base).to_router::<App>(base.clone(), axum::Router::new()).expect("router");
+    let r = App::after_routes(router, &base).await.expect("layers");
+    (st.clone(), r)
+}
+
 pub struct World {
     pub k: Arc<Kernel>,
     pub st: AppState,
@@ -233,17 +282,8 @@ impl World {
             let pool = sqlx::PgPool::connect(&url).await.expect("connect");
             super::common::reset(&pool).await;
         }
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut config = Environment::Test.load_from_folder(&dir.join("config")).expect("config/test.yaml");
-        ferrum_server::settings::set_database_url(&mut config, url);
-        if let Some(s) = config.settings.as_mut() {
-            s["packages_dir"] = json!(dir.join("../packages").to_string_lossy());
-        }
-        let base = <App as Hooks>::after_context(AppContext::builder(Environment::Test, config).build()).await.expect("boot");
-        let st = base.shared_store.get::<AppState>().expect("state");
+        let (st, r) = boot(&url).await;
         let k = st.kernel.clone();
-        let router = App::routes(&base).to_router::<App>(base.clone(), axum::Router::new()).expect("router");
-        let r = App::after_routes(router, &base).await.expect("layers");
         let tenant = k
             .create_tenant(NewTenant {
                 slug: "acme".into(),
@@ -267,6 +307,35 @@ impl World {
         let mut w = World { k, st: st.clone(), r, tenant, admin, cookie: String::new() };
         w.cookie = w.sign_in("admin@acme.test").await;
         w
+    }
+
+    /// A second replica of the server on the same database (its own memory: key cache, counters, turns).
+    pub async fn replica(&self) -> (AppState, axum::Router) {
+        let url = std::env::var("FERRUM_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_test".into());
+        boot(&url).await
+    }
+
+    /// `method path` on router `r` (this replica or another) with exactly `headers` (an address among them, else none) and
+    /// a JSON body.
+    pub async fn send(&self, r: &axum::Router, method: Method, path: &str, headers: &[(&str, &str)], body: Option<Value>) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(path).header(header::HOST, HOST);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let req = match body {
+            Some(b) => req.header(header::CONTENT_TYPE, "application/json").body(Body::from(b.to_string())),
+            None => req.body(Body::empty()),
+        }
+        .unwrap();
+        let res = r.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    /// `POST …/capabilities/{id}/invoke {input}` through key `pk` on router `r` (another replica), from address `from`.
+    pub async fn invoke_via(&self, r: &axum::Router, pk: &str, id: &str, input: Value, from: &str) -> StatusCode {
+        self.send(r, Method::POST, &format!("/api/pk/{pk}/capabilities/{id}/invoke"), &[("x-forwarded-for", from)], Some(json!({"input": input}))).await.0
     }
 
     /// `method path` on [`HOST`] from `203.0.113.5`, with `cred`, `extra` headers and a JSON body.

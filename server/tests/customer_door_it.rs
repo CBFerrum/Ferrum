@@ -472,3 +472,32 @@ fn a_customer_query_must_be_a_post() {
         assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("post")), "{body}");
     });
 }
+
+#[test]
+#[serial]
+fn uncached_searches_are_counted_per_network() {
+    run(|| async {
+        let w = World::new().await;
+        let pk = w.storefront().await;
+        let ann = w.portal_person("ann@acme.test").await;
+        let (token, _) = w.customer(&pk, ann).await;
+        let auth = format!("Bearer {token}");
+        let path = format!("/api/pk/{pk}/capabilities/shop.cart.list/invoke");
+        let search = |from: &'static str| {
+            let (w, path, auth) = (&w, path.clone(), auth.clone());
+            async move { w.send(&w.r, Method::POST, &path, &[("x-forwarded-for", from), ("authorization", &auth)], Some(json!({"input": {"q": "cart"}}))).await }
+        };
+        for n in 0..ferrum_kernel::door::SEARCHES_A_MINUTE {
+            let (status, body) = search("198.51.100.50").await;
+            assert_eq!(status, StatusCode::OK, "search {n}: {body}");
+        }
+        // Guard: `rate_limit` of `search|{tenant}|{net}` in the door (`SEARCHES_A_MINUTE`).
+        let (status, body) = search("198.51.100.50").await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "the 31st search from one network: {body}");
+        let (status, body) = search("198.51.100.150").await;
+        assert_eq!(status, StatusCode::OK, "another network: {body}");
+        // A list that declares no search refuses `q`.
+        let (status, body) = w.invoke(&pk, "shop.item.list", json!({"q": "mug"}), &[]).await;
+        assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("schema_invalid")), "{body}");
+    });
+}

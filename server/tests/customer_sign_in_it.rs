@@ -321,7 +321,8 @@ fn the_generic_authorize_routes_refuse_a_pk_client() {
     });
 }
 
-/// R4 (API-4's rule, proved with API-5's tokens): two customers see and change only their own.
+/// R4 (API-4's rule, proved with API-5's tokens): two customers see and change only their own. A cart a customer
+/// starts names them in its identity field `shopper`; the portal role every portal person holds reaches carts by it.
 #[test]
 #[serial]
 fn two_customers_see_and_change_only_their_own() {
@@ -331,19 +332,113 @@ fn two_customers_see_and_change_only_their_own() {
         let (ann, bob) = (w.portal_person("ann@acme.test").await, w.portal_person("bob@acme.test").await);
         let (ann_t, _) = w.customer(&pk, ann).await;
         let (bob_t, _) = w.customer(&pk, bob).await;
-        // Each starts a cart: a customer's cart is theirs through what they made (no handle is given to a customer).
-        let start = |t: String, key: &'static str| {
+        let bearer = |t: &str| format!("Bearer {t}");
+        let start = |t: String, note: &'static str| {
             let (w, pk) = (&w, pk.clone());
             async move {
-                w.invoke(&pk, "shop.cart.start", json!({"params": {"note": key}}), &[("authorization", &format!("Bearer {t}")), ("idempotency-key", key)]).await
+                w.invoke(&pk, "shop.cart.start", json!({"params": {"note": note}}), &[("authorization", &format!("Bearer {t}")), ("idempotency-key", note)])
+                    .await
             }
         };
         let (status, a) = start(ann_t.clone(), "ann-cart-1").await;
         assert_eq!(status, StatusCode::OK, "{a}");
         assert!(a.get("handle").is_none(), "no handle for a customer");
-        let (_, b) = start(bob_t, "bob-cart-1").await;
-        let bobs = b["result"]["cart"].clone();
-        let (status, _) = w.invoke(&pk, "shop.cart.view", json!({"id": bobs, "params": {}}), &[("authorization", &format!("Bearer {ann_t}"))]).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "Bob's cart is not Ann's");
+        let (status, b) = start(bob_t.clone(), "bob-cart-1").await;
+        assert_eq!(status, StatusCode::OK, "{b}");
+        let (anns, bobs) = (a["result"]["cart"].clone(), b["result"]["cart"].clone());
+        for (who, token, mine, theirs, note) in [("ann", &ann_t, &anns, &bobs, "ann-cart-1"), ("bob", &bob_t, &bobs, &anns, "bob-cart-1")] {
+            let auth = [("authorization", bearer(token))];
+            let auth: Vec<(&str, &str)> = auth.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            // Their own: read, an action on it, and in their list.
+            let (status, r) = w.invoke(&pk, "shop.cart.read", json!({"id": mine}), &auth).await;
+            assert_eq!((status, r["result"]["note"].as_str()), (StatusCode::OK, Some(note)), "{who} reads their own cart: {r}");
+            let (status, r) = w.invoke(&pk, "shop.cart.view", json!({"id": mine, "params": {}}), &auth).await;
+            assert_eq!(status, StatusCode::OK, "{who} views their own cart: {r}");
+            let (status, r) = w.invoke(&pk, "shop.cart.list", json!({}), &auth).await;
+            let ids: Vec<&serde_json::Value> = r["result"].as_array().map(|rows| rows.iter().map(|x| &x["id"]).collect()).unwrap_or_default();
+            assert_eq!((status, ids), (StatusCode::OK, vec![mine]), "{who}'s list holds their cart only: {r}");
+            // Guard: the portal role's `if_owner` matching the identity field (ctx.rs) and the row scope: the other's is not there.
+            for id in ["shop.cart.read", "shop.cart.view"] {
+                let input = if id.ends_with("view") { json!({"id": theirs, "params": {}}) } else { json!({"id": theirs}) };
+                let (status, r) = w.invoke(&pk, id, input, &auth).await;
+                assert_eq!((status, r["error"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")), "{who} on the other's cart through {id}: {r}");
+            }
+        }
+        // The identity field names each maker.
+        let cart = w.k.get(&w.admin, "Cart", anns.as_str().unwrap().parse().unwrap(), false).await.unwrap();
+        assert_eq!(cart.get("shopper"), Some(&json!(ann.to_string())), "the cart names Ann");
+    });
+}
+
+/// A customer's list pages by `cursor` (A11 2.4 "Lists"): every row once, `next_cursor` null at the end.
+#[test]
+#[serial]
+fn lists_page_by_cursor_without_gaps_or_repeats() {
+    run(|| async {
+        let w = World::new().await;
+        let pk = hosted(&w).await;
+        let ann = w.portal_person("ann@acme.test").await;
+        let (token, _) = w.customer(&pk, ann).await;
+        let auth = format!("Bearer {token}");
+        for n in 0..5 {
+            let key = format!("ann-cart-{n}");
+            let (status, r) = w.invoke(&pk, "shop.cart.start", json!({"params": {"note": key}}), &[("authorization", &auth), ("idempotency-key", &key)]).await;
+            assert_eq!(status, StatusCode::OK, "{r}");
+        }
+        let (mut seen, mut cursor, mut pages) = (vec![], None::<String>, 0);
+        loop {
+            let mut input = json!({"limit": 2});
+            if let Some(c) = &cursor {
+                input["cursor"] = json!(c);
+            }
+            let (status, r) = w.invoke(&pk, "shop.cart.list", input, &[("authorization", &auth)]).await;
+            assert_eq!(status, StatusCode::OK, "{r}");
+            seen.extend(r["result"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap().to_string()));
+            pages += 1;
+            // Guard: `next_cursor` carried from the list's page (capability.rs `list_page`).
+            match r["next_cursor"].as_str() {
+                Some(c) => cursor = Some(c.to_string()),
+                None => break,
+            }
+            assert!(pages < 5, "it ends");
+        }
+        let mut unique = seen.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!((pages, seen.len(), unique.len()), (3, 5, 5), "{seen:?}");
+    });
+}
+
+/// A new address signs itself up by code through the door, where a portal role has public sign-up on (A11 2.7).
+#[test]
+#[serial]
+fn a_new_address_signs_up_by_code_through_the_door() {
+    run(|| async {
+        let w = World::new().await;
+        let pk = hosted(&w).await;
+        let (status, _, body) = w.call(Method::PUT, "/api/admin/roles/Shop%20Customers/signup", Cred::Cookie(&w.cookie), &[], Some(json!({}))).await;
+        assert!(status.is_success(), "{body}");
+        let guard = w.solved("customer.code").await;
+        let (status, _, body) =
+            w.door(Method::POST, &pk, "/customer/code", &[("ferrum-guard", &guard)], Some(json!({"email": "new@acme.test", "name": "New One"}))).await;
+        assert_eq!((status, body["sent"].as_bool()), (StatusCode::OK, Some(true)), "{body}");
+        // Guard: the door asks `request_portal_signup` with a name (client_api `customer_code`): the code was mailed.
+        let mut tx = w.k.db.system_tx().await.unwrap();
+        let mail: Option<String> = sqlx::query_scalar(
+            "select payload::text from outbox where payload::text like '%new@acme.test%' and payload::text like '%is your code for%' order by id desc limit 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let mail = mail.expect("a sign-up code was mailed");
+        let at = mail.find(" is your code for").unwrap();
+        let code = &mail[at - 6..at];
+        let (status, _, tokens) = w.door(Method::POST, &pk, "/customer/token", &[], Some(json!({"email": "new@acme.test", "code": code}))).await;
+        assert_eq!(status, StatusCode::OK, "{tokens}");
+        assert_eq!(tokens["customer"]["name"], "New One", "{tokens}");
+        let (status, _, me) =
+            w.door(Method::GET, &pk, "/customer/me", &[("authorization", &format!("Bearer {}", tokens["access_token"].as_str().unwrap()))], None).await;
+        assert_eq!((status, me["email"].as_str()), (StatusCode::OK, Some("new@acme.test")), "{me}");
     });
 }

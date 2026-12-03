@@ -79,6 +79,18 @@ impl Kernel {
         Ok(())
     }
 
+    /// The portal role a customer app's code sign-up makes people (A11 2.7 "Headless sign-in by code"): the workspace's
+    /// portal role with public sign-up on, the first by name when several are.
+    pub async fn door_signup_role(&self, tenant: Uuid) -> Result<Option<String>> {
+        let mut tx = self.db.tenant_tx(tenant).await?;
+        let role = sqlx::query_scalar("select name from role where tenant_id = $1 and portal and public_signup is not null order by name limit 1")
+            .bind(tenant)
+            .fetch_optional(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(role)
+    }
+
     /// Someone outside asks to sign up as `req.role` from network address `network`: mailed a code to confirm, or, an
     /// address that is a portal person's already, the usual sign-in code; anyone else's, nothing. The same answer
     /// whichever. Refused when the workspace has no public sign-up for the role, the address is not of a domain it is

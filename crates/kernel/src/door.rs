@@ -36,6 +36,8 @@ pub fn key_shaped(key: &str) -> bool {
 const MAX_KEYS: i64 = 20;
 /// At most this many handles one request sends.
 pub const MAX_HANDLES: usize = 5;
+/// Uncached searches a minute per network and workspace (A11 2.8).
+pub const SEARCHES_A_MINUTE: u32 = 30;
 /// The largest input the door takes (A11 2.8 "Bounds").
 pub const MAX_INPUT: usize = 64 * 1024;
 
@@ -675,6 +677,16 @@ impl Kernel {
                 std::time::Duration::from_secs(rate.seconds.into()),
                 rate.max,
                 "too many calls of this operation; wait a little",
+            )
+            .await?;
+        }
+        // Searches: 30 uncached a minute per network and workspace (A11 2.8 "Counted limits"); a door list is never cached.
+        if matches!(cap.operation, Operation::List) && req.input.get("q").and_then(Value::as_str).is_some_and(|q| !q.trim().is_empty()) {
+            self.rate_limit(
+                &format!("search|{}|{net}", key.tenant_id),
+                std::time::Duration::from_secs(60),
+                SEARCHES_A_MINUTE,
+                "too many searches from here; wait a little",
             )
             .await?;
         }

@@ -323,6 +323,7 @@ Doors outside the kernel allowed: 310
 | `server/src/controllers/admin.rs` | PUT | `/api/admin/roles/{role}/permissions` | `set_permission` | administration |
 | `server/src/controllers/admin.rs` | PUT | `/api/admin/roles/{role}/portal` | `set_role_portal` | administration |
 | `server/src/controllers/admin.rs` | PUT | `/api/admin/roles/{role}/signup` | `set_role_signup` | administration |
+| `server/src/controllers/admin.rs` | PUT | `/api/admin/roles/{role}/visitor` | `set_role_visitor` | administration |
 | `server/src/controllers/admin.rs` | PUT | `/api/admin/scim/groups/{id}/roles` | `map_scim_group` | administration |
 | `server/src/controllers/admin.rs` | PUT | `/api/admin/settings` | `put_settings` | administration |
 | `server/src/controllers/admin.rs` | PUT | `/api/admin/sso/{id}` | `update_sso` | administration |
@@ -339,6 +340,14 @@ Doors outside the kernel allowed: 310
 | `server/src/controllers/agents.rs` | POST | `/api/agents/{id}/pause` | `pause` | identity |
 | `server/src/controllers/agents.rs` | POST | `/api/agents/{id}/resume` | `resume` | identity |
 | `server/src/controllers/agents.rs` | POST | `/api/agents/{id}/revoke` | `revoke` | identity |
+| `server/src/controllers/api_admin.rs` | DELETE | `/api/admin/integrations/{id}` | `delete_integration` | administration |
+| `server/src/controllers/api_admin.rs` | DELETE | `/api/admin/publishable-keys/{id}` | `revoke_publishable` | administration |
+| `server/src/controllers/api_admin.rs` | PATCH | `/api/admin/publishable-keys/{id}` | `update_publishable` | administration |
+| `server/src/controllers/api_admin.rs` | POST | `/api/admin/integrations/{id}/keys` | `integration_key` | administration |
+| `server/src/controllers/api_admin.rs` | POST | `/api/admin/integrations` | `create_integration` | administration |
+| `server/src/controllers/api_admin.rs` | POST | `/api/admin/publishable-keys/{id}/renderer` | `renderer` | administration |
+| `server/src/controllers/api_admin.rs` | POST | `/api/admin/publishable-keys` | `create_publishable` | administration |
+| `server/src/controllers/api_admin.rs` | PUT | `/api/admin/api/apps/{app}` | `set_level` | administration |
 | `server/src/controllers/apps.rs` | DELETE | `/api/admin/apps/store` | `uninstall` | administration |
 | `server/src/controllers/apps.rs` | DELETE | `/api/admin/apps/upload` | `uninstall` | administration |
 | `server/src/controllers/apps.rs` | DELETE | `/api/admin/apps/{id}` | `uninstall` | administration |
@@ -365,6 +374,7 @@ Doors outside the kernel allowed: 310
 | `server/src/controllers/auth.rs` | POST | `/api/auth/2fa/disable` | `two_factor_disable` | identity |
 | `server/src/controllers/auth.rs` | POST | `/api/auth/2fa/enable` | `two_factor_enable` | identity |
 | `server/src/controllers/auth.rs` | POST | `/api/auth/2fa/recovery-codes` | `two_factor_recovery_codes` | identity |
+| `server/src/controllers/auth.rs` | POST | `/api/auth/api_keys/{id}/rotate` | `rotate_key` | identity |
 | `server/src/controllers/auth.rs` | POST | `/api/auth/api_keys` | `create_key` | identity |
 | `server/src/controllers/auth.rs` | POST | `/api/auth/code` | `send_code` | identity |
 | `server/src/controllers/auth.rs` | POST | `/api/auth/code/sign-in` | `sign_in_with_code` | identity |
@@ -391,6 +401,12 @@ Doors outside the kernel allowed: 310
 | `server/src/controllers/auth.rs` | POST | `/api/auth/step-up/provider` | `step_up_provider` | identity |
 | `server/src/controllers/auth.rs` | POST | `/api/auth/step-up/provider/finish` | `step_up_provider_finish` | identity |
 | `server/src/controllers/auth.rs` | POST | `/api/auth/token` | `page_token` | identity |
+| `server/src/controllers/client_api.rs` | POST | `/api/pk/{key}/capabilities/{id}/invoke` | `invoke` | protocol: the customer door (a customer-facing app with a publishable key; the catalog operations through the gate) |
+| `server/src/controllers/client_api.rs` | POST | `/api/pk/{key}/customer/code` | `customer_code` | identity |
+| `server/src/controllers/client_api.rs` | POST | `/api/pk/{key}/customer/logout_all` | `customer_logout_all` | identity |
+| `server/src/controllers/client_api.rs` | POST | `/api/pk/{key}/customer/logout` | `customer_logout` | identity |
+| `server/src/controllers/client_api.rs` | POST | `/api/pk/{key}/customer/token` | `customer_token_route` | identity |
+| `server/src/controllers/client_api.rs` | POST | `/api/pk/{key}/token` | `token` | identity |
 | `server/src/controllers/collab.rs` | DELETE | `/api/comments/{id}` | `delete_comment` | collaboration |
 | `server/src/controllers/collab.rs` | DELETE | `/api/files/{id}` | `delete_file` | collaboration |
 | `server/src/controllers/collab.rs` | PATCH | `/api/comments/{id}` | `edit_comment` | collaboration |
@@ -480,6 +496,7 @@ Doors outside the kernel allowed: 310
 | `server/src/controllers/notifications.rs` | PUT | `/api/push` | `push_on` | collaboration |
 | `server/src/controllers/oauth.rs` | POST | `/api/oauth/authorize` | `authorize` | identity |
 | `server/src/controllers/oauth.rs` | POST | `/oauth/authorize` | `consent_answer` | identity |
+| `server/src/controllers/oauth.rs` | POST | `/oauth/pk/{key}/authorize` | `customer_authorize` | identity |
 | `server/src/controllers/oauth.rs` | POST | `/oauth/register` | `register` | identity |
 | `server/src/controllers/oauth.rs` | POST | `/oauth/revoke` | `revoke` | identity |
 | `server/src/controllers/oauth.rs` | POST | `/oauth/token` | `token` | identity |

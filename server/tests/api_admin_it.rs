@@ -133,3 +133,34 @@ fn a_live_key_refuses_a_private_scheme_or_another_origins_redirect() {
         assert!(body["key"].as_str().is_some_and(|k| k.starts_with("pk_live_")), "{body}");
     });
 }
+
+#[test]
+#[serial]
+fn making_a_role_a_visitor_checks_every_rule() {
+    run(|| async {
+        let w = World::new().await;
+        let rule = |r: serde_json::Value| async move {
+            let (status, _, body) = w.call(Method::PUT, "/api/admin/roles/Browsers/permissions", Cred::Cookie(&w.cookie), &[], Some(r)).await;
+            (status, body)
+        };
+        let (status, body) = rule(json!({"entity": "Item", "read": true, "write": true})).await;
+        assert!(status.is_success(), "a staff role's rule: {body}");
+        // Guard: every rule on the role checked against rule 10 in `set_role_visitor`.
+        let (status, body) = w.confirmed(Method::PUT, "/api/admin/roles/Browsers/visitor", json!({"visitor": true})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(body.to_string().contains("write"), "the rule that must change is named: {body}");
+        let (status, body) = rule(json!({"entity": "Item", "read": true})).await;
+        assert!(status.is_success(), "{body}");
+        // Confirmed for that change, it is a visitor role.
+        let (status, _, body) = w.call(Method::PUT, "/api/admin/roles/Browsers/visitor", Cred::Cookie(&w.cookie), &[], Some(json!({"visitor": true}))).await;
+        assert_eq!((status, body["error"].as_str()), (StatusCode::FORBIDDEN, Some("step_up")), "{body}");
+        let (status, body) = w.confirmed(Method::PUT, "/api/admin/roles/Browsers/visitor", json!({"visitor": true})).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        // Guard: a visitor role's new rule is checked as well (`set_role_permission_in`), and confirmed.
+        let (status, body) = w.confirmed(Method::PUT, "/api/admin/roles/Browsers/permissions", json!({"entity": "Cart", "read": true, "write": true})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        // A portal role is never a visitor role.
+        let (status, body) = w.confirmed(Method::PUT, "/api/admin/roles/Shop%20Customers/visitor", json!({"visitor": true})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    });
+}

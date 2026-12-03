@@ -791,6 +791,15 @@ pub(crate) async fn check_input(
             if input.get("limit").and_then(Value::as_u64).is_some_and(|n| n > u64::from(api.limit)) {
                 return Err(input_refused("/limit", &format!("at most {}", api.limit)));
             }
+            // `q` only where the list declares a search, at most 100 characters (A11 2.8 "Searches").
+            if let Some(q) = input.get("q").filter(|q| !q.is_null()) {
+                if !api.search {
+                    return Err(input_refused("/q", "this list is not searched"));
+                }
+                if !q.as_str().is_some_and(|q| q.chars().count() <= 100) {
+                    return Err(input_refused("/q", "at most 100 characters"));
+                }
+            }
         }
         Operation::Read => {
             ent.def.api.as_ref().and_then(|a| a.read.as_ref()).filter(|r| r.audience >= who).ok_or_else(|| gone(&cap.id))?;

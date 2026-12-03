@@ -229,6 +229,19 @@ async fn set_role_portal(Auth(ctx): Auth, State(app): State<AppContext>, Path(ro
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Visitor {
+    visitor: bool,
+}
+
+/// `PUT /api/admin/roles/{role}/visitor {visitor}` (A11 2.12): a visitor role or not; an administrator at a screen,
+/// confirming that change (R13, R24); every rule on the role checked against rule 10.
+async fn set_role_visitor(Auth(ctx): Auth, State(app): State<AppContext>, Path(role): Path<String>, Json(v): Json<Visitor>) -> ApiResult<Response> {
+    app_state(&app)?.kernel.set_role_visitor(&ctx, role.trim(), v.visitor).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 /// `PUT /api/admin/roles/{role}/signup {domains?, passes?}` turns a portal role's public sign-up on; `null` turns it off.
 async fn set_role_signup(Auth(ctx): Auth, State(app): State<AppContext>, Path(role): Path<String>, Json(s): Json<Option<PortalSignup>>) -> ApiResult<Response> {
     app_state(&app)?.kernel.set_portal_signup(&ctx, role.trim(), s.as_ref()).await?;
@@ -1032,6 +1045,7 @@ pub fn routes() -> Routes {
         .add("/admin/roles", get(list_roles))
         .add("/admin/roles/{role}/permissions", put(set_permission))
         .add("/admin/roles/{role}/portal", put(set_role_portal))
+        .add("/admin/roles/{role}/visitor", put(set_role_visitor))
         .add("/admin/roles/{role}/signup", put(set_role_signup))
         .add("/admin/personal-data", get(personal_data))
         .add("/admin/personal-data/erase", post(erase_personal_data))

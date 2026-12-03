@@ -3726,6 +3726,8 @@ dependencies = [
  "ferrum-wms",
  "futures-util",
  "hex",
+ "hyper",
+ "hyper-util",
  "jsonwebtoken",
  "lettre",
  "loco-rs",

@@ -175,6 +175,10 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 yrs = { version = "=0.28.0", features = ["sync"] }
 loco-rs = { version = "~1.2", default-features = false, features = ["auth", "cli", "cache_inmem", "worker", "storage_aws_s3"] }
 axum = { version = "0.8", features = ["multipart", "ws"] }
+# The listener's own head limits (A11 2.8 "Request head", R19): axum::serve sets none, so the server builds its connections.
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "service", "tokio", "http1", "http2"] }
+tower = { version = "0.5", features = ["util"] }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

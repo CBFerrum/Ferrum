@@ -89,6 +89,9 @@ pub struct Receipt {
     /// A repeat of an action whose result has fields given once: that they were, and what to do.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answered_once: Option<String>,
+    /// A `list`'s next page (A11 2.4 "Lists"): pass it back as `cursor`; none at the end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 fn refused(code: Code, message: impl Into<String>) -> Error {
@@ -273,6 +276,8 @@ fn entity_capabilities(k: &Kernel, ctx: &Ctx, ent: &EffEntity) -> Vec<Capability
                     ("filters".into(), json!({"type": "array", "description": "[[field, op, value], ...] as the list API takes them"})),
                     ("sort".into(), json!({"type": "string"})),
                     ("limit".into(), json!({"type": "integer", "minimum": 1, "maximum": LIST_LIMIT})),
+                    ("cursor".into(), json!({"type": "string", "maxLength": 500, "description": "the next_cursor of the page before"})),
+                    ("q".into(), json!({"type": "string", "maxLength": 100, "description": "text the title or search fields hold"})),
                 ]),
                 vec![],
             ),
@@ -769,8 +774,11 @@ impl Kernel {
         }
         cap.check_input(&inv.input)?;
         if !cap.effect.changes() {
-            let result = self.carry_out(ctx, tx, &cap, &inv.input, None).await?;
-            return Ok(Receipt { capability: cap.id, version: cap.version, effect_key: None, repeated: false, result, answered_once: None });
+            let (result, next_cursor) = match &cap.operation {
+                Operation::List => self.list_page(ctx, tx, &cap, &inv.input).await?,
+                _ => (self.carry_out(ctx, tx, &cap, &inv.input, None).await?, None),
+            };
+            return Ok(Receipt { capability: cap.id, version: cap.version, effect_key: None, repeated: false, result, answered_once: None, next_cursor });
         }
         let Some(key) = inv.effect_key.as_deref().filter(|k| !k.trim().is_empty()) else {
             return Err(refused(Code::SchemaInvalid, format!("{} changes something, so it needs a logical effect key", cap.id)));
@@ -845,7 +853,15 @@ impl Kernel {
         .bind(record)
         .execute(&mut **tx)
         .await?;
-        Ok(Receipt { capability: cap.id, version: cap.version, effect_key: Some(key.to_string()), repeated: false, result, answered_once: None })
+        Ok(Receipt {
+            capability: cap.id,
+            version: cap.version,
+            effect_key: Some(key.to_string()),
+            repeated: false,
+            result,
+            answered_once: None,
+            next_cursor: None,
+        })
     }
 
     /// Receipts past the retention their capability declares (`retention_days`): hourly, from [`Kernel::maintenance`].
@@ -892,10 +908,26 @@ impl Kernel {
             repeated: true,
             result: shown,
             answered_once,
+            next_cursor: None,
         })
     }
 
     /// The owning app's operation, through the kernel path a person's request takes.
+    /// A `list` capability's page and the cursor of the next (A11 2.4 "Lists"): `cursor` and `q` as the list API takes
+    /// them; nothing is counted.
+    async fn list_page(&self, ctx: &Ctx, tx: &mut Tx, cap: &Capability, input: &Value) -> Result<(Value, Option<String>)> {
+        let entity = cap.entity.as_deref().unwrap_or_default();
+        let filters = crate::query::parse_filters(input.get("filters").unwrap_or(&Value::Null))?;
+        let limit = input.get("limit").and_then(Value::as_u64).map_or(LIST_LIMIT, |n| (n as u32).clamp(1, LIST_LIMIT));
+        let sort = input.get("sort").and_then(Value::as_str).map(str::to_string);
+        let cursor = input.get("cursor").and_then(Value::as_str).map(str::to_string);
+        let search = input.get("q").and_then(Value::as_str).map(str::to_string);
+        // A caller's list: the one path, which refuses a filter or sort on a field the caller cannot read.
+        let q = crate::query::ListQuery { filters, sort, limit: Some(limit), cursor, search, ..Default::default() };
+        let page = self.list_tx(ctx, tx, entity, &q, crate::ctx::Action::Read).await?;
+        Ok((Value::Array(page.rows.into_iter().map(Value::Object).collect()), page.next_cursor))
+    }
+
     async fn carry_out(&self, ctx: &Ctx, tx: &mut Tx, cap: &Capability, input: &Value, key: Option<&str>) -> Result<Value> {
         let entity = cap.entity.as_deref().unwrap_or_default();
         let id = || -> Result<Uuid> {
@@ -916,15 +948,7 @@ impl Kernel {
         let record = |d: Doc| Value::Object(d);
         Ok(match &cap.operation {
             Operation::Read => record(self.get_tx(ctx, tx, entity, id()?, false).await?),
-            Operation::List => {
-                let filters = crate::query::parse_filters(input.get("filters").unwrap_or(&Value::Null))?;
-                let limit = input.get("limit").and_then(Value::as_u64).map_or(LIST_LIMIT, |n| (n as u32).clamp(1, LIST_LIMIT));
-                let sort = input.get("sort").and_then(Value::as_str).map(str::to_string);
-                // A caller's list: the one path, which refuses a filter or sort on a field the caller cannot read.
-                let q = crate::query::ListQuery { filters, sort, limit: Some(limit), ..Default::default() };
-                let page = self.list_tx(ctx, tx, entity, &q, crate::ctx::Action::Read).await?;
-                Value::Array(page.rows.into_iter().map(Value::Object).collect())
-            }
+            Operation::List => self.list_page(ctx, tx, cap, input).await?.0,
             Operation::Create => {
                 let doc = self.insert_tx(ctx, tx, entity, object("values")?).await?;
                 if input.get("submit").and_then(Value::as_bool) == Some(true) {
