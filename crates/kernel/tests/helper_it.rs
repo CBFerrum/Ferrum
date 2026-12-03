@@ -32,6 +32,22 @@ fn work(input: &[u8], args: &Value) -> Result<Vec<u8>, String> {
         }
         Some("flood") => Ok(vec![b'x'; 1 << 20]),
         Some("panic") => panic!("a parser's bug"),
+        // Where it runs: its working directory, whether that was empty and private, and how many variables it was given.
+        Some("where") => {
+            let dir = std::env::current_dir().map_err(|e| e.to_string())?;
+            let empty = std::fs::read_dir(&dir).map_err(|e| e.to_string())?.next().is_none();
+            #[cfg(unix)]
+            let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&dir).map_err(|e| e.to_string())?.permissions()) & 0o777;
+            #[cfg(not(unix))]
+            let mode = 0o700;
+            Ok(serde_json::to_vec(&json!({"dir": dir, "empty": empty, "mode": mode, "vars": std::env::vars_os().count()})).unwrap())
+        }
+        // Starts a process of its own (marked by its argument), then outlives its wall time.
+        Some("fork") => {
+            std::process::Command::new("/bin/sleep").arg(args["marker"].as_str().unwrap_or("59")).spawn().map_err(|e| e.to_string())?;
+            std::thread::sleep(Duration::from_secs(60));
+            Ok(vec![])
+        }
         _ => Err("not a file it reads".into()),
     }
 }
@@ -127,8 +143,10 @@ async fn scenario() {
     sqlx::raw_sql("drop schema if exists public cascade; drop schema if exists vault cascade; create schema public;").execute(&db.pool).await.expect("reset");
     let catalog = Catalog::load_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages")).expect("catalog");
     let seen = Arc::default();
-    let settings = KernelSettings { pdf_url: Some(gotenberg(Arc::clone(&seen)).await), ..Default::default() };
-    let k = Kernel::boot(db, catalog, hooks(), settings, None).await.expect("boot");
+    // A pass-through in place of the operator's sandbox: what the platform enforces by itself is what is tested here.
+    let settings =
+        KernelSettings { pdf_url: Some(gotenberg(Arc::clone(&seen)).await), helper_sandbox: Some(vec!["/usr/bin/env".into()]), ..Default::default() };
+    let k = Kernel::boot(db, catalog.clone(), hooks(), settings, None).await.expect("boot");
     k.set_file_store(Arc::new(MemFiles::default()));
     let tenant = k
         .create_tenant(NewTenant {
@@ -170,6 +188,38 @@ async fn scenario() {
     // ── a_panicking_helper_is_an_invalid_file_not_a_crash ──
     invalid(k.run_helper("tool.work", &json!({"do": "panic"}), b"x", limits()).await, "stopped", "a panic");
     assert_eq!(k.run_helper("tool.work", &json!({"do": "echo"}), b"still here", limits()).await.unwrap(), b"still here");
+
+    // ── without_a_sandbox_every_helper_is_refused ──
+    let url = std::env::var("FERRUM_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_test".into());
+    let bare_db = Db::connect(DbConfig { url, max_connections: 2, ..Default::default() }).await.expect("connect");
+    let bare = Kernel::boot(bare_db, catalog, hooks(), KernelSettings::default(), None).await.expect("boot without a sandbox");
+    match bare.run_helper("tool.work", &json!({"do": "echo"}), b"x", limits()).await {
+        Err(Error::Unavailable(m)) => assert_eq!(m, helper::NOT_CONFIGURED),
+        other => panic!("no sandbox, no helper: {other:?}"),
+    }
+
+    // ── a_helper_runs_in_a_private_empty_directory_with_no_environment_and_it_is_gone_afterwards ──
+    let seen_at = |out: Vec<u8>| serde_json::from_slice::<Value>(&out).unwrap();
+    let first = seen_at(k.run_helper("tool.work", &json!({"do": "where"}), b"", limits()).await.unwrap());
+    let second = seen_at(k.run_helper("tool.work", &json!({"do": "where"}), b"", limits()).await.unwrap());
+    let dir = std::path::PathBuf::from(first["dir"].as_str().unwrap());
+    assert!(dir.file_name().unwrap().to_string_lossy().starts_with("ferrum-helper-"), "its own directory: {first}");
+    assert_ne!(first["dir"], second["dir"], "a new one each run");
+    assert_eq!((first["empty"].clone(), first["mode"].clone(), first["vars"].clone()), (json!(true), json!(0o700), json!(0)), "{first}");
+    assert!(!dir.exists(), "removed when the run ended");
+
+    // ── a_helper_past_its_wall_time_is_killed_with_what_it_started ──
+    let marker = format!("58.{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos());
+    invalid(k.run_helper("tool.work", &json!({"do": "fork", "marker": marker}), b"x", Limits { wall_secs: 2, ..limits() }).await, "took longer", "fork");
+    let running = || {
+        let ps = std::process::Command::new("ps").args(["-axo", "command="]).output().unwrap();
+        String::from_utf8_lossy(&ps.stdout).lines().any(|l| l.contains(&format!("sleep {marker}")))
+    };
+    let waited = Instant::now();
+    while running() && waited.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!running(), "the process it started went with its group");
 
     // ── read_file_to_streams_and_refuses_what_ctx_cannot_download ──
     let data: Vec<u8> = (0..(9u32 << 20)).map(|i| (i % 253) as u8).collect();
@@ -243,4 +293,22 @@ async fn scenario() {
         .unwrap();
     tx.commit().await.unwrap();
     assert!(!held(k.clone()).await, "a released hold holds nothing");
+
+    // ── an_index_an_interrupted_migration_left_half_built_is_built_again ──
+    sqlx::raw_sql("drop index file_object_rescan; delete from _sqlx_migrations where version = 20261201000007").execute(&k.db.direct).await.unwrap();
+    // A concurrent build that fails part way leaves its index behind, INVALID, under the migration's name.
+    let failed = sqlx::query("create index concurrently file_object_rescan on file_object ((1 / (length(storage_key) * 0)))").execute(&k.db.direct).await;
+    assert!(failed.is_err(), "the stand-in build fails on the rows there are");
+    let index = || async {
+        sqlx::query_as::<_, (bool, String)>(
+            "select i.indisvalid, pg_get_indexdef(i.indexrelid) from pg_index i where i.indexrelid = 'file_object_rescan'::regclass",
+        )
+        .fetch_one(&k.db.direct)
+        .await
+        .unwrap()
+    };
+    assert!(!index().await.0, "left half built");
+    k.db.migrate().await.expect("the migration runs again");
+    let (valid, def) = index().await;
+    assert!(valid && def.contains("created_at"), "built again, whole: {def}");
 }
