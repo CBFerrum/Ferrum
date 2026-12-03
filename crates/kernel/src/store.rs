@@ -295,6 +295,10 @@ fn row_columns(row: &Value, extra: &[&str]) -> String {
 }
 
 pub async fn insert_row(tx: &mut Tx, schema: &Schema, ent: &EffEntity, tenant: Uuid, doc: &Doc) -> Result<()> {
+    // What the create sets: a field left empty or at its default is no choice of the caller's (A2-A3 §2.7.4).
+    let set: Doc =
+        doc.iter().filter(|(k, v)| !v.is_null() && ent.field(k).is_none_or(|f| f.default.as_ref() != Some(*v))).map(|(k, v)| (k.clone(), v.clone())).collect();
+    crate::agent::guard_write(ent, ferrum_logic::capability::Operation::Create, &set, doc.get("docstatus").and_then(Value::as_i64) == Some(1))?;
     let row = row_json(ent, doc, tenant, None);
     let cols = row_columns(&row, &["created_at", "updated_at"]);
     let sql = format!(
@@ -308,6 +312,8 @@ pub async fn insert_row(tx: &mut Tx, schema: &Schema, ent: &EffEntity, tenant: U
 }
 
 pub async fn update_row(tx: &mut Tx, schema: &Schema, ent: &EffEntity, tenant: Uuid, doc: &Doc, old: &Doc) -> Result<()> {
+    let changed: Doc = doc.iter().filter(|(k, v)| old.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    crate::agent::guard_update(ent, &changed)?;
     let id = doc_id(doc)?;
     let ext = existing_ext(tx, &ent.table, tenant, &[id]).await?;
     let row = row_json(ent, doc, tenant, ext.get(&id));
@@ -444,6 +450,7 @@ pub async fn set_child_rows(tx: &mut Tx, table: &str, cent: &EffEntity, tenant: 
 }
 
 pub async fn delete_row(tx: &mut Tx, ent: &EffEntity, tenant: Uuid, id: Uuid) -> Result<u64> {
+    crate::agent::guard_write(ent, ferrum_logic::capability::Operation::Delete, &Doc::new(), false)?;
     let sql = format!("/* ferrum:write */ delete from {} a where a.tenant_id = $1 and a.id = $2{}", q(&ent.table), entity_predicate(ent, "a"));
     let n = sqlx::query(AssertSqlSafe(sql)).bind(tenant).bind(id).execute(&mut **tx).await?.rows_affected();
     // A package's record takes the lines a customization added to it (custom records under its id, BD-06), also
@@ -461,6 +468,10 @@ pub async fn set_values(tx: &mut Tx, ent: &EffEntity, tenant: Uuid, id: Uuid, va
 
 /// Like `set_values`, for a row of an explicit table (child tables live in per-parent tables).
 pub async fn set_values_in(tx: &mut Tx, table: &str, ent: &EffEntity, tenant: Uuid, id: Uuid, values: &Doc) -> Result<()> {
+    // A child row's change is its parent's update, guarded by the caller that knows the parent (doc.rs).
+    if table == ent.table {
+        crate::agent::guard_update(ent, values)?;
+    }
     // A custom entity's unique keys are kept by saves (`keep_keys`); derived values never touch them.
     if ent.custom
         && let Some(k) = values.keys().find(|k| ent.unique_keys().iter().flatten().any(|f| f == *k))

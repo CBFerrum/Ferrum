@@ -33,6 +33,7 @@ const ENTITY: &str = r#"name: Quote
 label: Quote
 kind: master
 title_field: title
+agent: {money: false, decides: false, sends: false}
 fields:
   - {name: title, label: Title, type: data}
   - {name: region, label: Region, type: data}

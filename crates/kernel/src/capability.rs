@@ -711,6 +711,15 @@ impl Kernel {
     /// Capability `cap` run in `tx` as `inv` asks, its receipt naming `caller`, the app whose call it is
     /// ([`Kernel::call_tx`]); none for everyone else.
     async fn run_capability(&self, ctx: &Ctx, tx: &mut Tx, cap: Capability, inv: &Invocation, caller: Option<&str>) -> Result<Receipt> {
+        // Inside an agent's run every capability run (the call, an effect's invoke, call_tx) is within what the run
+        // allows (A2-A3 §2.4 row 1, §2.7.4 `step`); its consumers are the kernel's to ask once queued work is (part d).
+        if let Some(run) = crate::db::Trace::run() {
+            let classes = ferrum_meta::agents::classes(&ctx.schema, &cap, &inv.input, &ferrum_meta::agents::Alone);
+            if let Some(c) = classes.iter().find(|c| !run.allow.contains(c)) {
+                let message = format!("{} would be {}, which this call was not allowed", cap.label, c.as_str());
+                return Err(Error::Refused { code: "agent_step", status: 403, message, pointer: None });
+            }
+        }
         if let Some(v) = &inv.version
             && v != &cap.version
         {

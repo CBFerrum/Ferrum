@@ -1166,6 +1166,11 @@ impl Kernel {
     /// its targets kept, a new version, the history entry `audit_action` and the `transitioned` event. Masked for `ctx`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn write_state(&self, ctx: &Ctx, tx: &mut Tx, ent: &EffEntity, id: Uuid, doc: &Doc, to: &str, audit_action: &str) -> Result<Doc> {
+        // The transition it is, or (an approval's rejection) every transition into the state (A2-A3 §2.7.4).
+        match audit_action.strip_prefix("workflow:") {
+            Some(action) => crate::agent::guard_write(ent, ferrum_logic::capability::Operation::Transition(action.to_string()), &Doc::new(), false)?,
+            None => crate::agent::guard_update(ent, &Doc::from_iter([("workflow_state".to_string(), json!(to))]))?,
+        }
         let version = version_of(doc);
         // The record's targets see it in its new state; what they keep is written with it.
         let mut next = doc.clone();
@@ -1297,6 +1302,8 @@ impl Kernel {
     /// Derived-field update on one child row (e.g. delivered/billed quantities on order lines).
     pub async fn set_child_values_tx(&self, ctx: &Ctx, tx: &mut Tx, parent: &str, table_field: &str, row_id: Uuid, values: Doc) -> Result<()> {
         let ent = self.entity(ctx, parent)?;
+        // A child row's change is its parent's update (A2-A3 §2.7.4).
+        crate::agent::guard_update(&ent, &Doc::from_iter([(table_field.to_string(), json!([]))]))?;
         let info = ent.children.get(table_field).ok_or_else(|| Error::Internal(format!("{parent} has no table {table_field}")))?;
         let cent = self.entity(ctx, &info.entity)?;
         let mut normalized = Doc::new();
@@ -1324,6 +1331,8 @@ impl Kernel {
     /// without the parent's hooks or a new version.
     pub async fn set_child_rows_tx(&self, ctx: &Ctx, tx: &mut Tx, parent: &str, table_field: &str, parent_id: Uuid, rows: Vec<Doc>) -> Result<()> {
         let ent = self.entity(ctx, parent)?;
+        // A child row's change is its parent's update (A2-A3 §2.7.4).
+        crate::agent::guard_update(&ent, &Doc::from_iter([(table_field.to_string(), json!([]))]))?;
         let info = ent.children.get(table_field).ok_or_else(|| Error::Internal(format!("{parent} has no table {table_field}")))?;
         let cent = self.entity(ctx, &info.entity)?;
         let mut out = Vec::with_capacity(rows.len());

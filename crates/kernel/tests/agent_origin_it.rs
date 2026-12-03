@@ -8,7 +8,7 @@ use ferrum_kernel::capability::Invocation;
 use ferrum_kernel::{Ctx, Kernel, KernelSettings, Result, Trace};
 use ferrum_meta::Package;
 use ferrum_meta::agents::Class;
-use ferrum_testkit::{Kit, Workspace, agent_run, database, refused, run, uid};
+use ferrum_testkit::{Kit, Workspace, agent_run, database, obj, refused, run, uid};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -39,6 +39,15 @@ agent:
   money: {amount: total}
   decides: [approved_by]
   sends: false
+actions:
+  - name: approve
+    label: Approve
+    permission: write
+    contract:
+      effect: transactional_action
+      returns: {type: object}
+      completion: The order is approved
+      agent: {money: false, destructive: false, decides: true}
 "#;
 
 fn package() -> Package {
@@ -114,11 +123,21 @@ fn only_the_kernels_writers_write_in_an_agents_call_and_only_in_its_own_transact
 #[test]
 fn an_agents_request_with_no_run_writes_nothing() {
     run(async {
-        let (kit, _ws, clerk) = workspace("fence-norun").await;
+        let (kit, ws, clerk) = workspace("fence-norun").await;
         let k = &kit.k;
         // An agent's request the gate has not let run (none opened): its transactions write no record.
-        let marked = Trace { agent: Arc::new(std::sync::OnceLock::from(Uuid::now_v7())), ..Trace::default() };
-        let r = marked.scope(async { k.invoke(&clerk, create("Stray", "fence-norun-1")).await }).await;
+        let marked = || Trace { agent: Arc::new(std::sync::OnceLock::from(Uuid::now_v7())), ..Trace::default() };
+        let r = marked().scope(async { k.invoke(&clerk, create("Stray", "fence-norun-1")).await }).await;
+        refused(r, "agent step", "an agent's request changes nothing outside its call");
+        // Nor does a kernel statement that no writer guarded: the database refuses it without a run.
+        let r = marked()
+            .scope(async {
+                let mut tx = k.db.tenant_tx(ws.tenant).await?;
+                let sql = "/* ferrum:write */ insert into job (tenant_id, id, kind, payload) values ($1, $2, 'stray', '{}')";
+                sqlx::query(sql).bind(ws.tenant).bind(Uuid::now_v7()).execute(&mut *tx).await?;
+                Ok::<_, ferrum_kernel::Error>(())
+            })
+            .await;
         refused(r, "agent fence", "only in its own transaction");
     });
 }
@@ -179,5 +198,35 @@ fn every_entity_and_child_table_has_the_fence_with_its_entitys_classification() 
         );
         let unfenced: Vec<&String> = tables.iter().filter(|t| !fenced.contains_key(t.as_str())).collect();
         assert!(unfenced.is_empty(), "tables of the workspace's entities without the fence: {unfenced:?}");
+    });
+}
+
+#[test]
+fn a_change_beyond_its_runs_classes_is_refused_before_it_is_written() {
+    run(async {
+        let (kit, ws, clerk) = workspace("guard-row").await;
+        let k = &kit.k;
+        let agent = Uuid::now_v7();
+        let plain = [Class::Transactional];
+        let id = uid(&agent_run(agent, &plain, false, k.invoke(&clerk, create("Guarded", "guard-1"))).await.unwrap().result);
+        // A kernel writer deciding (approved_by) in the call's own transaction: refused before its statement.
+        let decided = agent_run(agent, &plain, false, async {
+            let mut tx = k.db.tenant_tx(ws.tenant).await?;
+            if let Some(run) = claim_run() {
+                open_run(&mut tx, &run).await?;
+            }
+            let schema = k.registry.schema(ws.tenant).await?;
+            let order = schema.entity("Order").expect("Order");
+            ferrum_kernel::store::set_values(&mut tx, order, ws.tenant, id, &obj(json!({"approved_by": "someone"}))).await
+        })
+        .await;
+        refused(decided, "agent step", "Order update would be decides");
+        // The call itself: an action that decides, and a submit that moves money, each refused at its step unless allowed.
+        let approve = Invocation::new("origintest.order.approve", json!({"id": id, "params": {}})).key("guard-2");
+        refused(agent_run(agent, &plain, false, k.invoke(&clerk, approve)).await, "agent step", "would be decides");
+        let submit = |key: &str| Invocation::new("origintest.order.submit", json!({"id": id})).key(key);
+        refused(agent_run(agent, &plain, false, k.invoke(&clerk, submit("guard-3"))).await, "agent step", "would be money");
+        let money = [Class::Transactional, Class::Money];
+        agent_run(agent, &money, false, k.invoke(&clerk, submit("guard-4"))).await.expect("a run allowing money submits it");
     });
 }
