@@ -6,6 +6,7 @@ use crate::state::app_state;
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue};
+use ferrum_kernel::auth::Held;
 use ferrum_kernel::zones::{Credential, Entry};
 use ferrum_kernel::{Ctx, Error};
 use loco_rs::app::AppContext;
@@ -69,6 +70,25 @@ impl TokenSession {
     /// `Sec-Fetch-Site`.
     fn at_screen(&self) -> bool {
         screen_by_claims(self.credential, self.bound.is_some())
+    }
+
+    /// The kind of credential the kernel makes the request's context from (A11 2.2, 2.14.1; API-3a): a screen (a site
+    /// session's: the customer self), a person's own credential that decides nothing (an app's own UI), or a program.
+    fn held(&self) -> Held {
+        match (self.at_screen(), self.host.is_some()) {
+            (true, true) => Held::SiteScreen,
+            (true, false) => Held::Screen,
+            _ if self.app.is_some() => Held::Person,
+            _ => Held::Program,
+        }
+    }
+
+    /// [`TokenSession::held`] for a socket: one opened with a browser session's token is the person's, never a screen.
+    fn held_on_socket(&self) -> Held {
+        match self.held() {
+            Held::Screen | Held::SiteScreen => Held::Person,
+            other => other,
+        }
     }
 }
 
@@ -240,6 +260,9 @@ pub(crate) fn agent_may_call(method: &axum::http::Method, path: &str) -> bool {
         ["api", "v1", _, record] | ["api", "v1", _, record, "approval" | "print" | "audit"] if id(record) => read,
         ["api", "meta", ..] | ["api", "search"] | ["api", "app", "studio", "catalog"] | ["api", "app", "studio", "catalog", _] => read,
         ["api", "app", "studio", "catalog", _, "invoke"] => post,
+        // The gate's catalog over REST (S14-1), as Studio's above.
+        ["api", "capabilities"] | ["api", "capabilities", _] => read,
+        ["api", "capabilities", _, "invoke"] => post,
         ["api", "agent-requests", request] if id(request) => read,
         ["api", "agent-requests", request, "cancel"] if id(request) => post,
         _ => false,
@@ -352,7 +375,11 @@ pub async fn ctx_from_token(st: &crate::state::AppState, token: &str, request_id
     if st.kernel.directory().await? == Some(t.session.tenant) {
         return Err(ApiError(Error::Unauthorized("this sign-in works only on the accounts host".into())));
     }
-    let ctx = st.kernel.request_ctx(t.session.tenant, t.session.user, Some(t.session.token_version), request_id, entry).await?.proved(t.step_up_at);
+    let ctx = st
+        .kernel
+        .request_ctx_held(t.session.tenant, t.session.user, Some(t.session.token_version), request_id, entry, t.held_on_socket())
+        .await?
+        .proved(t.step_up_at);
     only_through_the_api(st, &ctx, "SOCKET").await?;
     Ok(ctx)
 }
@@ -427,12 +454,47 @@ async fn caller_with_app(
         st.shell.check_directory(headers, t.session.tenant).await?;
     }
     let entry = crate::zone::entry(st, headers, t.credential).await;
-    let ctx = st.kernel.request_ctx_as(t.session.tenant, t.session.user, Some(t.session.token_version), rid, &entry, t.at_screen()).await?.proved(t.step_up_at);
+    let ctx = st.kernel.request_ctx_held(t.session.tenant, t.session.user, Some(t.session.token_version), rid, &entry, t.held()).await?.proved(t.step_up_at);
     let ctx = match t.agent {
         Some(agent) => st.kernel.agent_ctx(&ctx, agent).await?,
         None => ctx,
     };
+    // A browser page's write is from the installed release of its app's interface (S13 P1): bearer calls never are.
+    if from_cookie && !matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS) {
+        ui_current(st, &ctx, headers).await?;
+    }
     Ok((ctx, t.device(), t.app, t.records))
+}
+
+/// `X-Ferrum-UI: {app}@{version}` as a page sends it: the app (`[a-z][a-z0-9_-]{0,63}`) and its version (at most 64
+/// characters); `None` for anything else, which is ignored.
+fn ui_header(headers: &HeaderMap) -> Option<(&str, &str)> {
+    let (app, version) = headers.get("x-ferrum-ui")?.to_str().ok()?.trim().split_once('@')?;
+    let app_ok = app.len() <= 64
+        && app.starts_with(|c: char| c.is_ascii_lowercase())
+        && app.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    let version_ok = (1..=64).contains(&version.len()) && !version.chars().any(|c| c.is_control() || c.is_whitespace());
+    (app_ok && version_ok).then_some((app, version))
+}
+
+/// Refuses a write from a page of an older release of an installed app's interface (409 `ui_outdated`, naming the app,
+/// the version the page has and the one it needs): the platform's own pages, an app not installed, an app whose pages
+/// come from a development server and a `dev` interface pass; reads are never asked.
+async fn ui_current(st: &crate::state::AppState, ctx: &Ctx, headers: &HeaderMap) -> Result<(), ApiError> {
+    let Some((app, have)) = ui_header(headers) else { return Ok(()) };
+    if app == crate::shell::SHELL_APP || have == "dev" {
+        return Ok(());
+    }
+    let Some(installed) = st.apps.shell_apps(ctx.tenant).await?.into_iter().find(|a| a.id == app) else { return Ok(()) };
+    if st.shell.dev_ui(ctx.tenant, app).is_some() || installed.version == have {
+        return Ok(());
+    }
+    Err(ApiError(Error::Refused {
+        code: "ui_outdated",
+        status: 409,
+        message: format!("This page is from an older version of {app}. Reload it."),
+        pointer: Some(serde_json::json!({"app": app, "have": have, "need": installed.version}).to_string()),
+    }))
 }
 
 /// The caller and the browser session behind its credential (`None` for tokens of API clients
@@ -476,7 +538,11 @@ pub async fn socket_credential(st: &crate::state::AppState, headers: &HeaderMap,
                 return Err(ApiError(Error::Unauthorized("invalid session cookie".into())));
             }
             st.shell.check_host(headers, t.session.tenant).await?;
-            let ctx = st.kernel.request_ctx(t.session.tenant, t.session.user, Some(t.session.token_version), rid, entry).await?.proved(t.step_up_at);
+            let ctx = st
+                .kernel
+                .request_ctx_held(t.session.tenant, t.session.user, Some(t.session.token_version), rid, entry, t.held_on_socket())
+                .await?
+                .proved(t.step_up_at);
             Ok(Some((token, ctx)))
         }
         _ => Ok(None),
@@ -800,6 +866,9 @@ mod tests {
             (M::GET, "/api/search".into()),
             (M::GET, "/api/app/studio/catalog/selling.quote.submit".into()),
             (M::POST, "/api/app/studio/catalog/selling.quote.submit/invoke".into()),
+            (M::GET, "/api/capabilities".into()),
+            (M::GET, "/api/capabilities/selling.quote.submit".into()),
+            (M::POST, "/api/capabilities/selling.quote.submit/invoke".into()),
             (M::GET, format!("/api/agent-requests/{id}")),
             (M::POST, format!("/api/agent-requests/{id}/cancel")),
         ] {
@@ -832,6 +901,19 @@ mod tests {
             (M::GET, "/api/v1/Customer/x/audit".into()),
             (M::GET, "/api/agent-requests/x".into()),
             (M::POST, "/api/agent-requests/x/cancel".into()),
+            // A person's webhooks are their own standing configuration (S14-1): no agent makes, reads or replays one.
+            (M::GET, "/api/webhooks".into()),
+            (M::POST, "/api/webhooks".into()),
+            (M::GET, "/api/webhooks/topics".into()),
+            (M::GET, "/api/webhooks/sample".into()),
+            (M::DELETE, format!("/api/webhooks/{id}")),
+            (M::GET, format!("/api/webhooks/{id}/deliveries")),
+            (M::POST, format!("/api/webhooks/{id}/deliveries/{id}/replay")),
+            (M::POST, "/api/capabilities".into()),
+            (M::GET, "/api/capabilities/x/invoke".into()),
+            // Files held back by the malware scanner are an administrator's at a screen (S7-P1).
+            (M::GET, "/api/admin/files/quarantined".into()),
+            (M::POST, format!("/api/admin/files/{id}/release")),
         ] {
             assert!(!agent_may_call(&m, &p), "{m} {p}");
         }

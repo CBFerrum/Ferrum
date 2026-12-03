@@ -200,6 +200,10 @@ impl Kernel {
     ) -> Result<String> {
         self.agents_admitted()?;
         ctx.person_only("connecting an AI assistant")?;
+        // A third-party client is a program: an outside person's programs use the customer door (A11 2.2 R21, API-3a).
+        if ctx.outside {
+            return Err(Error::Forbidden("a customer's programs use the customer door: no assistant connects for a person outside the workspace".into()));
+        }
         if client_id.starts_with("app:") {
             return Err(Error::invalid("an app's own page is no agent"));
         }

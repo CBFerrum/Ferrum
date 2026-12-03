@@ -14,7 +14,7 @@ use yrs::{Any, GetString, Map, Out, ReadTxn, Text, Xml, XmlElementRef, XmlFragme
 /// The header and footer fragments: pages 2 on (or all), and the first page's own.
 pub const REGIONS: [&str; 4] = ["header", "footer", "firstHeader", "firstFooter"];
 /// The newest stored format these exporters know.
-pub const FORMAT: i64 = 2;
+pub const FORMAT: i64 = 6;
 
 /// A value as a node keeps it (node attributes are `Out`s).
 pub(super) fn any(v: Option<Out>) -> Option<Any> {
@@ -358,6 +358,24 @@ pub fn origin(o: Option<&str>) -> Option<&str> {
 
 /// Where a mention of a record opens (`{origin}/open/{entity}/{id}`, which checks the reader's
 /// rights), as the editor's `mention.ts` checks its values; None for a person or without an origin.
+/// A date chip's date (format 3, `dateChip` with `date`), as it is shown and kept: a real calendar day, `YYYY-MM-DD`;
+/// anything else shows nothing.
+pub fn chip_date<T: ReadTxn>(e: &XmlElementRef, txn: &T) -> Option<String> {
+    match any(e.get_attribute(txn, "date"))? {
+        Any::String(s) if s.len() == 10 && chrono::NaiveDate::parse_from_str(&s, "%Y-%m-%d").is_ok() => Some(s.to_string()),
+        _ => None,
+    }
+}
+
+/// An equation's LaTeX source (format 6, `mathInline` and `mathBlock` with `tex`): 1 to 2,000 characters, none below
+/// U+0020; anything else shows nothing. Exporters carry the source, delimited and escaped for their format.
+pub(crate) fn math_tex<T: ReadTxn>(e: &XmlElementRef, txn: &T) -> Option<String> {
+    match any(e.get_attribute(txn, "tex"))? {
+        Any::String(s) if (1..=2000).contains(&s.chars().count()) && !s.chars().any(|c| c < ' ') => Some(s.to_string()),
+        _ => None,
+    }
+}
+
 pub fn mention_href<T: ReadTxn>(e: &XmlElementRef, txn: &T, origin: Option<&str>) -> Option<String> {
     let get = |k: &str| match any(e.get_attribute(txn, k)) {
         Some(Any::String(s)) => Some(s.to_string()),
@@ -389,6 +407,9 @@ pub struct Page {
     pub different_first: bool,
     /// The stored format (1 when absent).
     pub format: i64,
+    /// Text columns (format 5): 1, 2 or 3, and the gap between them in twips (283 to 1440).
+    pub columns: u8,
+    pub column_gap: u32,
 }
 
 pub const LEGACY_MARGIN: u32 = 1134;
@@ -413,6 +434,8 @@ impl Default for Page {
             landscape: false,
             different_first: false,
             format: 1,
+            columns: 1,
+            column_gap: 720,
         }
     }
 }
@@ -453,7 +476,100 @@ pub fn page<T: ReadTxn>(txn: &T) -> Page {
         (p.top, p.bottom) = (LEGACY_MARGIN, LEGACY_MARGIN);
     }
     p.format = get("format").and_then(|v| float(&v)).map_or(1, |f| f as i64);
+    p.columns = match get("columns").and_then(|v| float(&v)) {
+        Some(n) if n == 2.0 || n == 3.0 => n as u8,
+        _ => 1,
+    };
+    p.column_gap = get("columnGap").and_then(|v| float(&v)).filter(|g| (283.0..=1440.0).contains(g)).map_or(720, |g| g.round() as u32);
     p
+}
+
+// ── named styles (format 4) ──
+
+/// A named style of the document (the `styles` map: key the id, value its look), as the editor cleans it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Style {
+    pub id: String,
+    pub name: String,
+    /// `p`, `h1` … `h6`: what it is a kind of.
+    pub base: &'static str,
+    pub font: Option<String>,
+    pub size: Option<f64>,
+    pub color: Option<String>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub align: Option<&'static str>,
+    pub line_height: Option<f64>,
+    pub space_before: Option<u32>,
+    pub space_after: Option<u32>,
+    pub indent: Option<u32>,
+}
+
+/// The most styles a document has.
+pub const MAX_STYLES: usize = 50;
+
+/// A style's id: `[a-z0-9-]{1,40}`, never a built-in's (`p`, `title`, `subtitle`, `h1` … `h6`, `style`).
+pub fn style_id(v: Option<&Any>) -> Option<String> {
+    match v? {
+        Any::String(s)
+            if (1..=40).contains(&s.len())
+                && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                && !["p", "title", "subtitle", "h1", "h2", "h3", "h4", "h5", "h6", "style"].contains(&&**s) =>
+        {
+            Some(s.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// The document's styles, cleaned, by name, at most [`MAX_STYLES`]; a second style of a name already taken is left out.
+pub fn styles<T: ReadTxn>(txn: &T) -> Vec<Style> {
+    let Some(m) = txn.get_map("styles") else { return vec![] };
+    let mut all: Vec<Style> = m
+        .iter(txn)
+        .filter_map(|(id, v)| {
+            let id = style_id(Some(&Any::from(id)))?;
+            let Out::Any(Any::Map(r)) = v else { return None };
+            let get = |k: &str| r.get(k);
+            let name = match get("name")? {
+                Any::String(s) if !s.trim().is_empty() && s.trim().chars().count() <= 60 => s.trim().to_string(),
+                _ => return None,
+            };
+            let base = match get("base")? {
+                Any::String(s) => ["p", "h1", "h2", "h3", "h4", "h5", "h6"].into_iter().find(|b| **s == **b)?,
+                _ => return None,
+            };
+            let yes = |k: &str| matches!(get(k), Some(Any::Bool(true)));
+            Some(Style {
+                id,
+                name,
+                base,
+                font: font_family(get("font")),
+                size: font_size(get("size")),
+                color: color(get("color")),
+                bold: yes("bold"),
+                italic: yes("italic"),
+                underline: yes("underline"),
+                align: text_align(get("align")),
+                line_height: line_height(get("lineHeight")),
+                space_before: space(get("spaceBefore")),
+                space_after: space(get("spaceAfter")),
+                indent: indent(get("indent")),
+            })
+        })
+        .collect();
+    all.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    let mut seen = BTreeSet::new();
+    all.retain(|s| seen.insert(s.name.to_lowercase()));
+    all.truncate(MAX_STYLES);
+    all
+}
+
+/// The named style a paragraph or heading has (`styleId`), when the document has that style.
+pub fn style_of<T: ReadTxn>(e: &XmlElementRef, txn: &T, styles: &[Style]) -> Option<Style> {
+    let id = style_id(any(e.get_attribute(txn, "styleId")).as_ref())?;
+    styles.iter().find(|s| s.id == id).cloned()
 }
 
 // ── the text's structure: headings, footnotes ──
@@ -620,7 +736,7 @@ pub fn grid<T: ReadTxn>(rows: &[Vec<Slot>], txn: &T, cols: usize, text_px: u32) 
 
 // ── what a document uses ──
 
-const NODES: [&str; 23] = [
+const NODES: [&str; 25] = [
     "paragraph",
     "heading",
     "blockquote",
@@ -643,10 +759,29 @@ const NODES: [&str; 23] = [
     "footnote",
     "footnoteRef",
     "pageField",
+    "dateChip",
+    "columnBreak",
+    // Equations (format 6): their LaTeX source.
+    "mathInline",
+    "mathBlock",
     "text",
 ];
-const MARKS: [&str; 12] =
-    ["bold", "italic", "underline", "strike", "code", "subscript", "superscript", "textStyle", "highlight", "link", "insertion", "deletion"];
+const MARKS: [&str; 13] = [
+    "bold",
+    "italic",
+    "underline",
+    "strike",
+    "code",
+    "subscript",
+    "superscript",
+    "textStyle",
+    "highlight",
+    "link",
+    "insertion",
+    "deletion",
+    // A suggested change of formatting (format 3): shown as the text it marks.
+    "formatChange",
+];
 
 /// A stored name as it may be shown and sent in a header: ASCII letters, digits, `-` and `_`.
 fn shown(name: &str) -> String {
@@ -732,6 +867,9 @@ pub fn features<T: ReadTxn>(txn: &T) -> BTreeSet<String> {
                 if role(attr("role").as_ref()).is_some() {
                     uses("title and subtitle styles");
                 }
+                if style_id(attr("styleId").as_ref()).is_some() {
+                    uses("named styles");
+                }
             }
             "blockquote" if callout(attr("callout").as_ref()).is_some() => uses("callouts"),
             "bulletList" if bullet(attr("bullet").as_ref()).is_some() => uses("list styles"),
@@ -759,6 +897,8 @@ pub fn features<T: ReadTxn>(txn: &T) -> BTreeSet<String> {
                 }
             }
             "pageBreak" => uses("page breaks"),
+            "mathInline" | "mathBlock" => uses("equations"),
+            "columnBreak" => uses("columns"),
             "tableOfContents" => uses("contents"),
             "footnoteRef" => uses("footnotes"),
             _ => {}
@@ -786,6 +926,9 @@ pub fn features<T: ReadTxn>(txn: &T) -> BTreeSet<String> {
         out.insert("page setup".into());
     }
     let p = page(txn);
+    if p.columns > 1 {
+        out.insert("columns".into());
+    }
     if p.format > FORMAT {
         out.insert(format!("content from a newer version of Docs (format {})", p.format.min(9999)));
     }
@@ -1090,7 +1233,7 @@ pub(crate) mod fixtures {
             ("orientation", Any::from("sideways")),
             ("top", Any::from(-5)),
             ("left", Any::from("1in; color:red")),
-            ("format", Any::from(3)),
+            ("format", Any::from(9)),
         ] {
             page.insert(&mut txn, k, v);
         }
@@ -1176,6 +1319,13 @@ pub(crate) mod fixtures {
         el(&mut txn, &p, "footnoteRef", &[]);
         let note = el(&mut txn, &fragment, "footnote", &[("id", Any::from("orphan1"))]);
         para(&mut txn, &note, &[], "a note nothing refers to");
+        // Equations (format 6): one whose source would close its element, and ones left out (a control character, too
+        // long, not text).
+        let p = para(&mut txn, &fragment, &[], "sum ");
+        el(&mut txn, &p, "mathInline", &[("tex", Any::from("</span><script>alert(1)</script>"))]);
+        el(&mut txn, &p, "mathInline", &[("tex", Any::from("a\u{7}b"))]);
+        el(&mut txn, &fragment, "mathBlock", &[("tex", Any::from("y".repeat(2001)))]);
+        el(&mut txn, &fragment, "mathBlock", &[("tex", Any::from(42))]);
         drop(txn);
         doc
     }

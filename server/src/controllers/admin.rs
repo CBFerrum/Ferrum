@@ -197,7 +197,7 @@ async fn list_roles(Auth(ctx): Auth, State(app): State<AppContext>) -> ApiResult
     let rows = query_json(
         &app,
         &ctx,
-        "select jsonb_build_object('name', r.name, 'description', r.description, 'package', r.package, 'portal', r.portal, 'portal_default', r.portal_default, 'permissions', \
+        "select jsonb_build_object('name', r.name, 'description', r.description, 'package', r.package, 'portal', r.portal, 'portal_default', r.portal_default, 'member_default', r.member_default, 'permissions', \
          coalesce((select jsonb_agg(to_jsonb(p) - 'tenant_id' - 'role' order by p.entity) from role_permission p \
                    where p.tenant_id = r.tenant_id and p.role = r.name), '[]'::jsonb)) \
          from role r where r.tenant_id = $1 order by r.name",
@@ -605,6 +605,22 @@ async fn place_legal_hold(Auth(ctx): Auth, State(app): State<AppContext>, Json(h
 
 async fn release_legal_hold(Auth(ctx): Auth, State(app): State<AppContext>, Path(id): Path<Uuid>) -> ApiResult<Response> {
     app_state(&app)?.kernel.release_legal_hold(&ctx, id).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+// ── quarantined files (S7-P1) ──
+
+async fn quarantined_files(Auth(ctx): Auth, State(app): State<AppContext>) -> ApiResult<Response> {
+    Ok(Json(json!({"files": app_state(&app)?.kernel.quarantined_files(&ctx).await?})).into_response())
+}
+
+#[derive(serde::Deserialize)]
+struct Release {
+    reason: String,
+}
+
+async fn release_file(Auth(ctx): Auth, State(app): State<AppContext>, Path(id): Path<Uuid>, Json(r): Json<Release>) -> ApiResult<Response> {
+    app_state(&app)?.kernel.release_file(&ctx, id, &r.reason).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -1022,6 +1038,8 @@ pub fn routes() -> Routes {
         .add("/admin/packages", get(list_packages).post(install))
         .add("/admin/legal-holds", get(legal_holds).post(place_legal_hold))
         .add("/admin/legal-holds/{id}/release", post(release_legal_hold))
+        .add("/admin/files/quarantined", get(quarantined_files))
+        .add("/admin/files/{id}/release", post(release_file))
         .add("/admin/access/explain", get(explain_access))
         .add("/admin/role-conflicts", get(list_role_conflicts).put(set_role_conflict).delete(delete_role_conflict))
         .add("/admin/backfills", get(list_backfills))

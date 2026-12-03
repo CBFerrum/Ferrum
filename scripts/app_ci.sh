@@ -122,6 +122,8 @@ python3 "$PLATFORM/scripts/window.py" --app "$APP_DIR" || fail=1
 # a person can press has a contract.
 step parity
 python3 "$PLATFORM/scripts/agent_parity.py" --app "$APP_DIR" || fail=1
+# A portal rule's path ends at an identity field or is a row of the platform's shrinking list (A11 2.3.1 rule 12).
+python3 "$PLATFORM/scripts/identity_paths.py" --check --app "$APP_DIR" || fail=1
 
 clippy() {
   step clippy

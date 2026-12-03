@@ -285,6 +285,9 @@ impl Hooks for App {
                 process_runtime: processes,
                 migrate_at_start: migrate_now,
                 domain_proof,
+                // The operator's sandbox for file helpers, a mounted file, never a setting in the database: whoever
+                // writes it runs a program. Without it every helper is refused.
+                helper_sandbox: ferrum_kernel::helper::sandbox_from(ferrum_kernel::helper::SANDBOX_FILE).map_err(Error::Message)?,
                 ..kernel_live.onto(KernelSettings::default())
             },
             mailer,
@@ -675,6 +678,9 @@ impl Hooks for App {
             .add_route(controllers::shell::routes())
             .add_route(controllers::operator::routes())
             .add_route(controllers::secrets::routes())
+            .add_route(controllers::webhooks::routes())
+            .add_route(controllers::capabilities::routes())
+            .add_route(controllers::callbacks::routes())
     }
 
     async fn connect_workers(_ctx: &AppContext, _queue: &Queue) -> Result<()> {
@@ -754,7 +760,10 @@ async fn traced(mut req: axum::extract::Request, next: axum::middleware::Next) -
         req.headers_mut().insert("x-request-id", id);
     }
     let traceparent = req.headers().get("traceparent").and_then(|v| v.to_str().ok()).filter(|v| valid_traceparent(v)).map(str::to_string);
-    ferrum_kernel::Trace { correlation, traceparent, ..Default::default() }.scope(next.run(req)).await
+    // Every request carries its network (A11 2.14.1, `Trace::network`), the apps' own routes included, and the cell its
+    // mark goes into once its context is made (ferrum_kernel::api).
+    let net = Some(crate::extract::net(&crate::extract::client_ip(req.headers())));
+    ferrum_kernel::api::request_scope(net, ferrum_kernel::Trace { correlation, traceparent, ..Default::default() }.scope(next.run(req))).await
 }
 
 /// `version-traceid-parentid-flags` in lower-case hexadecimal (W3C Trace Context): anything else
@@ -1087,9 +1096,16 @@ pub(crate) fn connection_upload_bytes(mb: Option<String>) -> u64 {
     mb.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(25) << 20
 }
 
+/// The browsers' own push services, and those the operator lists added to them (a relay for the native shells, S13):
+/// the platform names no relay of its own.
 pub(crate) fn push_services(listed: &str) -> Vec<String> {
-    let listed: Vec<String> = listed.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
-    if listed.is_empty() { ferrum_kernel::webpush::PUSH_SERVICES.iter().map(|s| s.to_string()).collect() } else { listed }
+    let mut out: Vec<String> = ferrum_kernel::webpush::PUSH_SERVICES.iter().map(|s| s.to_string()).collect();
+    for host in listed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if !out.iter().any(|h| h == host) {
+            out.push(host.to_string());
+        }
+    }
+    out
 }
 
 /// The key-management service's Transit key (`kms_transit`), signing in as the settings say, with the token from the
@@ -1115,6 +1131,16 @@ pub fn kms_transit_of_the_environment(settings: &Settings) -> Result<Option<ferr
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn listed_push_services_add_to_the_browsers_own() {
+        let defaults: Vec<String> = ferrum_kernel::webpush::PUSH_SERVICES.iter().map(|s| s.to_string()).collect();
+        assert_eq!(super::push_services(""), defaults, "the browsers' own; no relay of the platform's");
+        let listed = super::push_services(" relay.example.net, fcm.googleapis.com ,");
+        assert!(defaults.iter().all(|d| listed.contains(d)), "never in place of them: {listed:?}");
+        assert_eq!(listed.iter().filter(|h| *h == "fcm.googleapis.com").count(), 1);
+        assert!(listed.contains(&"relay.example.net".to_string()));
+    }
+
     #[test]
     fn only_proof_by_record_asked_for_puts_its_floor_in_place() {
         assert!(super::proof_floor("record") && super::proof_floor(" Record "));

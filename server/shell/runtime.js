@@ -222,7 +222,91 @@ function embedPosts(origins, height, done = false) {
   return named.map((o) => [message, o]);
 }
 
+/** Whether an answer is the server's refusal of a write from an older release of the page's interface (S13 P1). */
+function isUiOutdated(status, type, body) {
+  return status === 409 && /json/i.test(type ?? "") && (body?.code === "ui_outdated" || body?.error === "ui_outdated");
+}
+
+/** True the first time only: the reload notice for refused writes is shown once per page. */
+function outdatedOnce(state) {
+  if (state.shown) return false;
+  state.shown = true;
+  return true;
+}
+
+/** The native shell's bridge (S13), in the top frame of the page alone: a framed page never reaches it. */
+function nativeBridge(win) {
+  try {
+    if (!win || win.top !== win) return null;
+  } catch {
+    return null;
+  }
+  const n = win.ferrumNative;
+  return n?.bridge === 1 && typeof n.call === "function" ? n : null;
+}
+
+/** The device features a page may use: through the native bridge, else the browser's own (`BarcodeDetector`,
+ *  `navigator.share`). */
+function deviceCapabilities(native, win) {
+  const out = [];
+  if (native?.features?.includes("scan") || (win != null && "BarcodeDetector" in win)) out.push("device.scan");
+  if (native?.features?.includes("share") || typeof win?.navigator?.share === "function") out.push("device.share");
+  return out;
+}
+
+/** How this device is pushed to: `native` through the shell's bridge (with the server's key), `browser` through the
+ *  browser's push service, or `null`. */
+function pushWay(native, browserCanPush, key) {
+  if (native?.features?.includes("push") && key) return "native";
+  return browserCanPush ? "browser" : null;
+}
+
+/** Whether a passkey works on this page: never inside the native shell, whose web view offers none. */
+function webauthnUsable(native, win) {
+  return !native && !!(win?.PublicKeyCredential && win?.isSecureContext);
+}
+
+/** How many changes of person `me` (address `email`) in workspace `ws` this device holds unsent: steps of the outbox,
+ *  items of their pending lists in localStorage, their own databases (a document's unsaved text), and their tickets in
+ *  the till's queue. Other people's and other workspaces' are not counted. */
+function unsentCount({ outboxSteps = 0, local = [], databases = [], pos = [] }, ws, me, email) {
+  const mine = `ferrum.offline.${ws}.`;
+  const person = `.person-${me}`;
+  let n = outboxSteps;
+  for (const [key, value] of local) {
+    if (!key.startsWith(mine) || !key.includes(`${person}.`)) continue;
+    try {
+      const v = JSON.parse(value);
+      if (Array.isArray(v)) n += v.length;
+    } catch {}
+  }
+  n += databases.filter((d) => d.startsWith(mine) && d.includes(`${person}.`) && d !== `${mine}outbox${person}.steps`).length;
+  n += pos.filter((e) => e?.by === email).length;
+  return n;
+}
+
+/** What signing out forgets of workspace `ws` on this device: cached reads and kept pages; never what a person has
+ *  not sent (`.person-` keys and databases). */
+function forgetPlan(ws, localKeys, databases, caches) {
+  const mine = `ferrum.offline.${ws}.`;
+  const theirs = (k) => k.includes(".person-");
+  return {
+    local: localKeys.filter((k) => k.startsWith(mine) && !theirs(k)),
+    databases: databases.filter((d) => d.startsWith(mine) && !theirs(d)),
+    caches: caches.filter((c) => /^ferrum:[a-z0-9-]+:page$/.test(c) || (c.startsWith(mine) && !theirs(c))),
+  };
+}
+
+/** What a tab does with a message on the `ferrum-session` channel: signed out in another tab, it forgets this
+ *  device's cached reads too, then goes to sign in. A public page has nobody to sign out. */
+function sessionMessageSteps(data, hostKind) {
+  return data?.type === "signed-out" && hostKind !== "public" ? ["forget", "login"] : [];
+}
+
 // ── end of the pure helpers ──
+
+/** The native shell's bridge on this page (S13), or `null`. */
+const native = nativeBridge(window);
 
 // This origin's workspace (§7.2): a host of one workspace's that ever answers for another than
 // before (a released host's next owner, a year on) gets nothing the earlier one left in this
@@ -324,19 +408,153 @@ function toLogin() {
   location.assign(`/login?next=${encodeURIComponent(location.pathname + location.search)}`);
 }
 
-sessionChannel?.addEventListener("message", (e) => {
-  // A public page has nobody to sign out.
-  if (e.data?.type === "signed-out" && hostKind !== "public") {
-    events.dispatchEvent(new CustomEvent("signed-out"));
-    toLogin();
-  }
+sessionChannel?.addEventListener("message", async (e) => {
+  const steps = sessionMessageSteps(e.data, hostKind);
+  if (!steps.length) return;
+  events.dispatchEvent(new CustomEvent("signed-out"));
+  // The tab that signed out forgot already; doing it again changes nothing.
+  if (steps.includes("forget")) await forgetDevice().catch(() => {});
+  toLogin();
 });
+
+/** The names this browser holds: localStorage entries `[key, value]`, IndexedDB databases and Cache Storage caches. */
+async function heldHere() {
+  const local = [];
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k != null) local.push([k, localStorage.getItem(k) ?? ""]);
+    }
+  } catch {}
+  const databases = (await indexedDB?.databases?.().catch(() => []))?.map((d) => d.name).filter(Boolean) ?? [];
+  const caches_ = (await globalThis.caches?.keys().catch(() => [])) ?? [];
+  return { local, databases, caches: caches_ };
+}
+
+/** Steps of this person's outbox not yet sent (`ferrum.offline.{ws}.outbox.person-{me}.steps`). */
+async function outboxSteps(name) {
+  return new Promise((resolve) => {
+    try {
+      const open = indexedDB.open(name);
+      open.onerror = () => resolve(0);
+      open.onsuccess = () => {
+        const db = open.result;
+        try {
+          const store = db.objectStoreNames.length ? db.transaction(db.objectStoreNames[0], "readonly").objectStore(db.objectStoreNames[0]) : null;
+          if (!store) return (db.close(), resolve(0));
+          const count = store.count();
+          count.onsuccess = () => (db.close(), resolve(count.result));
+          count.onerror = () => (db.close(), resolve(0));
+        } catch {
+          db.close();
+          resolve(0);
+        }
+      };
+    } catch {
+      resolve(0);
+    }
+  });
+}
+
+/** How many changes of this person this device holds unsent, and the names they are kept under. */
+async function unsentHere() {
+  const ws = boot?.workspace?.id ?? "";
+  const me = boot?.person?.id ?? "";
+  const held = await heldHere();
+  const outbox = `ferrum.offline.${ws}.outbox.person-${me}.steps`;
+  let pos = [];
+  try {
+    pos = JSON.parse(localStorage.getItem("ferrum.pos.outbox") ?? "[]");
+  } catch {}
+  const steps = held.databases.includes(outbox) ? await outboxSteps(outbox) : 0;
+  const n = unsentCount({ outboxSteps: steps, local: held.local, databases: held.databases, pos: Array.isArray(pos) ? pos : [] }, ws, me, boot?.person?.email ?? "");
+  return { n, held, ws, me };
+}
+
+/** Forgets this workspace's cached reads and kept pages on this device, under the outbox's lock (at most 5 s). */
+async function forgetDevice() {
+  const { ws, held } = await unsentHere().catch(() => ({ ws: boot?.workspace?.id ?? "", held: { local: [], databases: [], caches: [] } }));
+  const plan = forgetPlan(ws, held.local.map(([k]) => k), held.databases, held.caches);
+  const forget = async () => {
+    try {
+      for (const k of plan.local) localStorage.removeItem(k);
+    } catch {}
+    await Promise.allSettled([...plan.databases.map((d) => indexedDB.deleteDatabase(d)), ...plan.caches.map((c) => globalThis.caches?.delete(c))]);
+  };
+  if (navigator.locks?.request) {
+    const signal = AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined;
+    await navigator.locks.request(`ferrum-outbox-${ws}`, { signal }, forget).catch(forget);
+  } else {
+    await forget();
+  }
+}
+
+/** Deletes this person's unsent work on this device: their pending keys, their databases, their till tickets. */
+async function discardUnsent({ held, ws, me }) {
+  const person = `.person-${me}.`;
+  const mine = `ferrum.offline.${ws}.`;
+  try {
+    for (const [k] of held.local) if (k.startsWith(mine) && k.includes(person)) localStorage.removeItem(k);
+    const pos = JSON.parse(localStorage.getItem("ferrum.pos.outbox") ?? "[]");
+    if (Array.isArray(pos)) localStorage.setItem("ferrum.pos.outbox", JSON.stringify(pos.filter((e) => e?.by !== boot?.person?.email)));
+  } catch {}
+  await Promise.allSettled(held.databases.filter((d) => d.startsWith(mine) && d.includes(person)).map((d) => indexedDB.deleteDatabase(d)));
+}
+
+/** Asks what to do with `n` unsent changes: `send`, `keep`, `discard` or `cancel`. */
+function askUnsent(n) {
+  return new Promise((resolve) => {
+    const d = document.createElement("dialog");
+    d.setAttribute("aria-label", tr("Sign out"));
+    const say = document.createElement("p");
+    say.textContent = n === 1 ? tr("1 change made on this device is not sent yet.") : tr("{n} changes made on this device are not sent yet.", { n });
+    d.append(say);
+    for (const [choice, label] of [
+      ["send", tr("Send now")],
+      ["keep", tr("Keep them for me")],
+      ["discard", tr("Discard them")],
+      ["cancel", tr("Cancel")],
+    ]) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = label;
+      b.addEventListener("click", () => {
+        d.close();
+        d.remove();
+        resolve(choice);
+      });
+      d.append(b);
+    }
+    d.addEventListener("cancel", () => resolve("cancel"));
+    document.body.append(d);
+    d.showModal();
+  });
+}
 
 async function signOut() {
   const pending = [...uploads.values()].filter((u) => mine(u) && !FINISHED.has(u.state));
   if (pending.length && !confirm(pending.length === 1 ? tr("An upload has not finished. Sign out and stop it?") : tr("{n} uploads have not finished. Sign out and stop them?", { n: pending.length }))) return;
+  // Work not sent yet (S13 R1): the person decides before anything is forgotten.
+  let unsent = await unsentHere().catch(() => ({ n: 0 }));
+  let choice = "go";
+  while (unsent.n > 0) {
+    choice = await askUnsent(unsent.n);
+    if (choice === "cancel") return;
+    if (choice === "keep") break;
+    if (choice === "discard") {
+      if (!confirm(tr("This cannot be undone."))) return;
+      await discardUnsent(unsent);
+      break;
+    }
+    // Send now: apps holding a queue send it; then count again.
+    events.dispatchEvent(new CustomEvent("flush"));
+    await new Promise((r) => setTimeout(r, 10000));
+    unsent = await unsentHere().catch(() => ({ n: 0 }));
+  }
+  await forgetDevice().catch(() => {});
   await forgetUploads();
   await pushOff().catch(() => {});
+  if (native) await native.call("session.signedOut", { keep: choice === "keep" }).catch(() => {});
   const r = await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => null);
   const body = r?.status === 200 ? await r.json().catch(() => null) : null;
   try {
@@ -1042,7 +1260,8 @@ const PUSH_PERSON = "ferrum.push.person";
 const push = { on: !!boot?.push?.on, busy: false };
 
 /** Whether this browser can be pushed to: a secure page with a worker, push and notifications. */
-const canPush = () => window.isSecureContext && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+const browserCanPush = () => window.isSecureContext && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+const canPush = () => pushWay(native, browserCanPush(), boot?.push?.key) !== null;
 const isApple = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 
 /** The server's key as `applicationServerKey` takes it. */
@@ -1062,6 +1281,16 @@ function sameKey(sub) {
 
 /** Sends this device's subscription to the server, making one when `make` (after the person said yes). */
 async function pushOn(make) {
+  if (pushWay(native, browserCanPush(), boot?.push?.key) === "native") {
+    // The native shell subscribes with APNs or FCM through its relay, in the shape a browser's subscription has.
+    let sub = await native.call("push.current", {});
+    if (!sub && !make) return false;
+    sub ??= await native.call("push.subscribe", { key: boot.push.key });
+    const r = await fetch("/api/push", { method: "PUT", credentials: "same-origin", headers: { "content-type": "application/json" }, body: JSON.stringify(sub) });
+    if (!r.ok) throw new Error((await r.json().catch(() => null))?.error ?? tr("The server answered {status}.", { status: r.status }));
+    push.on = true;
+    return true;
+  }
   const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/", updateViaCache: "none" });
   await navigator.serviceWorker.ready;
   let sub = await reg.pushManager.getSubscription();
@@ -1087,7 +1316,11 @@ async function pushOff() {
   } catch {}
   const was = push.on;
   push.on = false;
-  if (!canPush()) return;
+  if (pushWay(native, browserCanPush(), boot?.push?.key) === "native") {
+    await Promise.allSettled([native.call("push.unsubscribe", {}), was && fetch("/api/push", { method: "DELETE", credentials: "same-origin" })]);
+    return;
+  }
+  if (!browserCanPush()) return;
   const sub = await navigator.serviceWorker.getRegistration("/").then((r) => r?.pushManager.getSubscription());
   await Promise.allSettled([sub?.unsubscribe(), (was || sub) && fetch("/api/push", { method: "DELETE", credentials: "same-origin" })]);
 }
@@ -3029,6 +3262,8 @@ function ready() {
 }
 
 let outdated = false;
+/** Whether a refused write from an older interface has asked for the version already (S13 P1). */
+const uiRefused = { shown: false };
 async function checkVersion() {
   if (!boot?.app?.id || outdated || hostKind === "public") return;
   const r = await fetch(`/api/shell/version?app=${encodeURIComponent(boot.app.id)}`, { credentials: "same-origin" }).catch(() => null);
@@ -3211,7 +3446,7 @@ function askItsYou(refusal) {
     const host = el("ferrum-step-up");
     const root = host.attachShadow({ mode: "open" });
     const dialog = el("dialog", { "aria-labelledby": "su-title", "aria-describedby": "su-why" });
-    const choices = stepUpChoices(refusal?.ways, !!(window.PublicKeyCredential && window.isSecureContext));
+    const choices = stepUpChoices(refusal?.ways, webauthnUsable(native, window));
     const passwordFirst = choices[0]?.way === "password";
     const password = el("input", { id: "su-password", type: "password", autocomplete: "current-password", required: true });
     const code = el("input", { id: "su-code", inputmode: "numeric", autocomplete: "one-time-code" });
@@ -3379,6 +3614,13 @@ if (boot?.person && hostKind !== "public" && !["portal", "guest"].includes(boot.
     if (!again) return pageFetch(input, init);
     const seen = stepUp.mark();
     const res = await pageFetch(input, init);
+    // A write from an older interface (S13 P1): the reload notice, once; the page gets the answer as it is.
+    if (res.status === 409) {
+      const type = res.headers.get("content-type");
+      const body = /json/i.test(type ?? "") ? await res.clone().json().catch(() => null) : null;
+      if (isUiOutdated(res.status, type, body) && outdatedOnce(uiRefused)) checkVersion();
+      return res;
+    }
     if (res.status !== 403) return res;
     const type = res.headers.get("content-type");
     // Read from a copy: the page gets the answer unread whatever happens here.
@@ -3417,8 +3659,72 @@ const PUBLIC_CAPABILITIES = ["navigate", "title", "toast", "theme", "locale", "r
 const CAPABILITIES = new Set(
   hostKind === "public"
     ? PUBLIC_CAPABILITIES
-    : [...PUBLIC_CAPABILITIES, "breadcrumbs", "badge", "intent", "canIntent", "companion", "leaveGuard", "session", "live", "sidepanel", "uploads", "family", "assistant"],
+    : [
+        ...PUBLIC_CAPABILITIES,
+        "breadcrumbs",
+        "badge",
+        "intent",
+        "canIntent",
+        "companion",
+        "leaveGuard",
+        "session",
+        "live",
+        "sidepanel",
+        "uploads",
+        "family",
+        "assistant",
+        ...deviceCapabilities(native, window),
+      ],
 );
+
+/** Reads a barcode with the camera: the native shell's scanner, else `BarcodeDetector` over the camera in a dialog.
+ *  `{text, format}`, or `null` when the person cancels or nothing reads it. */
+async function deviceScan(o = {}) {
+  if (!CAPABILITIES.has("device.scan")) throw new Error(tr("This device cannot scan."));
+  if (native?.features?.includes("scan")) {
+    const r = await native.call("scan", { formats: o.formats });
+    return r?.cancelled ? null : { text: String(r?.text ?? ""), format: String(r?.format ?? "") };
+  }
+  const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+  const video = document.createElement("video");
+  video.srcObject = stream;
+  video.playsInline = true;
+  await video.play();
+  const d = document.createElement("dialog");
+  const stop = document.createElement("button");
+  stop.textContent = tr("Cancel");
+  d.append(video, stop);
+  document.body.append(d);
+  d.showModal();
+  const detector = new window.BarcodeDetector(o.formats ? { formats: o.formats } : undefined);
+  try {
+    return await new Promise((resolve) => {
+      stop.addEventListener("click", () => resolve(null));
+      d.addEventListener("cancel", () => resolve(null));
+      const look = async () => {
+        if (!d.open) return resolve(null);
+        const found = await detector.detect(video).catch(() => []);
+        if (found[0]) return resolve({ text: found[0].rawValue, format: found[0].format });
+        setTimeout(look, 200);
+      };
+      look();
+    });
+  } finally {
+    for (const t of stream.getTracks()) t.stop();
+    d.close();
+    d.remove();
+  }
+}
+
+/** Shares a text, a link or a same-origin file: the native share sheet, else the browser's. Whether it was shared. */
+async function deviceShare(o = {}) {
+  if (!CAPABILITIES.has("device.share")) throw new Error(tr("This device cannot share."));
+  if (native?.features?.includes("share")) return !!(await native.call("share", o))?.done;
+  return navigator
+    .share({ title: o.title, text: o.text, url: o.url ?? o.file?.url })
+    .then(() => true)
+    .catch(() => false);
+}
 
 function toast(message, { tone = "info" } = {}) {
   const b = bar();
@@ -3432,6 +3738,7 @@ const shell = Object.freeze({
   host: hostKind,
   bootstrap: boot,
   supports: (capability) => CAPABILITIES.has(capability),
+  device: Object.freeze({ scan: deviceScan, share: deviceShare }),
   ready,
   navigate,
   title(text) {

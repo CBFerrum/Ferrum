@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 /// What became of one webhook delivery's attempt that was not a post answered: it failed, or (an agent's) the stop rule
 /// ended it or put it off.
-enum Sent {
+enum Stopped {
     Failed((Option<u16>, String)),
     Ended(String),
     Waits(String),
@@ -265,17 +265,21 @@ impl Kernel {
             return Ok(vec![]);
         }
         let mut tx = self.db.system_tx().await?;
-        let rows: Vec<(Uuid, String, String, String)> =
-            sqlx::query_as("select id, file_name, content_type, storage_key from file_object where tenant_id = $1 and id = any($2)")
-                .bind(tenant)
-                .bind(&ids)
-                .fetch_all(&mut *tx)
-                .await?;
+        let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+            "select id, file_name, content_type, storage_key from file_object where tenant_id = $1 and id = any($2) and scan_status <> 'infected'",
+        )
+        .bind(tenant)
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await?;
         tx.commit().await?;
         let store = self.files.get().ok_or_else(|| Error::Unavailable("no file storage is configured".into()))?;
         let mut out = Vec::with_capacity(ids.len());
         for id in &ids {
-            let (_, name, ctype, key) = rows.iter().find(|r| r.0 == *id).ok_or_else(|| Error::Invalid(format!("attachment {id} was deleted")))?;
+            let (_, name, ctype, key) = rows
+                .iter()
+                .find(|r| r.0 == *id)
+                .ok_or_else(|| Error::Invalid(format!("attachment {id} was deleted or is held back by the malware scanner")))?;
             out.push(crate::MailAttachment { file_name: name.clone(), content_type: ctype.clone(), data: store.get(key).await? });
         }
         Ok(out)
@@ -333,11 +337,17 @@ pub struct Source<'a> {
 
 /// [`enqueue`] for a change to a record, saying who made it and which version it made.
 pub async fn enqueue_change(tx: &mut Tx, tenant: Uuid, topic: &str, source: Source<'_>, payload: Value) -> Result<()> {
+    enqueue_change_with(tx, tenant, topic, source, payload, &[]).await
+}
+
+/// [`enqueue_change`] with the people's webhooks that may hear of it kept beside the event, never in what its other
+/// consumers see (a deletion's, crate::webhooks::readers_of_deleted).
+pub(crate) async fn enqueue_change_with(tx: &mut Tx, tenant: Uuid, topic: &str, source: Source<'_>, payload: Value, readers: &[Uuid]) -> Result<()> {
     // Inside an agent's call, only an event whose consumers its run allows (A2-A3 2.4 row 8).
     crate::agent::on_event(topic, Some(source.entity))?;
     sqlx::query(
-        "/* ferrum:write */ insert into outbox (tenant_id, topic, entity, record_id, payload, actor, legal_entity, source_version, build_date) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        "/* ferrum:write */ insert into outbox (tenant_id, topic, entity, record_id, payload, actor, legal_entity, source_version, build_date, webhook_readers) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(tenant)
     .bind(topic)
@@ -348,6 +358,7 @@ pub async fn enqueue_change(tx: &mut Tx, tenant: Uuid, topic: &str, source: Sour
     .bind(source.legal_entity)
     .bind(source.version)
     .bind(crate::window::build_date())
+    .bind((!readers.is_empty()).then_some(readers))
     .execute(&mut **tx)
     .await?;
     wake(&EVENTS);
@@ -501,8 +512,16 @@ const EVENT_LEASE_SECS: f64 = EVENT_TIMEOUT.as_secs() as f64 + CLAIM_SECS;
 /// The same for webhooks: requests run side by side and time out after 10 seconds.
 const WEBHOOK_LEASE_SECS: f64 = 60.0;
 
+/// What came of one webhook delivery that did not fail.
+enum Sent {
+    /// The receiver answered with this 2xx.
+    Delivered(u16),
+    /// Not sent, and never will be on its own: its status (`dead`, `skipped`) and why.
+    Settled(&'static str, &'static str),
+}
+
 /// Why a dead event or delivery of a record erased since is not replayed: it would go out without the record.
-const ERASED_SINCE: &str = "the record this is about has been erased since: it is not sent again";
+pub(crate) const ERASED_SINCE: &str = "the record this is about has been erased since: it is not sent again";
 
 fn require_admin(ctx: &Ctx) -> Result<()> {
     if ctx.is_admin { Ok(()) } else { Err(Error::Forbidden("this is for administrators".into())) }
@@ -663,7 +682,8 @@ impl Kernel {
                 // Stopped before any handler runs, and kept where administrators look, saying why.
                 tracing::warn!(event = ev.id, topic = %ev.topic, "event chain stopped: {why}");
                 let mut tx = self.db.system_tx().await?;
-                sqlx::query("update outbox set dead = true, last_error = $2 where id = $1 and available_at = $3")
+                // No stopped row keeps a lease in the future (N11).
+                sqlx::query("update outbox set dead = true, last_error = $2, available_at = now() where id = $1 and available_at = $3")
                     .bind(ev.id)
                     .bind(&why)
                     .bind(lease)
@@ -718,7 +738,8 @@ impl Kernel {
             let mut tx = self.db.system_tx().await?;
             match outcome {
                 Ok(()) => {
-                    sqlx::query("update outbox set processed_at = now(), last_error = null where id = $1 and available_at = $2")
+                    // A finished event keeps no lease in the future (N11): offered again, it is taken at once.
+                    sqlx::query("update outbox set processed_at = now(), available_at = now(), last_error = null where id = $1 and available_at = $2")
                         .bind(ev.id)
                         .bind(lease)
                         .execute(&mut *tx)
@@ -1048,12 +1069,20 @@ impl Kernel {
         // it holds people's data.
         let entity_wildcard = format!("{}.*", ev.topic.split('.').next().unwrap_or_default());
         // An app's webhook hears which record, never what it holds (nor what a change replaced): its
-        // service reads that with its own key, as far as its rights go.
+        // service reads that with its own key, as far as its rights go. A person's webhook (S14-1) keeps only which record
+        // and what happened to it ($6), and hears only a record's own events: what it carries is read as its owner when it
+        // is sent (deliver_webhooks_now).
+        let record = ev.entity.is_some() && ev.record_id.is_some();
+        let thin = crate::webhooks::thin(&ev.payload, chrono::Utc::now());
+        // A deletion goes to a person's webhook only if its owner could read the record as it was deleted (doc.rs emit).
+        let deleted = ev.payload.get("event").and_then(Value::as_str) == Some("deleted");
         let queued = sqlx::query(
             "insert into webhook_delivery (tenant_id, id, webhook_id, outbox_id, topic, payload) \
-             select w.tenant_id, gen_random_uuid(), w.id, $2, $3, case when w.app is null then $4 else $4 - 'doc' - 'was' end from webhook w \
+             select w.tenant_id, gen_random_uuid(), w.id, $2, $3, \
+               case when w.owner is not null then $6 when w.app is null then $4 else $4 - 'doc' - 'was' end from webhook w \
              where w.tenant_id = $1 and w.is_active and ($3 = any(w.topics) or ('*' = any(w.topics) and $3 not like 'audit.%') or $5 = any(w.topics)) \
-               and (w.app is null or $3 not like 'audit.%') \
+               and ((w.app is null and w.owner is null) or $3 not like 'audit.%') and (w.owner is null or $7) \
+               and (w.owner is null or not $8 or w.id = any(coalesce((select o.webhook_readers from outbox o where o.id = $2), '{}'::uuid[]))) \
              on conflict (tenant_id, webhook_id, outbox_id) do nothing",
         )
         .bind(ev.tenant_id)
@@ -1061,6 +1090,9 @@ impl Kernel {
         .bind(&ev.topic)
         .bind(&ev.payload)
         .bind(entity_wildcard)
+        .bind(&thin)
+        .bind(record)
+        .bind(deleted)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -1207,6 +1239,7 @@ impl Kernel {
             url: String,
             agent_id: Option<Uuid>,
             agent_run: Option<String>,
+            owner: Option<Uuid>,
         }
         let turn = self.turn().await?;
         let mut tx = self.db.system_tx().await?;
@@ -1216,7 +1249,7 @@ impl Kernel {
                order by next_attempt_at limit 20 for update skip locked), \
              leased as (update webhook_delivery d set next_attempt_at = now() + make_interval(secs => $1) from claimed c \
                where d.tenant_id = c.tenant_id and d.id = c.id returning d.tenant_id, d.id, d.webhook_id, d.topic, d.payload, d.attempts, d.agent_id, d.agent_run) \
-             select l.tenant_id, l.id, l.webhook_id, l.topic, l.payload, l.attempts, w.url, l.agent_id, l.agent_run from leased l \
+             select l.tenant_id, l.id, l.webhook_id, l.topic, l.payload, l.attempts, w.url, l.agent_id, l.agent_run, w.owner from leased l \
              join webhook w on w.tenant_id = l.tenant_id and w.id = l.webhook_id",
         )
         .bind(WEBHOOK_LEASE_SECS)
@@ -1226,7 +1259,7 @@ impl Kernel {
         drop(turn);
         let outcomes = futures::future::join_all(due.iter().map(|d| async move {
             // An agent's delivery goes as its queued work, after the stop rule (A2-A3 2.7.7 `restore`): dead saying why, or
-            // put off five minutes, costing no attempt.
+            // put off five minutes, costing no attempt. Then a person's webhook reads as its owner (S14-1).
             let mut trace = Trace::default();
             if let (Some(agent), Some(frozen)) = (d.agent_id, d.agent_run.as_deref()) {
                 let stop = async {
@@ -1235,9 +1268,9 @@ impl Kernel {
                     tx.commit().await?;
                     Ok::<_, Error>(stop)
                 };
-                match stop.await.map_err(|e| Sent::Failed((None, e.to_string())))? {
-                    crate::agent::Stop::End(why) => return Err(Sent::Ended(why)),
-                    crate::agent::Stop::Wait(why) => return Err(Sent::Waits(why)),
+                match stop.await.map_err(|e| Stopped::Failed((None, e.to_string())))? {
+                    crate::agent::Stop::End(why) => return Err(Stopped::Ended(why)),
+                    crate::agent::Stop::Wait(why) => return Err(Stopped::Waits(why)),
                     crate::agent::Stop::Go(run) => {
                         trace.agent = std::sync::Arc::new(std::sync::OnceLock::from(agent));
                         trace.run = Some(run);
@@ -1247,17 +1280,25 @@ impl Kernel {
             trace
                 .scope(async {
                     // A turn at the pool while it reads what it needs, never while it waits for the endpoint.
-                    let secret = {
+                    let (secret, body) = {
                         let _turn = self.turn().await.map_err(|e| (None, e.to_string()))?;
                         // Nothing goes out for a sandbox (sandbox.rs), nor for an agent that may no longer send.
                         self.outward(d.tenant_id).await.map_err(|e| (None, e.to_string()))?;
+                        // A person's webhook carries the record as its owner may read it now, or nothing at all (S14-1).
+                        let body = match d.owner {
+                            None => d.payload.clone(),
+                            Some(owner) => match self.read_as_owner(d.tenant_id, d.id, owner, &d.payload).await.map_err(|e| (None, e.to_string()))? {
+                                Ok(body) => body,
+                                Err(settled) => return Ok(settled),
+                            },
+                        };
                         // One whose secret cannot be opened is not sent unsigned: it fails, and says why.
-                        self.webhook_secret(d.tenant_id, d.webhook_id).await.map_err(|e| (None, e.to_string()))?
+                        (self.webhook_secret(d.tenant_id, d.webhook_id).await.map_err(|e| (None, e.to_string()))?, body)
                     };
-                    self.post_webhook(&d.url, &secret, &d.topic, d.id, &d.payload).await
+                    self.post_webhook(&d.url, &secret, &d.topic, d.id, &body).await.map(Sent::Delivered)
                 })
                 .await
-                .map_err(Sent::Failed)
+                .map_err(Stopped::Failed)
         }))
         .await;
         let _turn = self.turn().await?;
@@ -1266,8 +1307,8 @@ impl Kernel {
             let attempts = d.attempts + 1;
             let outcome = match outcome {
                 Ok(code) => Ok(code),
-                Err(Sent::Failed(e)) => Err(e),
-                Err(Sent::Ended(why)) => {
+                Err(Stopped::Failed(e)) => Err(e),
+                Err(Stopped::Ended(why)) => {
                     sqlx::query("update webhook_delivery set status = 'dead', last_error = $3, updated_at = now() where tenant_id = $1 and id = $2")
                         .bind(d.tenant_id)
                         .bind(d.id)
@@ -1276,7 +1317,7 @@ impl Kernel {
                         .await?;
                     continue;
                 }
-                Err(Sent::Waits(why)) => {
+                Err(Stopped::Waits(why)) => {
                     sqlx::query(
                         "update webhook_delivery set last_error = $3, next_attempt_at = now() + interval '300 seconds', updated_at = now() \
                          where tenant_id = $1 and id = $2",
@@ -1290,7 +1331,38 @@ impl Kernel {
                 }
             };
             match outcome {
-                Ok(code) => {
+                Ok(Sent::Settled(status, why)) => {
+                    sqlx::query("update webhook_delivery set status = $3, attempts = $4, last_error = $5, updated_at = now() where tenant_id = $1 and id = $2")
+                        .bind(d.tenant_id)
+                        .bind(d.id)
+                        .bind(status)
+                        .bind(attempts)
+                        .bind(why)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                // A person's webhook whose receiver says it is gone (Zapier's answer for a Zap turned off) is turned off,
+                // and what waits for it gives up with it, in this one statement's transaction.
+                Err((Some(410), _)) if d.owner.is_some() => {
+                    sqlx::query("update webhook set is_active = false where tenant_id = $1 and id = $2")
+                        .bind(d.tenant_id)
+                        .bind(d.webhook_id)
+                        .execute(&mut *tx)
+                        .await?;
+                    sqlx::query(
+                        "update webhook_delivery set status = 'dead', attempts = case when id = $3 then $4 else attempts end, \
+                           response_code = case when id = $3 then 410 else response_code end, last_error = $5, updated_at = now() \
+                         where tenant_id = $1 and webhook_id = $2 and (id = $3 or status = 'pending')",
+                    )
+                    .bind(d.tenant_id)
+                    .bind(d.webhook_id)
+                    .bind(d.id)
+                    .bind(attempts)
+                    .bind(crate::webhooks::GONE)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                Ok(Sent::Delivered(code)) => {
                     sqlx::query(
                         "update webhook_delivery set status = 'delivered', attempts = $3, response_code = $4, last_error = null, updated_at = now() \
                          where tenant_id = $1 and id = $2",
@@ -1307,7 +1379,7 @@ impl Kernel {
                     sqlx::query(
                         "update webhook_delivery set status = case when $5 then 'dead' else 'pending' end, attempts = $3, \
                          response_code = $4, last_error = $6, next_attempt_at = now() + make_interval(secs => $7), updated_at = now() \
-                         where tenant_id = $1 and id = $2",
+                         where tenant_id = $1 and id = $2 and status = 'pending'",
                     )
                     .bind(d.tenant_id)
                     .bind(d.id)
@@ -1323,6 +1395,37 @@ impl Kernel {
         }
         tx.commit().await?;
         Ok(due.len())
+    }
+
+    /// A person's webhook's delivery as it goes (S14-1): built from nothing but which record and what happened to it
+    /// ([`crate::webhooks::THIN`] and `at`) and the record read as `owner` now, under the sender's turn; never what the
+    /// row holds besides (a row an older build queued may hold the whole record and `was`), and never `was`. `Err`: it is
+    /// not sent, and why: the owner can no longer sign in (dead), or may not read the record or its entity (skipped). A
+    /// `deleted` event's delivery exists only if its owner could read the record as it was deleted (decided in the
+    /// deleter's transaction, crate::webhooks::readers_of_deleted); it goes only if they still may read the entity.
+    async fn read_as_owner(&self, tenant: Uuid, delivery: Uuid, owner: Uuid, payload: &Value) -> Result<std::result::Result<Value, Sent>> {
+        let ctx = match self.load_ctx(tenant, owner, None, format!("webhook:{delivery}")).await {
+            Ok(ctx) => ctx,
+            Err(Error::Unauthorized(_) | Error::Forbidden(_) | Error::NotFound(_)) => return Ok(Err(Sent::Settled("dead", crate::webhooks::OWNER_GONE))),
+            Err(e) => return Err(e),
+        };
+        let mut body = crate::webhooks::thin(payload, payload.get("at").and_then(|a| serde_json::from_value(a.clone()).ok()).unwrap_or_else(chrono::Utc::now));
+        let readable = |entity: &str| ctx.perms.access(entity, crate::ctx::Action::Read) != crate::ctx::Access::None;
+        if payload["event"] == "deleted" {
+            return Ok(match payload["entity"].as_str() {
+                Some(entity) if readable(entity) => Ok(body),
+                _ => Err(Sent::Settled("skipped", crate::webhooks::NOT_READABLE)),
+            });
+        }
+        let (Some(entity), Some(id)) = (payload["entity"].as_str(), payload["id"].as_str().and_then(|s| s.parse::<Uuid>().ok())) else {
+            return Ok(Err(Sent::Settled("skipped", crate::webhooks::NOT_READABLE)));
+        };
+        match self.get(&ctx, entity, id, false).await {
+            Ok(doc) => body["doc"] = Value::Object(doc),
+            Err(Error::NotFound(_) | Error::Forbidden(_)) => return Ok(Err(Sent::Settled("skipped", crate::webhooks::NOT_READABLE))),
+            Err(e) => return Err(e),
+        }
+        Ok(Ok(body))
     }
 
     async fn post_webhook(&self, url: &str, secret: &str, topic: &str, delivery: Uuid, payload: &Value) -> std::result::Result<u16, (Option<u16>, String)> {
@@ -1406,6 +1509,8 @@ impl Kernel {
                 // A receipt answers a request sent again for as long as a device's work may wait offline.
                 ("idempotency_key", past("created_at", crate::receipt::RECEIPT_DAYS)),
                 ("event_chain", past("first_at", keep_days)),
+                // An action token past its time is no use to anyone (crate::action_token).
+                ("action_token", "expires_at < now() and not ferrum_workspace_held(tenant_id)".to_string()),
             ])
             .await
     }

@@ -143,7 +143,13 @@ pub struct Description {
     /// What each operation says besides [`Operation`]'s own fields, by operation (written on the operation itself).
     #[serde(skip)]
     pub more: BTreeMap<String, More>,
+    /// What `inbound` says besides [`inbound::Inbound`]'s own fields (written on `inbound` itself, S14-2).
+    #[serde(skip)]
+    pub inbound_more: inbound::InboundMore,
 }
+
+/// The keys of `inbound` that are [`inbound::InboundMore`]'s.
+const INBOUND_MORE: [&str; 2] = ["json_in", "act"];
 
 impl Limit {
     fn problem(&self) -> Option<String> {
@@ -204,8 +210,14 @@ impl<'de> Deserialize<'de> for Description {
                 }
             }
         }
+        let mut inbound_more = inbound::InboundMore::default();
+        if let Some(i) = v.get_mut("inbound").and_then(Value::as_object_mut) {
+            let taken: Map<String, Value> = INBOUND_MORE.iter().filter_map(|k| Some((k.to_string(), i.remove(*k)?))).collect();
+            inbound_more = serde_json::from_value(Value::Object(taken)).map_err(|e| D::Error::custom(format!("inbound: {e}")))?;
+        }
         let mut desc = Description::deserialize(v).map_err(D::Error::custom)?;
         desc.more = more;
+        desc.inbound_more = inbound_more;
         Ok(desc)
     }
 }
@@ -222,6 +234,11 @@ impl Serialize for Description {
             {
                 op.extend(extra);
             }
+        }
+        if let (Some(i), Value::Object(extra)) =
+            (v.get_mut("inbound").and_then(Value::as_object_mut), serde_json::to_value(&self.inbound_more).map_err(S::Error::custom)?)
+        {
+            i.extend(extra);
         }
         v.serialize(s)
     }
@@ -974,8 +991,11 @@ impl Description {
                 return Some(format!("operation {name}: a name is lower case letters, digits and _"));
             }
         }
-        if let Some(p) = self.inbound.as_ref().and_then(|i| i.problem(&self.apps)) {
+        if let Some(p) = self.inbound.as_ref().and_then(|i| i.problem(&self.apps, &self.inbound_more)) {
             return Some(p);
+        }
+        if self.inbound.is_none() && self.inbound_more != inbound::InboundMore::default() {
+            return Some("json_in and act are said on inbound".into());
         }
         let mut names = std::collections::BTreeSet::new();
         for p in &self.pulls {
@@ -1260,11 +1280,69 @@ fn rescheme(headers: &mut [(String, String)], scheme: Option<&str>) {
     }
 }
 
+/// Why connection `name` (described as `desc`) may not take answers as `act` says (S14-2, S14-review M2): an answer's
+/// person is known only from an account they connected to this same connection themselves, so `accounts` names this
+/// connection and its auth is each person's own. Asked when it is saved, when a token is made and when an answer comes.
+pub(crate) fn answers_problem(name: &str, desc: &Description, act: &inbound::Act) -> Option<String> {
+    // Sent with the workspace's own sign-in; members' sign-ins only say which account is theirs (S14-review M5).
+    let own = matches!(&desc.auth, Auth::Oauth { owner: oauth::Owner::Workspace, .. });
+    if act.accounts != name || !own {
+        return Some("inbound.act takes answers only from accounts people connected to this same connection themselves: accounts names this connection, which sends with the workspace's own sign-in (oauth, owner: workspace)".into());
+    }
+    // The one operation a token goes out on, its destination the platform's (S14-2b).
+    if !desc.operations.get(&act.send).is_some_and(|op| ["account", "token"].iter().all(|i| op.inputs.iter().any(|n| n == i))) {
+        return Some(
+            "inbound.act.send names the one operation that carries a token, which declares inputs account and token (both set by the platform)".into(),
+        );
+    }
+    // Members link with a sign-in that only says who they are (S14-2b).
+    let Some(i) = &act.identify else {
+        return Some("inbound.act.identify is the sign-in members link their own accounts with: {authorize_url, token_url, scopes, account_at}".into());
+    };
+    let https = |u: &str| reqwest::Url::parse(u).is_ok_and(|u| matches!(u.scheme(), "https" | "http") && u.host_str().is_some() && u.username().is_empty());
+    if !https(&i.authorize_url) || !https(&i.token_url) {
+        return Some("inbound.act.identify's authorize_url and token_url are addresses".into());
+    }
+    if i.scopes.iter().any(|s| s.is_empty() || s.contains(char::is_whitespace)) {
+        return Some("inbound.act.identify.scopes are words without spaces".into());
+    }
+    pointer_problem(&i.account_at).map(|p| format!("inbound.act.identify.account_at: {p}"))
+}
+
+/// Why an automation's `call` with a token to `operation`, given `inputs`, may not go on a connection taking answers as
+/// `act` says (S14-2b): only `act.send` carries a token, and its `account` and `token` are the platform's.
+pub(crate) fn token_call_problem<'a>(act: &inbound::Act, operation: &str, mut inputs: impl Iterator<Item = &'a String>) -> Option<String> {
+    if operation != act.send {
+        return Some(format!("a token goes out only on {}, the operation the connection names for it (inbound.act.send)", act.send));
+    }
+    inputs.any(|n| n == "account" || n == "token").then(|| "account and token are set by the platform, never by the automation".into())
+}
+
+/// Every live action token of connection `conn` used up and its members' account links removed, in `tx` (S14-review
+/// M2): asked when a connection that takes answers changes where it sends, how answers are verified, its secrets or its
+/// provider. Members connect again; the workspace's own sign-in stays.
+pub(crate) async fn reset_answers(tx: &mut Tx, tenant: Uuid, conn: Uuid) -> Result<()> {
+    sqlx::query("update action_token set used_at = now() where tenant_id = $1 and conn_id = $2 and used_at is null")
+        .bind(tenant)
+        .bind(conn)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("delete from conn_token where tenant_id = $1 and conn_id = $2 and user_id <> '00000000-0000-0000-0000-000000000000'::uuid")
+        .bind(tenant)
+        .bind(conn)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 /// `v` with each of `mask` (secret values, tokens) written as dots, wherever it appears.
 pub(crate) fn masked(v: &Value, mask: &[String]) -> Value {
     match v {
         // A file's public address is a secret too (BD-64), wherever it appears.
-        Value::String(s) => Value::String(public::mask_addresses(&mask.iter().filter(|m| m.len() >= 4).fold(s.clone(), |s, m| s.replace(m.as_str(), HIDDEN)))),
+        // An action token too (crate::action_token), by its shape.
+        Value::String(s) => Value::String(crate::action_token::mask(&public::mask_addresses(
+            &mask.iter().filter(|m| m.len() >= 4).fold(s.clone(), |s, m| s.replace(m.as_str(), HIDDEN)),
+        ))),
         Value::Array(a) => Value::Array(a.iter().map(|x| masked(x, mask)).collect()),
         Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), masked(x, mask))).collect()),
         _ => v.clone(),
@@ -1320,6 +1398,14 @@ pub(crate) fn reach_hosts(desc: &Description) -> Vec<String> {
 /// a marker per app and one for `exclusive`, names under `.invalid` that no request can ever reach (conn-owned).
 pub(crate) fn kept_for(desc: &Description) -> Vec<String> {
     let mut hosts = reach_hosts(desc);
+    // Where a sign-in sends them outside the reach (conn-secrets-provider-hosts): the token, registration and
+    // revocation addresses' hosts, as markers no request reaches, so a change of any of them asks for them again.
+    if let Auth::Oauth { provider, .. } = &desc.auth {
+        for url in std::iter::once(&provider.token_url).chain(&provider.registration_url).chain(&provider.revoke_url) {
+            let host = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase()));
+            hosts.push(format!("{}.oauth.invalid", host.unwrap_or_default()));
+        }
+    }
     if desc.exclusive {
         hosts.push("exclusive.invalid".into());
         hosts.extend(desc.apps.iter().map(|a| format!("{a}.app.invalid")));
@@ -1539,7 +1625,13 @@ pub struct CallAnswer {
 /// [`call`], answered as [`CallAnswer`]: `Err` only for the platform's own failures (its database), never for what the
 /// service or the connection's checks said.
 pub async fn call_answer(k: &Kernel, ctx: &Ctx, app: Option<&str>, c: &Call) -> Result<CallAnswer> {
-    k.call_answered(ctx, app, c, None).await
+    k.call_answered(ctx, app, c, None, &[]).await
+}
+
+/// [`call_answer`] with secret input values, masked as [`call_with_secrets`] masks them (N8): `sent == false` is a
+/// refusal before a byte left (safe to send again); `sent && later` an outcome unknown.
+pub async fn call_answer_with_secrets(k: &Kernel, ctx: &Ctx, app: Option<&str>, c: &Call, secrets: &[String]) -> Result<CallAnswer> {
+    k.call_answered(ctx, app, c, None, secrets).await
 }
 
 /// The digest of a connection's whole description (as `connection_defs` lists it, or as an app wrote it): what a caller
@@ -1557,7 +1649,7 @@ pub async fn call_expecting(k: &Kernel, ctx: &Ctx, app: Option<&str>, c: &Call, 
 
 /// [`call_answer`], pinned as [`call_expecting`] is.
 pub async fn call_answer_expecting(k: &Kernel, ctx: &Ctx, app: Option<&str>, c: &Call, expect: &str) -> Result<CallAnswer> {
-    k.call_answered(ctx, app, c, Some(expect)).await
+    k.call_answered(ctx, app, c, Some(expect), &[]).await
 }
 
 /// `app` holds connection `connection_id` for `reason`: deleting it is refused, naming both, until [`release`].
@@ -1618,8 +1710,8 @@ impl Kernel {
         }
     }
 
-    async fn call_answered(&self, ctx: &Ctx, app: Option<&str>, c: &Call, expect: Option<&str>) -> Result<CallAnswer> {
-        let (outcome, status, sent, exists) = match Box::pin(self.call_outcome(ctx, app, c, expect, &[])).await {
+    async fn call_answered(&self, ctx: &Ctx, app: Option<&str>, c: &Call, expect: Option<&str>, secrets: &[String]) -> Result<CallAnswer> {
+        let (outcome, status, sent, exists) = match Box::pin(self.call_outcome(ctx, app, c, expect, secrets)).await {
             Ok(o) => o,
             // Refused before anything was sent: the connection's checks, its inputs, its rights, a key in use.
             Err(e @ (Error::Db(_) | Error::Internal(_))) => return Err(e),
@@ -2484,6 +2576,9 @@ impl Kernel {
         if let Some(p) = self.description_problem(&ctx.schema, &input.description) {
             return Err(Error::field("description", p));
         }
+        if let Some(p) = input.description.inbound_more.act.as_ref().and_then(|a| answers_problem(&input.name, &input.description, a)) {
+            return Err(Error::field("description", p));
+        }
         if let Some(s) = &input.secrets
             && (s.len() > 20 || s.values().any(|v| v.len() > crate::secret::MAX_SECRET) || s.keys().any(|n| !is_name(n)))
         {
@@ -2562,6 +2657,17 @@ impl Kernel {
             other => other?,
         };
         self.after_save(&mut tx, ctx.tenant, id, &input.description).await?;
+        // A connection that takes answers, moved (its hosts, address, verification, signing secret, provider, or its
+        // operations, the one that sends a token among them): what was sent and linked before is no one's now (S14-review
+        // M2, S14-2b).
+        let new_desc = serde_json::to_value(&input.description).map_err(Error::internal)?;
+        if let Some((_, was)) = &before {
+            let moved = ["base", "allowed_hosts", "auth", "inbound", "operations"].iter().any(|k| was.get(*k) != new_desc.get(*k)) || input.secrets.is_some();
+            let answers = was.pointer("/inbound/act").is_some() || input.description.inbound_more.act.is_some();
+            if answers && moved {
+                reset_answers(&mut tx, ctx.tenant, id).await?;
+            }
+        }
         // Each operation that changed, by a digest of what it is now (none: removed): secrets kept for unchanged hosts
         // stay, so what is sent with them is on the record.
         let old = before.map(|(_, d)| d["operations"].clone()).unwrap_or_default();
@@ -2619,6 +2725,10 @@ impl Kernel {
         }
         let description: Value =
             sqlx::query_scalar("select description from conn where tenant_id = $1 and id = $2").bind(ctx.tenant).bind(id).fetch_one(&mut *tx).await?;
+        // A connection that takes answers with a secret changed: what was sent and linked before is no one's now.
+        if description.pointer("/inbound/act").is_some() && (!set.is_empty() || !remove.is_empty()) {
+            reset_answers(&mut tx, ctx.tenant, id).await?;
+        }
         audit::record_admin(&mut tx, ctx, "Connection", id, "secrets", None, json!({"set": set.keys().collect::<Vec<_>>(), "removed": remove})).await?;
         tx.commit().await?;
         // A session signs in again with its secrets changed.
@@ -2891,9 +3001,10 @@ impl Kernel {
 // ── the `call` effect, queued ──
 
 /// Queues a call (the `call` effect with `queue`): made after the transaction commits, retried while the service
-/// says "later", up to [`CALL_ATTEMPTS`].
-pub(crate) async fn queue(tx: &mut Tx, ctx: &Ctx, c: &Call) -> Result<Uuid> {
-    let mut job = NewJob::new(CALL_KIND, json!({"call": c, "user": ctx.user}));
+/// says "later", up to [`CALL_ATTEMPTS`]. With `token`, what an action token for the call is asked for (S14-2): the job
+/// keeps the request, never a token, and makes the token as the call goes.
+pub(crate) async fn queue_with(tx: &mut Tx, ctx: &Ctx, c: &Call, token: Option<&crate::action_token::TokenRequest>) -> Result<Uuid> {
+    let mut job = NewJob::new(CALL_KIND, json!({"call": c, "user": ctx.user, "token": token}));
     job.max_attempts = CALL_ATTEMPTS;
     crate::jobs::enqueue(tx, ctx.tenant, (!ctx.user.is_nil()).then_some(ctx.user), job).await
 }
@@ -2916,15 +3027,22 @@ impl JobHandler for Queued {
     }
 
     async fn run(&self, k: &Kernel, job: &Job) -> Result<Value> {
-        let c: Call = serde_json::from_value(job.payload["call"].clone()).map_err(|e| Error::invalid(e.to_string()))?;
+        let mut c: Call = serde_json::from_value(job.payload["call"].clone()).map_err(|e| Error::invalid(e.to_string()))?;
         // Within the zone of the request that queued it (crate::zones, level 2).
         let mut ctx = job.system(k).await?;
         if let Some(u) = job.payload["user"].as_str().and_then(|u| u.parse().ok()) {
             ctx.user = u;
         }
+        // An action token is made now, as the call goes (crate::action_token), committed before it is sent.
+        if let Some(t) = job.payload.get("token").filter(|t| !t.is_null()) {
+            let t: crate::action_token::TokenRequest = serde_json::from_value(t.clone()).map_err(|e| Error::invalid(e.to_string()))?;
+            let mut tx = k.db.tenant_tx(ctx.tenant).await?;
+            k.mint_into(&mut tx, &ctx, &mut c, &t).await?;
+            tx.commit().await?;
+        }
         // A "later" with the service's own Retry-After comes back when it said, capped.
         let result = k.call_waiting(&ctx, None, &c, None, &[]).await?;
-        Ok(json!({"result": result}))
+        Ok(json!({"result": crate::action_token::masked_value(&result)}))
     }
 
     fn timeout(&self) -> Duration {

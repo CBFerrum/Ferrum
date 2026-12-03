@@ -69,9 +69,9 @@ fn short_hash(s: &str) -> String {
 
 /// What this file makes of a catalog, beside the catalog itself: a new version syncs every database
 /// once, though no package changed. 2: indexes in lists' default order. 4: the agents' fence on every entity and child
-/// table (A2-A3 AG-6). 5: the stamp and the claim on every table whose records wait to be sent (AG-6).
-// 6 is N12's (the claim's done list, gapclose/final/platform-needs.md); 7 the money fence on money tables (AG-6 e); 8 the
-// fence on workspace entities' records and ledger tables (AG-6 f).
+/// table (A2-A3 AG-6). 5: the stamp and the claim on every table whose records wait to be sent (AG-6). 6: the claim
+/// given the done values too (N12, one-step senders). 7: the money fence on money tables (AG-6 e). 8: the fence on
+/// workspace entities' records and ledger tables (AG-6 f).
 const DDL_VERSION: u32 = 8;
 
 /// Constraint/index name that fits Postgres' 63-byte limit and is stable.
@@ -276,10 +276,14 @@ impl Ddl<'_> {
     /// there as it would be made.
     async fn stamp(&mut self, table: &str, s: &ferrum_meta::agents::Sends) -> Result<()> {
         for (name, events, lists) in
-            [("ferrum_agent_stamp", "insert or update", [&s.waiting, &s.done, &s.ended]), ("ferrum_agent_claim", "update", [&s.waiting, &s.sending, &s.ended])]
+            // The claim's fifth argument, the done values (N12): a one-step sender moves from waiting straight to done.
+            [
+                ("ferrum_agent_stamp", "insert or update", vec![&s.waiting, &s.done, &s.ended]),
+                ("ferrum_agent_claim", "update", vec![&s.waiting, &s.sending, &s.ended, &s.done]),
+            ]
         {
             let args = std::iter::once(s.field.clone())
-                .chain(lists.map(|l| l.join(",")))
+                .chain(lists.into_iter().map(|l| l.join(",")))
                 .map(|a| format!("'{}'", a.replace('\'', "''")))
                 .collect::<Vec<_>>()
                 .join(", ");

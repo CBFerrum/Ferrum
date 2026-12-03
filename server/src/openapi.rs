@@ -165,11 +165,35 @@ pub fn spec(ctx: &Ctx) -> Value {
         "error": {"type": "string"}, "message": {"type": "string"},
         "fields": {"type": "array", "items": {"type": "object", "properties": {"field": {"type": "string"}, "message": {"type": "string"}}}}}}),
     );
+    // What a webhook of the caller's receives (S14-1): one entry per topic it may subscribe to, the record as its owner
+    // reads it when the delivery goes (none for `deleted`).
+    let mut webhooks = Map::new();
+    let header = |name: &str, about: &str| json!({"name": name, "in": "header", "required": true, "schema": {"type": "string"}, "description": about});
+    for e in ferrum_kernel::webhooks::record_events(ctx) {
+        let mut props = json!({
+            "entity": {"const": e.entity}, "id": {"type": "string", "format": "uuid"}, "event": {"const": e.kind},
+            "actor": {"type": ["string", "null"], "format": "uuid"}, "request_id": {"type": ["string", "null"]},
+            "at": {"type": "string", "format": "date-time"},
+        });
+        if e.kind != "deleted" {
+            props["doc"] = json!({"$ref": format!("#/components/schemas/{}", e.entity)});
+        }
+        webhooks.insert(
+            format!("{}.{}", e.entity, e.kind),
+            json!({"post": {"tags": [e.entity], "summary": format!("{} {}", e.label, e.kind), "parameters": [
+                header("X-Ferrum-Event", "The topic"), header("X-Ferrum-Delivery", "The delivery's id, the same when it is sent again"),
+                header("X-Ferrum-Signature", "t=<ts>,v1=<hex HMAC-SHA256 of '<ts>.<body>'> with the webhook's secret")],
+                "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": props,
+                    "required": ["entity", "id", "event"]}}}},
+                "responses": {"2XX": {"description": "Received"}, "410": {"description": "Gone: a person's webhook is turned off"}}}}),
+        );
+    }
     json!({
         "openapi": "3.1.0",
         "info": {"title": "Ferrum API", "version": env!("CARGO_PKG_VERSION"), "description": "Generated from this tenant's effective metadata."},
         "security": [{"bearer": []}],
         "paths": paths,
+        "webhooks": webhooks,
         "components": {"schemas": schemas, "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer", "description": "Session token or API key (fk_...)"}}},
     })
 }

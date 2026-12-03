@@ -14,6 +14,7 @@ OpenAPI 3.1 document is at `GET /api/openapi.json` (it includes every customizat
 | Concurrency | Records carry `version`; responses send `ETag: "v<version>"`. Send `If-Match: "v<version>"` on update/delete/submit/cancel; a mismatch → `409` |
 | Idempotency | `POST /api/v1/{entity}`, `PATCH /api/v1/{entity}/{id}` and `POST /api/v1/{entity}/{id}/actions/{action}` accept `Idempotency-Key` (8–200 chars). A replay returns the original answer with `200` and `Idempotent-Replayed: true`. A key belongs to the caller who first sent it and to that one request: another caller, or the same key with another body, is a `409`; the same key while the first request is still running is a `503` (`retry`). Receipts are kept 30 days. `Idempotency-Digest` stands in for the body when computing the request's identity, for a client that rebuilds its body on each try (an offline change made again) |
 | Errors | `{"error": code, "message": text, "fields"?: [{"field", "message", "row"?: [tableField, rowIndex], "path"?: [[tableField, rowIndex], [tableField, rowIndex]]}], "error_id"?}` (`path` only on an error in a line's own line, below, whose `row` is then its line); codes: `validation_failed` (422), `invalid` (422), `not_found` (404), `conflict` (409), `forbidden` (403), `zone` (403: a staff credential where the zone admits no staff, or, where it limits staff to some apps, a signed-in endpoint of another app or the administration API, with `staff_address`, the workspace's host where staff work, or `null`; [Zones](operations.md#zones)), `unauthorized` (401), `too_many_requests` (429), `retry`/`unavailable` (503), `internal_error`/`database_error` (500, with `error_id` to quote; the message never carries the cause); `Retry-After` comes with 429 and 503. Refusals with a code of their own: `schema_invalid`, `type_mismatch`, `unsupported_profile` (422), `capability_unavailable`, `stale_approval`, `input_changed`, `deadline_expired`, `outcome_unknown`, `recovery_required` (409), `definitely_not_sent` (retry as `retry`), and `step_up`, `network`, `managed_by_app` where they are described; a refusal may carry `pointer`. `operation` names the operation a person quotes to whoever helps them |
+| Interface version | A browser page sends `X-Ferrum-UI: {app}@{version}`. A write with the session cookie from a version other than the installed release of that app answers `409` `{"error": "ui_outdated", "code": "ui_outdated", "message", "app", "have", "need"}`: reload the page. Reads, bearer calls, the shell's own pages (`shell@…`), an unparsable header, an app whose pages come from a development server and `{app}@dev` are never refused |
 | Document status | `docstatus`: 0 draft, 1 submitted, 2 cancelled. Submitted documents are immutable; cancel + amend to change |
 
 ## Auth — `/api/auth`
@@ -23,6 +24,7 @@ Every change to how a person signs in (`/2fa/…`, `/passkeys…`, `/password`, 
 | Method & path | Body → response |
 |---|---|
 | `POST /login` | `{tenant, email, password}` → `{token, token_type: "Bearer", expires_in}` (rate limited; 5 failures lock the user 15 min). With two-factor sign-in on → `{second_factor: true, ticket, expires_in: 300}`; in a workspace (or at the accounts host) that requires it, for someone who has yet to set it up → `{two_factor_setup: true, cookie: true, session_expires_in: 900}` from a page of the site only (an API client is refused): the session cookie, good only for `/me` and the setup routes (`GET /2fa`, `/2fa/begin`, `/2fa/enable`), where it counts as the person at a screen; never a bearer (API-K2). Code sign-in answers the same |
+| `POST /native/session` | `Authorization: Bearer <OAuth access token of the operator's first-party client, app:{name}>` (the native shell's, after its RFC 8252 sign-in in the system browser) → `200 {home: "/", session}` with the session cookie set for the workspace's host (`Cache-Control: no-store`): a new browser session each call, recorded as a `native` sign-in, listed under the person's sessions and revocable there. `403` for a cookie, an API key (a support key too), an app token, an agent's token, another client's token, a host in its leaving period; `401` for staff where the zone admits none (as a bad token); `429` past the login limiter |
 | `GET /sso?tenant=` | → `{providers: [{id, label}]}`: the workspace's single sign-on buttons (none for an unknown workspace) |
 | `POST /sso/start` | `{tenant, provider, redirect_uri, binding}` → `{url}` to send the browser to. `redirect_uri` is the sign-in page (registered with the provider, which sends the browser nowhere else); `binding` is a random secret (16–200 characters) the browser keeps to finish |
 | `POST /sso/finish` | `{state, code, binding}` (what the provider sent the browser back with) → `{token, …}`. Each sign-in works once, within ten minutes, in the browser that started it. The provider's own two-factor rules apply instead of Ferrum's |
@@ -217,14 +219,14 @@ as on any host.
 
 | Method & path | Notes |
 |---|---|
-| `GET /api/v1/{E}` | Query: `filters` (JSON, at most 50: `[["field","op",value],...]` or `{"field": value}`; ops `= != > >= < <= in "not in" like "not like" between is` (`in` and `not in` take at most 1,000 values; `is` takes `set` or `not set`); paths `child_table.field`, `link_field.target_field`; `["_tag","=","urgent"]` filters by tag), `fields` (comma list), `sort` (`field asc|desc`), `limit` (default 20, at most 500), `offset` (at most 100,000, `422` past it: page with `cursor`), `cursor` (from `next_cursor`, for `created_at`/`updated_at` sorts), `search`, `titles`, `count` → `{rows, next_cursor?, total?}`. Filters, sorts and search only use fields the caller can read (a `403` otherwise; a default sort the caller cannot read falls back to `created_at desc`), and a `link.field` filter only matches linked records the caller may read |
+| `GET /api/v1/{E}` | Query: `filters` (JSON, at most 50: `[["field","op",value],...]` or `{"field": value}`; ops `= != > >= < <= in "not in" like "not like" between is` (`in` and `not in` take at most 1,000 values; `is` takes `set` or `not set`); paths `child_table.field`, `link_field.target_field`; `["_tag","=","urgent"]` filters by tag), `fields` (comma list), `sort` (`field asc|desc`), `limit` (default 20, at most 500), `offset` (at most 100,000, `422` past it: page with `cursor`), `cursor` (from `next_cursor`, for `created_at`/`updated_at` sorts), `search`, `titles`, `count`, `child_counts` (comma list of at most 5 table fields, `child_counts=controls,evidence`: each row gains `_counts: {"controls": 3, "evidence": 0}`; a table field the caller cannot read whole, by a field group, a rule's hide or a rule hiding something of its lines, is a `422` on that field) → `{rows, next_cursor?, total?}`. Filters, sorts and search only use fields the caller can read (a `403` otherwise; a default sort the caller cannot read falls back to `created_at desc`), and a `link.field` filter only matches linked records the caller may read |
 | `POST /api/v1/{E}` | create (draft for submittable entities) → `201` record. `?submit=true` creates and submits in one transaction (with `Idempotency-Key`, a replay never submits twice) |
 | `GET /api/v1/{E}/{id}` | `titles` defaults to true |
 | `PATCH /api/v1/{E}/{id}` | partial update; child tables are replaced by the given rows (rows with a known `id` are patched, rows without `id` are added, missing rows are removed) |
 | `DELETE /api/v1/{E}/{id}` | drafts/cancelled/masters → `204` |
 | `POST /api/v1/{E}/{id}/submit` · `/cancel` · `/amend` | lifecycle; amend returns the new draft |
 | `POST /api/v1/{E}/{id}/actions/{action}` | custom actions from metadata (e.g. `make_delivery_note`), implemented by an app or set up by configuration (Customization, "Configured actions"); body = params; returns action JSON (often `{entity, id}` of a created record). An answer without a `message` gets one from what it says: the record's new `status` and the records it made ("Now Admitted; made STU-2026-00001"). A `read_only` action runs without locking or auditing, in a read-only transaction |
-| `POST /api/v1/{E}/_actions/{action}` | a collection action (`collection: true`: bound to no record, A11 2.4): body = params, only those it declares; the capability `{pkg}.{entity}.{action}` with input `{params}`. Its right is its permission (`create`, or `read` with `read_only`) or a rule naming it, which takes no `where`, `via`, owner or sharing (refused when saved). With `Idempotency-Key` it runs through the gate under a receipt that answers a repeat once (`Idempotent-Replayed: true`); one that only reads runs in a read-only transaction. The app's hook answers it (`DocHook::collection`) |
+| `POST /api/v1/{E}/_actions/{action}` | a collection action (`collection: true`: bound to no record, A11 2.4): body = params, only those it declares; the capability `{pkg}.{entity}.{action}` with input `{params}`. Its right is its permission (`create`, `write`, or `read` with `read_only`) or a rule naming it (N5a: a rule naming a `write` collection action gives it to people with no `create` or `write` on the entity; anyone else needs entity-wide `write`), which takes no `where`, `via`, owner or sharing (refused when saved). With `Idempotency-Key` it runs through the gate under a receipt that answers a repeat once (`Idempotent-Replayed: true`); one that only reads runs in a read-only transaction. The app's hook answers it (`DocHook::collection`) |
 | `POST /api/v1/{E}/{id}/workflow/{action}` | workflow transition. One naming `roles` is taken by a holder of one of them on a record they can read; one naming none by whoever may change the record (write permission, and its scope admits the record); an outside person (portal, guest) takes only one naming a role of theirs. `403` otherwise. Bulk, MCP, capabilities (`…transition.<action>`) and processes ask the same. The body, when there is one, is what the transition asks for (`{"reason": "…"}`): a required one missing or empty, or one it does not ask for, is a `422`. Its rules `on: transition` run, then the move, then its `effects` (as the system on the taker's behalf, in the same transaction; a refusal undoes all of it), and a move within one document status raises `<Entity>.transitioned`. With an approval policy the record stays where it is and the answer carries `_approval` (the request; [Approvals](#approvals-on-a-transition)) |
 | `GET /api/v1/{E}/{id}/approval` | the record's latest approval request, or `null`: `{id, entity, record, action, from, to, requester, requested_at, status: pending\|approved\|rejected\|recalled\|cancelled, params, steps: [{label, state: waiting\|open\|skipped\|approved\|rejected, need, approvers: [user id], escalated: [user id], opened_at, remind_at, escalate_at}], decisions: [{step (0-based), decider, on_behalf_of, outcome: approve\|reject, comment, at, void}]}`. For whoever may read the record, its requester and its approvers (and whoever stands in for one) |
 | `POST /api/v1/{E}/{id}/approval/decide` | `{outcome: "approve"\|"reject", comment?}` (a reject needs a comment) → the request as it now stands. By an approver of an open step, or whoever stands in for one today. The last approval completes the transition. `403` not yours to decide (or no longer, or not independent), `409` already decided, `404` nothing pending |
@@ -368,11 +370,23 @@ condition or a refusal), the request ends `failed` with `failure` in the action'
 rejection or a recall runs nothing; a transition or a submit of the record does not end the request. Customize lists it
 as `approvals: {"action:implement": …}`.
 
+## The public guard
+
+What a write from someone outside must pass (`crates/kernel/src/guard.rs`, BD-96): `GET /api/auth/guard?tenant=<workspace>&scope=portal.sign_up|portal.code`
+gives `{token, bits}`; the page solves it with `/_shell/v1/guard.js` (`ferrumGuard.solve(token, bits) -> nonce`, in a
+Worker) and sends `guard: {token, nonce, website}` with its write (`website`, the honeypot, stays empty). A challenge
+passes once, from 3 seconds to 2 hours after it was given, only for its workspace and scope; then at most
+`per_network_hour` writes from a network (an IPv6 /64 counts as one) and `per_address_hour` to one address, per scope
+(the workspace setting `public_guard: {bits: 8..24, per_network_hour: 1..1000, per_address_hour: 1..100}`, defaults
+16, 30 and 5). A filled honeypot is answered as if done, and nothing is done. Sign-up needs it; the code request needs it
+only after five wrong codes for the address within the hour (else no code is mailed). Apps guard their own public
+writes with `Kernel::guard_challenge(tenant, scope)` and `Kernel::guard_check(tenant, scope, &Submission)`.
+
 ## Public sign-up
 
 Off unless an administrator turns it on for a portal role: `PUT /api/admin/roles/{role}/signup {domains?: [...], passes?:
 [...]}` (`null` turns it off; refused for a role that is not a portal role). Then someone with no account posts `POST
-/api/auth/code/sign-up {tenant, role, name, email, passes?}` and is mailed a code; the code sign-in (`POST
+/api/auth/code/sign-up {tenant, role, name, email, passes?, guard: {token, nonce, website?}}` and is mailed a code; the code sign-in (`POST
 /api/auth/code/sign-in`) confirms it, and only then are they a portal person of the workspace holding the role, signed
 in. The answer is `{"sent": true}` whether or not the address is someone's: a portal person is sent the usual sign-in
 code instead, anyone else nothing. `domains` (when given) are the e-mail domains it is for; `passes` the names of what a
@@ -511,6 +525,12 @@ Cursor names and colours are the server's, whatever a client says; a cursor stat
 Limits: 8 MB per message and 1,200 messages per 10 seconds (closed with `1008`). A connection that
 falls 1,024 messages behind is closed with `1013` and resyncs. Other closes: `4400` for a message
 that is not the protocol. Exports: Drive's `GET /api/app/drive/files/{id}/content?format=html|pdf|txt`.
+
+Equations (stored format 6, nodes `mathInline` and `mathBlock` with `tex`, LaTeX source of 1 to 2,000 characters and
+no control character) are exported as their source: plain text and Markdown `$tex$` in a line and `$$tex$$` as a
+block (Markdown writes `<` and `>` as `\lt` and `\gt`); HTML and PDF `<span class="math" data-tex="…">\(…\)</span>`
+and `<div class="math" data-tex="…">\[…\]</div>`, escaped; Word a run in the character style `Math` (Cambria Math),
+a block centred. They are not drawn as mathematics. An equation with any other `tex` is left out.
 
 ## Calendars and contacts — `/api/dav`
 
@@ -920,7 +940,7 @@ bundle, for the install dialog; plans list them as `app.screenshots`, store apps
 say `app.isolated` when the interface will run isolated);
 `/api/admin/users` (GET, POST `{email, full_name, password?, roles[], is_admin, kind?}` → `{id, kind}`; `kind` is `member` (the default), `portal`, `guest` or `service`; guests take no roles, portal people only portal roles, and neither is an administrator), `/api/admin/users/{id}/kind` (PUT `{kind}`: signs the person out everywhere), `/api/admin/users/{id}/roles` (PUT `{roles, until?}`: `until` maps a role given to the moment it ends, a moment still to come; the list gives `role_until` the same way),
 `/scopes` (PUT `{entity, ids[], default?}`), `/active` (PUT `{active}`), `/password` (PUT `{password}`), `/two-factor/reset` (POST: turns the person's two-factor sign-in off, lifts a lockout and signs them out everywhere — for a lost phone), `/sso/unlink` (POST: forgets the identity at a single sign-on provider the account is linked to); the user list shows `kind`, `two_factor`, `sso` and `locked`;
-`/api/admin/personal-data?email=&phone=&name=` (GET: every record the installed packages declare as the person's — `personal_data` in package manifests, `{entity, match: <email field; the phone field where records hold no address; a link to a record another declaration finds; or `table.field`, people held in a child table's rows, whose copy and erasure are those rows alone>, phone?: <phone field>, name?: <name field>, erase: [fields], where?: {field: value}}` — with its data (for one matched by a table's rows, `table` and `rows`, and those rows alone), and their login account; with `phone`, also the records whose phone field has the same digits however written; with `name`, the records holding that name, whole or as one of the names a field lists, are listed apart under `possibly`, for a person to judge, as are, with `phone`, those whose number differs from it only by a country code) and `/api/admin/personal-data/erase` (POST `{email, phone?, reason}`, reaching what the phone number reaches too, never what a name alone does: blanks the declared fields, a placeholder where a value is required, and empties declared child tables and JSON fields; redacts those fields in the records' audit history, each event keeping its hash and recording the redaction; anonymizes and closes the login account; deletes the workspace's stored exports, and an export being made starts again; refused for administrators and oneself) → `{erased: [{entity, id}], retained, held, account_erased, audit_events_redacted, files_deleted, exports_deleted, apps: [{app, erased}], not_searched}` (what apps keep in tables of their own is under `apps` in the copy as well);
+`/api/admin/personal-data?email=&phone=&name=` (GET: every record the installed packages declare as the person's — `personal_data` in package manifests, `{entity, match: <email field; the phone field where records hold no address; a link to a record another declaration finds; or `table.field`, people held in a child table's rows, whose copy and erasure are those rows alone>, phone?: <phone field>, name?: <name field>, erase: [fields], where?: {field: value}}` — with its data (for one matched by a table's rows, `table` and `rows`, and those rows alone), and their login account; with `phone`, also the records whose phone field has the same digits however written; with `name`, the records holding that name, whole or as one of the names a field lists, are listed apart under `possibly`, for a person to judge, as are, with `phone`, those whose number differs from it only by a country code) and `/api/admin/personal-data/erase` (POST `{email, phone?, reason}`, reaching what the phone number reaches too, never what a name alone does: blanks the declared fields (text, contact, date and number fields: coordinates, amounts and counts become null, or 0 where required, N7), a placeholder where a value is required, and empties declared child tables and JSON fields; redacts those fields in the records' audit history, each event keeping its hash and recording the redaction; anonymizes and closes the login account; deletes the workspace's stored exports, and an export being made starts again; refused for administrators and oneself) → `{erased: [{entity, id}], retained, held, account_erased, audit_events_redacted, files_deleted, exports_deleted, apps: [{app, erased}], not_searched}` (what apps keep in tables of their own is under `apps` in the copy as well);
 `/api/admin/roles` (GET; each role with `portal`), `/api/admin/roles/{role}/portal` (PUT `{portal, portal_default?}`: marks a role for the portal, and with `portal_default` as one every portal person holds without being given it (BD-89; refused for a role that is not a portal role, and cleared when `portal` is), refused while a rule of it reaches every entity, deletes, cancels, exports or imports, or reaches every record other than to read reference data, an entity holding no personal data; portal people hold only such roles), `/api/admin/roles/{role}/permissions` (PUT PermissionDef `{entity, read, write, create, delete, submit, cancel, export, import, if_owner, read_groups[], write_groups[], where?, via?, actions?, shared?, hide?}`; the role list gives each rule back with `hide` and `packaged`, whether its package still rewrites it);
 `hide` ([BD-40](builder/decisions.md#bd-40-a-rule-that-does-not-show-some-fields)) names fields and child tables the rule neither shows nor accepts: a record read (one record, a list's rows, `fields=`, a record page, a print) leaves out a field every rule reaching that record hides, and shows it when another rule reaching it does; filters and sorting on a field some rule hides and no rule reading every record shows are refused (`403`), and search, reports, exports and history leave it out; a write naming it is refused (`422` on the field) whatever its value. Refused when saved: a field the entity lacks, its title field, a field of a unique key, a field of the rule's `where` or its `via`'s first step, and any `hide` on `*`. A package's role may carry it; a rule row follows the releases of the package that wrote it, and of no other (a second package declaring a rule for the same role and entity leaves the first one's row as it is), until an administrator edits it here;
 `via` makes a rule reach the holder's own records through a path to their email (`patient.email`, `student.guardians.email`: at most two links, then optionally a child table, then an email or text field), checked against the entities it crosses when saved and on every use; `actions` names the entity's actions its holders may run on the records it reaches, whatever the action's own permission asks (its condition and its app's checks still apply);
@@ -1269,6 +1289,11 @@ files_deleted, audit_events_redacted, account_erased, not_searched}`. Legal hold
 `/api/admin/legal-holds` (GET → `{holds}`; POST `{email, reason}` or `{entity, record_id, reason}` →
 `{id}`), `POST /api/admin/legal-holds/{id}/release`. Erasure and deletion answer 409 under one.
 
+Files held back by the malware scanner ([operations](operations.md), *Malware scanning*): `GET
+/api/admin/files/quarantined` → `{files: [{id, file_name, entity, record_id, size, scan_finding, scanned_at}]}`; `POST
+/api/admin/files/{id}/release` `{reason}` → 204 (404 unless held back). Reading one answers 403 `quarantined` to whoever
+may read its record, 404 to anyone else; an upload the scanner refuses answers 422 `malware_found`.
+
 Failed events ([events](events.md)): `GET /api/admin/events/dead?limit=` → `{events: [{id, topic,
 entity, record_id, attempts, last_error, created_at, correlation_id}]}`; `POST
 /api/admin/events/{id}/replay`; `GET /api/admin/webhook-deliveries/dead?limit=` → `{deliveries: [{id,
@@ -1361,6 +1386,52 @@ and the apps' `shell.search` providers together; a provider answers `GET {endpoi
 `{results: [{title, subtitle?, url, icon?, updated_at?}]}`, each `url` a page of this site the caller
 may open.
 
+## Webhooks a person owns — `/api/webhooks` (S14-1)
+
+What Zapier, Make and n8n subscribe through with a member's key or token ("REST hooks"); the Developers app's Webhooks
+page uses the same routes. Not for an agent's credential, an app's screen, a portal person or a guest.
+
+| Route | In → out | Rules |
+|---|---|---|
+| `GET /api/webhooks/topics` | → `{topics: [{topic, entity, label, subscribable}]}` | each entity the caller reads: `{Entity}.created`, `.updated`, `.deleted`, `.opened` (and `.submitted`, `.cancelled`, `.transitioned` where they apply) and `{Entity}.*`, subscribable; the events packages declare, listed with `subscribable: false` |
+| `POST /api/webhooks` | `{name, url, topics[1..20]}` → `201 {id, secret}` | `https` (plain `http` only where the operator allows private addresses); only subscribable topics (never `*`, `audit.*` or a package's event); 25 active a person, 200 a workspace; the secret is kept in the vault and shown this once |
+| `GET /api/webhooks?all=1` | → `{webhooks: [{id, name, url, topics, is_active, owner, app, created_at, pending, dead}]}` | the caller's own; `all` (administrators) every webhook of the workspace |
+| `DELETE /api/webhooks/{id}` | → `204` | its owner's, or an administrator's; its deliveries and secret go with it |
+| `GET /api/webhooks/{id}/deliveries?status=&limit=` | → `{deliveries: [{id, topic, status, attempts, response_code, last_error, created_at, updated_at}]}` | `status` one of `pending`, `delivered`, `dead`, `skipped`; `limit` at most 200; never a payload |
+| `POST /api/webhooks/{id}/deliveries/{delivery}/replay` | → `204` | a delivered, dead or skipped one, from the first attempt, under the same `X-Ferrum-Delivery`; `409` when its record was erased since or the webhook is off |
+| `GET /api/webhooks/sample?topic=&limit=` | → `{samples: [delivery body]}` | up to 3 of the newest records of the topic's entity the caller reads, each shaped as a delivery; `[]` when none |
+
+**A delivery** is `{entity, id, event, actor, request_id, at, doc}` with the headers every webhook has (`X-Ferrum-Event`,
+`X-Ferrum-Delivery`, `X-Ferrum-Signature`). `doc` is the record **read as the owner when the delivery is sent**, with
+their row scope and field groups; a `deleted` event carries none, and `was` is never sent. The delivery's row keeps
+which record and what happened, never the record. An owner who may not read the record then: the delivery is
+`skipped`, nothing is sent. A deletion is queued only for an owner who could read the record as it was deleted (decided
+in the deleter's transaction) and goes only if they may still read its entity. An owner who can no longer sign in:
+`dead`. A receiver answering `410` turns the webhook off
+and every delivery waiting for it gives up. `/api/openapi.json` describes each topic under `webhooks`.
+
+## Capabilities — `/api/capabilities` (S14-1)
+
+The gate's catalog over REST in every workspace, Studio or not (docs/logic/capabilities.md), as MCP's
+`list_capabilities`, `describe_capability` and `invoke_capability`. An agent's credential reaches these too.
+
+* `GET /api/capabilities?q=&app=&entity=&effect=&limit=&cursor=` → `{capabilities, next_cursor}`: what the caller may
+  use, sorted by id, at most 100 a page.
+* `GET /api/capabilities/{id}` → the capability with its `input` and `output` JSON Schemas.
+* `POST /api/capabilities/{id}/invoke` `{input, version?}`, with `Idempotency-Key` (required when it changes
+  something) → its receipt; the same key and input again answers `repeated: true`; the gate's refusals otherwise.
+
+## Installation-wide callbacks — `POST /api/callbacks/{package}/{name}` (S14-3)
+
+For a service that calls one address whichever workspace it is about (a phone provider's events, a media server's
+webhooks). No session. An app registers what answers it with `HookRegistry::add_callback(package, name,
+Arc<dyn Callback>)` (`crates/kernel/src/hooks.rs`); the `Callback` verifies the call itself (a signature, a token from the
+vault) and acts only in a workspace the call names that has its package (`Kernel::has_package`). Limited per network as
+the connections' inbound address is; a body past the callback's `max_body` (64 KB unless it says, at most 1 MB) is
+`413` before it is read; anything else refused, an unknown package or name and every error of the handler alike, is
+`401 this call was not accepted`, counted (`hooks::callbacks_refused`), its reason logged by kind only. Accepted:
+`{accepted: true}`. Served on every host, the hooks host (`FERRUM_HOOKS_HOST`) among them.
+
 ## Connections
 
 (An older framework, connectors written as code or as plugins, has its own routes under `/api/admin/connectors` and
@@ -1443,7 +1514,7 @@ call to it: `call_expecting` / `call_answer_expecting` take the `connections::de
 checked and refuse with `description_changed` (nothing sent) when the stored one differs at call time. `ferrum_kernel::connections::call_answer(&k, &ctx, app, &call)` answers
 `CallAnswer {sent, status, result, later, exists, wait, error}` (whether a request left the server, the service's status, the
 mapped result when it answered as described, whether to try later and when, why not; `Err` only for the platform's own
-failures), for a caller that moves money and must tell "refused" from "unknown"; `call` is unchanged. An operation's
+failures), for a caller that moves money and must tell "refused" from "unknown"; `call` is unchanged. `call_answer_with_secrets(&k, &ctx, app, &call, &secrets)` (N8) is the same with input values marked secret, masked as `call_with_secrets` masks them: `sent == false` is a refusal before a byte left (safe to send again), `sent && later` an outcome unknown. An operation's
 `exists_if` (an expression over `answer`, `headers`, `status` and `inputs`, checked when saved like `temporary_if`)
 says a refusal means the object asked for already exists (a duplicate of an id the caller chose: Hyperswitch's
 `answer.error.code == 'HE_01'`, at 400 or 422): `call_answer` says `exists: true`, for the caller to read it back by
@@ -1498,6 +1569,48 @@ delivery id named, the same body is taken again once that many seconds have pass
 `sha256(body):{now / repeats_after_secs}`). Operations' templates read `connection.inbound_url`: the inbound address
 (the public address + `/api/connections/inbound/{id}`), with `?{param}={secret}` for a `query` connection, masked as
 every secret value is in the call log and captures.
+
+**Answers from chat** (S14-2, S14-2b, [BD-95](builder/decisions.md#bd-95-answers-from-chat-action-tokens)). A signature may
+say what is signed, `base` (a template of `{timestamp}` and `{body}`, the body exactly once; Slack's
+`"v0:{timestamp}:{body}"`; default `{timestamp}.{body}` with a timestamp, `{body}` without). `inbound.json_in` names a
+form field whose value is the JSON payload (Slack's `payload`), read once the call is verified; one that is not JSON is
+refused as an unsigned call is. `inbound.act` (in place of `map` and `handler`) runs one operation as the person who
+answered: `{token_at, who_at, accounts, send, identify, params?}`, pointers to the **action token** the answer carries
+and to the provider's id of who answered, `accounts` naming the connection itself, `send` the one operation that carries
+a token (it declares the inputs `account` and `token`, which the platform sets), `identify` the identity-only sign-in
+people link their own accounts with (`{authorize_url, token_url, scopes, account_at}`, with the connection's client;
+`POST /api/connections/{id}/connect?link=true`, an administrator too; `GET /api/connections` lists such a connection with
+`link: true`), and `{input: pointer}` for what the answer gives. The job that
+processes the call takes the token's one use first; maps who answered through their own sign-in; refuses anyone but
+the token's person; then runs the token's capability as them, with their rights then, through the gate under the key
+`chat:{token}`. Any refusal (used, expired, unknown, another account, another connection, not connected, no right) marks
+the call `failed` with why and gives the use back. The token is never kept: the call is stored with its SHA-256 in its place.
+
+**Action tokens** (`crates/kernel/src/action_token.rs`): `fat_` and 43 characters, made only by the platform as it sends
+a message to one person: an automation's `call` to a connection that takes answers (`inbound.act`) with `"token":
+{"capability": ID, "input": {name: CEL}, "params"?: [names], "for": CEL, "days"?: 1-30}`. The person (`for`: an id or
+address of the workspace) must have linked their own account to that same connection themselves (a connection that
+takes answers has `auth: {type: oauth, owner: workspace}`, connected by an administrator, and `act.accounts` naming itself;
+another connection is refused when it is saved, when a token is made and when an answer comes; a member's link keeps
+their account's id and never a token of theirs); the message goes with the workspace's own sign-in, addressed to that
+account; the token is bound to that connection and that account, and the call is given `token` and `account` (where to send it) as inputs. The call's
+operation must be `act.send` and its inputs never `account` or `token` (refused when the automation is saved and as it
+runs); its other declared inputs are the automation's. No other way
+makes one: not on request, not for someone else. A queued call's job keeps only what to ask for and makes the token as
+the call goes. The capability is one of the workspace's that changes something; `input.id` names the one record;
+`params` are the inputs the answer may give (`values.x` in an update's input, `params.x` in an action's), none fixed and
+none an id. Used once, at most 30 days (7 unless said); kept as a digest, deleted once expired; masked by its shape in
+connections' logs, captures and what a call gives back; a call sent again (a queued call's retry) makes a new token and
+the one before it is dead, so one call has one live token. An answer is taken only on the connection the token went out
+on, signed with a timestamp, from the account it was sent to, which must still be that one person's own sign-in to that
+connection, made by them; it runs in
+the workspace's own transaction as that person, its audit line's request id `chat:{connection}:{delivery}` and its
+events' `origin` `chat:{connection}`. Changing such a connection's hosts or address, how answers are verified, its secrets,
+its provider or its operations uses up every live token and removes every member's link in the same transaction: members
+link again. What remains trusted: an administrator who holds the signing secret can answer as a linked member only by
+reading what was sent to that member's own account, or by rewriting the send (which removes every link) and getting
+members to link again; every change is on the administration trail and every answer names the connection on its audit
+line. `act.identify`'s scopes and where the send writes its free inputs are the description's, not checked.
 
 **Pulling**: `"pulls": [{"name": "orders", "operation": "list_orders", "every_minutes": 15, "items_at": "/data",
 "cursor": "token", "next_at": "/next", "cursor_input": "cursor", "max_pages": 5, "map": {…}}]` (`cursor: "time"` gives
@@ -1809,6 +1922,16 @@ One that cannot be used is recorded `skipped` with why: no address, no phone num
 opted out, no channel configured, a limit. A code is six digits, kept as a salted digest, valid ten minutes, once,
 within five tries; five a recipient an hour. The template reads it as `values.code`.
 
+**Proven addresses** (N9, APIQ-3 first slice): an e-mail address proves itself in a workspace by answering a code sent
+to it: a code sign-in, a code sign-up, or `verify_code` for an e-mail recipient (never a number). The kernel keeps
+`proven_address (tenant_id, address, proven_at, how)` (`how`: `code_sign_in`, `code_sign_up`, `message_code`), written
+only by those three in the transaction that accepted the code. `Kernel::address_proven(&mut tx, tenant, email) ->
+bool` (lower-cased and trimmed) is what a sender of later mail (a journey step, a reminder, a digest) asks, in its own
+transaction, and it skips an address for which it is false, recording its own "not proven" outcome; mail an operation
+sends at once to the address just typed is not asked. The personal-data report lists the rows
+(`proven_addresses`); an erasure deletes them; the table travels with a move and a sandbox. Not yet: an app's own
+confirmation as a proof, invitation acceptance and password-reset links.
+
 **The log**: `GET /api/messages/log?entity=&record_id=` (whoever may read the record) or `?recipient=` (administrators;
 an address or a number) → `{sends: [{id, template, channel, recipient, user_id, entity, record_id, language, state,
 reason, provider_id, error, content, created_at, updated_at}]}`, newest first. `state`: `queued`, `held` (quiet hours),
@@ -1831,8 +1954,8 @@ chat-app messages.
 
 **Channel connections** (administrators): `GET|POST /api/admin/messages/channels`, `PUT|DELETE
 /api/admin/messages/channels/{id}` with `{kind: text | chat, name, description, secrets?, enabled?, replace?}`. One
-enabled for each kind: enabling one where another of its kind is enabled is refused (409 naming that channel, also when
-the other was enabled at the same moment) unless `replace` is true, which turns the other off and names it in the audit
+enabled for each kind: enabling one where another of its kind is enabled is refused (409 `conflict` naming that channel
+in its words and as `other: {id, name}`, also when the other was enabled at the same moment) unless `replace` is true, which turns the other off and names it in the audit
 trail; a save with `enabled: false` touches no other channel; `secrets` (`{name: value}`) are kept in the vault and never read back (left out, they stay).
 `description`: `url`, `method` (POST), `headers`, `body` (a JSON template) or `form` (fields), each a template over
 `to` (international form), `text`, `template_name`, `values`, `language`, `from`, `secret.<name>`, `send` (the

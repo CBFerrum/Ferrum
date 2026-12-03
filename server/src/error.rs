@@ -74,6 +74,15 @@ impl ApiError {
             Error::Refused { code: ferrum_kernel::vault::MANAGED_BY_APP, pointer, .. } => {
                 json!({"error": ferrum_kernel::vault::MANAGED_BY_APP, "message": e.to_string(), "app": pointer})
             }
+            // A conflict naming the other record it is with (`{id, name}`): a screen names it without reading the words.
+            Error::Refused { code: "conflict", pointer: Some(other), .. } if other.starts_with('{') => {
+                json!({"error": "conflict", "message": e.to_string(), "other": serde_json::from_str::<serde_json::Value>(other).unwrap_or_default()})
+            }
+            // A page of an older interface (S13 P1): which app, the version the page has and the one it needs.
+            Error::Refused { code: "ui_outdated", pointer: Some(p), .. } => {
+                let v: serde_json::Value = serde_json::from_str(p).unwrap_or_default();
+                json!({"error": "ui_outdated", "code": "ui_outdated", "message": e.to_string(), "app": v["app"], "have": v["have"], "need": v["need"]})
+            }
             Error::Refused { pointer: Some(pointer), .. } => json!({"error": e.code(), "message": e.to_string(), "pointer": pointer}),
             _ => json!({"error": e.code(), "message": e.to_string()}),
         };
@@ -102,3 +111,23 @@ impl IntoResponse for ApiError {
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_conflict_names_the_other_as_data() {
+        let e = Error::Refused {
+            code: "conflict",
+            status: 409,
+            message: "the text channel \"Carrier\" is enabled".into(),
+            pointer: Some(r#"{"id":"c1","name":"Carrier"}"#.into()),
+        };
+        let r = ApiError(e).into_response();
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!((body["error"].clone(), body["other"].clone()), (json!("conflict"), json!({"id": "c1", "name": "Carrier"})), "{body}");
+        assert!(body["message"].as_str().unwrap().contains("Carrier"), "the words kept");
+    }
+}

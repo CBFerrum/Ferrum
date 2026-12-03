@@ -670,6 +670,69 @@ def agents_problems(reg: dict, ops: list, found_doors: list, app: str = None) ->
     return out
 
 
+# ─── outside people on an app's entity that declares nothing for them (A11 2.2 R25, API-3a's interim rule) ───
+
+UNDECLARED = ROOT / "crates/kernel/data/portal_undeclared.txt"
+UNDECLARED_HEAD = (
+    "# What a portal role grants today on an app's entity that declares nothing for customers (A11 2.2 R25): kept for\n"
+    "# portal screens only, counted (ferrum_portal_undeclared_total), until the app's API slice declares it. Written by\n"
+    "# scripts/agent_parity.py --write; it only shrinks. A line: <Entity> <read|write|create|submit|cancel|attach|transition|action:name>\n"
+)
+
+
+def portal_undeclared(root: Path) -> set:
+    """`(entity, what)` each portal role of the packages under `root` grants on an entity with no customer `api` block
+    (reads) or through no action declared for customers (everything else)."""
+    out = set()
+    for _, pkg, entities, added, _ in packages(root):
+        by_name = {e.get("name"): e for e in entities}
+        declared = {(e.get("name"), a.get("name")) for e in entities for a in e.get("actions") or []
+                    if ((a.get("contract") or {}).get("audience") in ("customer", "anyone"))}
+        declared |= {(ent, a.get("name")) for ent, a in added if (a.get("contract") or {}).get("audience") in ("customer", "anyone")}
+        flows = [t for w in pkg.get("workflows") or [] for t in w.get("transitions") or []]
+        for role in pkg.get("roles") or []:
+            if not role.get("portal"):
+                continue
+            for p in role.get("permissions") or []:
+                e = p.get("entity")
+                api = (by_name.get(e) or {}).get("api") or {}
+                if p.get("read") and not (api.get("read") or api.get("list")):
+                    out.add((e, "read"))
+                for verb in ("write", "create", "submit", "cancel"):
+                    if p.get(verb):
+                        out.add((e, verb))
+                if p.get("write") or p.get("create"):
+                    out.add((e, "attach"))
+                out |= {(e, f"action:{a}") for a in p.get("actions") or [] if (e, a) not in declared}
+            for t in flows:
+                if role.get("name") in (t.get("roles") or []):
+                    out.add((t.get("entity") or next((w.get("entity") for w in pkg.get("workflows") or [] if t in (w.get("transitions") or [])), None), "transition"))
+    return {x for x in out if x[0]}
+
+
+def read_undeclared(text: str) -> set:
+    return {tuple(line.split(" ", 1)) for line in text.splitlines() if line.strip() and not line.startswith("#")}
+
+
+def write_undeclared(found: set) -> None:
+    UNDECLARED.parent.mkdir(parents=True, exist_ok=True)
+    UNDECLARED.write_text(UNDECLARED_HEAD + "".join(f"{e} {w}\n" for e, w in sorted(found)))
+
+
+def undeclared_problems(listed: set, before, found: set) -> list:
+    """A pair the list gained since `before` (it only shrinks), and a pair granted that the list does not hold."""
+    out = [f"portal_undeclared.txt only shrinks: {e} {w} is new" for e, w in sorted(listed - before)] if before is not None else []
+    out += [f"a portal role grants {w} on {e}, which declares nothing for customers and is not listed" for e, w in sorted(found - listed)]
+    return out
+
+
+def committed_undeclared():
+    import subprocess
+
+    r = subprocess.run(["git", "show", f"origin/main:{UNDECLARED.relative_to(ROOT)}"], cwd=ROOT, capture_output=True, text=True)
+    return read_undeclared(r.stdout) if r.returncode == 0 else None
+
+
 def platform_packages(root: Path = ROOT) -> dict:
     """The platform's own packages, read as an app's are: `platform` (packages/) and `ops` (crates/ops/packages/)."""
     return {"platform": root / "packages", "ops": root / "crates/ops/packages"}
@@ -692,6 +755,8 @@ def main(argv: list) -> int:
             print(f"has a contract now or is gone, the registry's next --write drops it: {' '.join(k)}")
         ops, found_doors = unclassified(app, root), doors(app, root)
         fails = problems(routes, acts, reg, tools(), app, ops, found_doors)
+        listed = read_undeclared(UNDECLARED.read_text()) if UNDECLARED.exists() else set()
+        fails += undeclared_problems(listed, None, portal_undeclared(root))
         for r in review(app, root):
             print(f"review (sends: false): {' '.join(map(str, r))}")
     else:
@@ -706,10 +771,18 @@ def main(argv: list) -> int:
         for app, root in platform_packages().items():
             if app not in found:
                 ops += unclassified(app, root)
+        undeclared = set().union(*(portal_undeclared(root) for root in found.values()))
         if "--write" in argv:
             write_registry(routes, acts, reg, ops, found_doors)
             reg = read_registry()
+            if not UNDECLARED.exists() or committed_undeclared() is None:
+                write_undeclared(undeclared)
+            else:
+                # Only shrinks: a --write drops what no portal role grants any more and adds nothing.
+                write_undeclared(read_undeclared(UNDECLARED.read_text()) & undeclared)
         fails = problems(routes, acts, reg, tools(), None, ops, found_doors)
+        listed = read_undeclared(UNDECLARED.read_text()) if UNDECLARED.exists() else set()
+        fails += undeclared_problems(listed, committed_undeclared(), undeclared)
     for f in fails:
         print(f)
     kinds = {r[:4]: r[4] for r in reg["routes"]}

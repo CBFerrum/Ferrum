@@ -287,6 +287,10 @@ pub struct Schema {
     /// The workspace's access controls (its `step_up` and `record_reads` settings): filled by the kernel when it loads
     /// the schema, so a read or a change asks no more than this (crates/kernel/src/controls.rs).
     pub controls: Controls,
+    /// The installed packages whose manifest declares `money_tables` (A2-A3 AG-4): the floor (A11 2.3.1 rule 1, API-1b).
+    pub money_packages: BTreeSet<String>,
+    /// The workspace's `api` setting (A11 2.3.2): filled by the kernel when it loads the schema, as `controls` is.
+    pub api: crate::api::ApiAccess,
 }
 
 /// A workspace's access controls as its settings say (crates/kernel/src/controls.rs reads and checks them).
@@ -377,6 +381,8 @@ impl Default for Schema {
             package_depends: BTreeMap::new(),
             audit_topics: vec![],
             controls: Controls::default(),
+            money_packages: BTreeSet::new(),
+            api: Default::default(),
         }
     }
 }
@@ -850,6 +856,7 @@ pub fn build(catalog: &Catalog, installed: &[String], tenant: &[Overlay], versio
     let mut messages = Vec::new();
     let mut documents = Vec::new();
     let mut package_depends = BTreeMap::new();
+    let mut money_packages = BTreeSet::new();
     let mut warnings = Vec::new();
 
     for pkg in catalog.packages().filter(|p| set.contains(p.name())) {
@@ -870,6 +877,9 @@ pub fn build(catalog: &Catalog, installed: &[String], tenant: &[Overlay], versio
         messages.extend(pkg.manifest.messages.iter().cloned());
         documents.extend(pkg.manifest.documents.iter().cloned());
         package_depends.insert(pkg.name().to_string(), pkg.manifest.depends.clone());
+        if !pkg.manifest.money_tables.is_empty() {
+            money_packages.insert(pkg.name().to_string());
+        }
         if pkg.manifest.personal_data.is_empty() {
             undeclared_personal_data.push(pkg.manifest.package.clone());
         }
@@ -1293,6 +1303,8 @@ pub fn build(catalog: &Catalog, installed: &[String], tenant: &[Overlay], versio
         package_depends,
         audit_topics: vec![],
         controls: Controls::default(),
+        money_packages,
+        api: Default::default(),
     };
     // What expressions read as `settings` is there (BD-17); otherwise it is said, and a customization saying it refused.
     let wrong: Vec<SchemaWarning> = schema

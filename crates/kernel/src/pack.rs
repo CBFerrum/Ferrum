@@ -666,7 +666,7 @@ impl Kernel {
             }
             let permissions = rules.remove(&name).unwrap_or_default();
             match package {
-                None => out.push(RoleDef { name, description, permissions, portal, portal_default, visitor: false }),
+                None => out.push(RoleDef { name, description, permissions, portal, portal_default, member_default: false, visitor: false }),
                 Some(pkg) => {
                     let seeded = catalog.package(&pkg).and_then(|p| p.manifest.roles.iter().find(|r| r.name == name).cloned());
                     let kept: Vec<PermissionDef> = installed
@@ -680,7 +680,7 @@ impl Kernel {
                         continue;
                     }
                     packages.insert(pkg);
-                    out.push(RoleDef { name, description: None, permissions: added, portal, portal_default, visitor: false });
+                    out.push(RoleDef { name, description: None, permissions: added, portal, portal_default, member_default: false, visitor: false });
                 }
             }
         }

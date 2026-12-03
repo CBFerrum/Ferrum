@@ -98,6 +98,9 @@ The store service's review, countersigning, storefront and revocation list are d
    (and `--write` when an app's operator settings changed the operations guide's table), `scripts/licenses.py check`,
    `scripts/mutation_paths.py`, the `rust` job with `compiled_apps_fit_together`, and the rehearsals the change touches
    (`scripts/local_ci.sh oneinput` for settings and secrets, `companions` for services, `oidc` for sign-in).
+   An app's new connector or add-on needs no edit of `server/src/packages.rs`: it is a pair in the app's
+   `EXTRA_MANIFESTS`, listed once the app's row of `apps!` is marked `+ extra` (done once, at the first release that
+   exports the constant; that release's explicit `CONNECTOR_MANIFEST` lines go in the same pin).
 4. The pin lands in the platform with its notes: which apps at which versions, what the checks said, what was not run.
 
 An app whose `main` moved by documentation alone (a README, screenshots) need not be pinned again.

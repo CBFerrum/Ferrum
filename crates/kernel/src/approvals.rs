@@ -87,6 +87,10 @@ struct Request {
     /// The agent whose call asked it, and that call's run as it was (A2-A3 2.7.7): it completes as that agent.
     agent_id: Option<Uuid>,
     agent_run: Option<String>,
+    /// The audience its requester asked with (`customer`; none: staff), by the column's default (crate::api): a customer
+    /// self's request completes as the customer self, marked as their request was.
+    #[sqlx(default)]
+    requester_audience: Option<String>,
 }
 
 /// Marks what `tx` queues from here on with zone `zone` (crate::zones, level 2; `None`: none), returning the mark it had.
@@ -96,7 +100,8 @@ async fn in_zone(tx: &mut Tx, zone: Option<&str>) -> Result<Option<String>> {
     Ok(was)
 }
 
-const COLUMNS: &str = "id, entity, record_id, action, from_state, requester, params, policy, steps, status, created_at, document, failure, on_action, secret_params, zone, agent_id, agent_run";
+const COLUMNS: &str = "id, entity, record_id, action, from_state, requester, params, policy, steps, status, created_at, document, failure, on_action, secret_params, zone, \
+     agent_id, agent_run, requester_audience";
 
 impl Request {
     fn parts(&self) -> Result<(ApprovalPolicy, Vec<Step>)> {
@@ -736,11 +741,15 @@ impl Kernel {
     /// and the requester is told. What may be tried again (a conflict between transactions) is passed on instead.
     async fn complete_document(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, req: &Request, title: &str) -> Result<()> {
         // In the zone the request was made in, not the decider's (crate::zones, level 2).
-        let who = match req.requester {
-            Some(u) => {
+        let who = match (req.requester, req.requester_audience.as_deref()) {
+            // A customer self asked: it completes as the customer self, never the member (A11 2.14.1, R21).
+            (Some(u), Some("customer")) => {
+                self.customer_ctx(ctx.tenant, u, None, ctx.request_id.clone(), None).await.map(|who| Ctx { made: crate::ctx::Made::Approval, ..who })
+            }
+            (Some(u), _) => {
                 self.load_ctx_in(ctx.tenant, u, req.zone.as_deref(), ctx.request_id.clone()).await.map(|who| Ctx { made: crate::ctx::Made::Approval, ..who })
             }
-            None => self.system_in(ctx.tenant, req.zone.as_deref()).await.map(|s| crate::actions::system(&s)),
+            (None, _) => self.system_in(ctx.tenant, req.zone.as_deref()).await.map(|s| crate::actions::system(&s)),
         };
         // Asked by an agent's call: it completes as that agent, in a run restored by the stop rule (A2-A3 2.7.7: "BD-19
         // completion"), the run's own allowance and money counting holding; a paused, revoked or narrowed agent's fails.
@@ -795,10 +804,15 @@ impl Kernel {
                 Err(e) => Err(e),
             }
         };
-        let done = match run.clone() {
-            Some(r) => crate::db::Trace::in_run(r).scope(completes).await,
-            None => completes.await,
-        };
+        // Marked as the requester's request was (crate::api): what a customer self's approved work reaches stays theirs.
+        let mark = crate::api::queued(req.requester_audience.as_deref());
+        let done = crate::api::as_call(mark, async {
+            match run.clone() {
+                Some(r) => crate::db::Trace::in_run(r).scope(completes).await,
+                None => completes.await,
+            }
+        })
+        .await;
         if run.is_some() {
             sqlx::query("select set_config('ferrum.agent', '', true), set_config('ferrum.agent_run', '', true), set_config('ferrum.agent_tx', '', true)")
                 .execute(&mut **tx)

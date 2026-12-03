@@ -320,7 +320,14 @@ pub async fn report(st: &AppState, ctx: &AppContext) -> Result<Vec<Finding>, fer
     out.extend(storage_findings(st, production).await);
     out.push(match st.kernel.scanner_ok().await {
         None => Finding::warning("uploads.scanning", "uploads are not scanned for malware", "Set FERRUM_CLAMAV_ADDR (docs/operations.md, Malware scanning)."),
-        Some(Ok(())) => Finding::ok("uploads.scanning", "the malware scanner answers"),
+        Some(Ok(())) => match st.kernel.scan_backlog().await? {
+            (0, 0) => Finding::ok("uploads.scanning", "the malware scanner answers"),
+            (waiting, held) => Finding::warning(
+                "uploads.scanning",
+                format!("the malware scanner answers; {waiting} stored files wait for a rescan, {held} are held back as infected"),
+                "Rescans run hourly; an administrator deletes or releases what is held back (Administration, Quarantined files).",
+            ),
+        },
         Some(Err(e)) => {
             Finding::blocker("uploads.scanning", format!("the malware scanner does not answer, so uploads fail: {e}"), "Start it, or unset FERRUM_CLAMAV_ADDR.")
         }

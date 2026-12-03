@@ -80,6 +80,13 @@ pub trait DocHook: Send + Sync {
     async fn collection(&self, hc: &mut HookCtx<'_>, name: &str, params: &Value) -> Result<Option<Value>> {
         Ok(None)
     }
+    /// For an action declared `outside: true` (N3): called after the gate's read-only transaction has ended, with what
+    /// `action`/`collection` answered (`prepared`: everything read from the database). No connection is held. Return
+    /// `Some` with the operation's result when handled. Inside a caller's transaction (`invoke_tx`, `call_tx`, a tile) it
+    /// is called in place.
+    async fn answer_outside(&self, k: &Kernel, ctx: &Ctx, name: &str, prepared: &Value) -> Result<Option<Value>> {
+        Ok(None)
+    }
     /// After any hook handled action `name`, in the same transaction, with the document as the
     /// action left it: lets an app extend a platform action (re-costing a BOM's operations when
     /// "Update Cost" re-costs its materials) and add to its `result`.
@@ -111,6 +118,59 @@ pub struct ApprovalDecided<'a> {
     pub on_behalf_of: Option<Uuid>,
     /// The decider's comment (a rejection always has one).
     pub comment: Option<&'a str>,
+}
+
+/// What answers an installation-wide callback (S14-3, [`HookRegistry::add_callback`]): no session and no workspace in
+/// its address, so it verifies the call itself (a signature, a token it holds in the vault) and acts only in the
+/// workspaces the call names that have its package ([`Kernel::has_package`]). Any error is answered `401 this call was
+/// not accepted`, as every refusal, and counted; what it did in a transaction of its own is its own to undo.
+#[async_trait]
+pub trait Callback: Send + Sync {
+    async fn call(&self, k: &Kernel, headers: &std::collections::BTreeMap<String, String>, body: &[u8]) -> Result<()>;
+    /// The largest body it takes: a larger one is refused (`413`) before it is read.
+    fn max_body(&self) -> usize {
+        64 << 10
+    }
+}
+
+/// Installation-wide callbacks refused (unknown, or their handler said no).
+static CALLBACKS_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many installation-wide callbacks were refused.
+pub fn callbacks_refused() -> u64 {
+    CALLBACKS_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+impl Kernel {
+    /// The largest body the callback `package`/`name` takes; `None`: there is none.
+    pub fn callback_max_body(&self, package: &str, name: &str) -> Option<usize> {
+        self.hooks.callback(package, name).map(|c| c.max_body().min(1 << 20))
+    }
+
+    /// An installation-wide callback (S14-3): handed to what registered it; unknown, or refused by it, answered alike
+    /// (`Unauthorized`) and counted. Its reason goes to the log as its kind, never its text (it may hold what was sent).
+    pub async fn installation_callback(&self, package: &str, name: &str, headers: &std::collections::BTreeMap<String, String>, body: &[u8]) -> Result<()> {
+        let refused = || {
+            CALLBACKS_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::error::Error::Unauthorized("this call was not accepted".into())
+        };
+        let Some(cb) = self.hooks.callback(package, name).cloned() else {
+            tracing::info!(package, name, "a call to an installation-wide callback no one registered was refused");
+            return Err(refused());
+        };
+        if body.len() > cb.max_body() {
+            return Err(refused());
+        }
+        cb.call(self, headers, body).await.map_err(|e| {
+            tracing::info!(package, name, kind = e.code(), "an installation-wide callback was refused");
+            refused()
+        })
+    }
+
+    /// Whether workspace `tenant` has `package` installed: what a callback asks before it acts there.
+    pub async fn has_package(&self, tenant: Uuid, package: &str) -> Result<bool> {
+        Ok(self.registry.schema(tenant).await?.packages.iter().any(|p| p == package))
+    }
 }
 
 /// Consumes outbox events after webhooks and automations (e.g. plugin subscriptions), each sink on its own: an error
@@ -228,6 +288,14 @@ pub trait DocHost: Send + Sync {
     /// What `ctx` may do with document `doc`; [`DocAccess::None`] also for one that does not exist.
     async fn access(&self, kernel: &Kernel, ctx: &Ctx, doc: Uuid) -> Result<DocAccess>;
 
+    /// [`DocHost::access`], asked inside the caller's transaction where the document is changed for `ctx`
+    /// ([`Kernel::replace_document`]): a host whose rights live in its own tables reads them on `tx`, so the check and
+    /// the change are one transaction. The default asks [`DocHost::access`], on reads of its own.
+    async fn access_in(&self, kernel: &Kernel, ctx: &Ctx, tx: &mut crate::Tx, doc: Uuid) -> Result<DocAccess> {
+        let _ = tx;
+        self.access(kernel, ctx, doc).await
+    }
+
     /// The entity its documents are records of, if any: a workspace's step-up rule on it, or a zone's, is asked of each
     /// change a person sends (crates/kernel/src/controls.rs). None: documents of no entity, asked nothing more.
     fn entity(&self) -> Option<&str> {
@@ -259,6 +327,8 @@ pub struct HookRegistry {
     job_handlers: HashMap<&'static str, Arc<dyn crate::jobs::JobHandler>>,
     inbound_handlers: HashMap<String, Arc<dyn crate::connections::inbound::InboundHandler>>,
     inbound_responders: HashMap<String, Arc<dyn crate::connections::inbound::InboundResponder>>,
+    /// Installation-wide callbacks (S14-3) by package and name ([`HookRegistry::add_callback`]).
+    callbacks: HashMap<(String, String), Arc<dyn Callback>>,
     connector_source: Option<Arc<dyn crate::connect::ConnectorSource>>,
     connectors: HashMap<String, Arc<dyn crate::connect::Connector>>,
     resources: Option<Arc<dyn crate::resources::Resources>>,
@@ -282,6 +352,8 @@ pub struct HookRegistry {
     app: Option<String>,
     /// Kinds of file apps keep for their own work ([`HookRegistry::file_kind`]): the app that declared each.
     file_kinds: HashMap<String, String>,
+    /// Parsers run in a process of their own inside the operator's sandbox ([`HookRegistry::add_helper`], crate::helper), by name.
+    helpers: HashMap<String, crate::helper::HelperFn>,
     /// The programs beside the server whose files their owners render ([`HookRegistry::add_companion`]), by name:
     /// their owner (an app's id, or `platform`) and what renders them.
     companions: std::collections::BTreeMap<String, (String, Arc<dyn crate::companion::Companion>)>,
@@ -490,6 +562,27 @@ impl HookRegistry {
         crate::files::FileKind::new(kind, &app, if named { mint } else { 0 })
     }
 
+    /// Declares a helper of the app registering (`<app id>.<what>`): a function that reads untrusted bytes (a PDF, an
+    /// Office file, a picture) and is only ever run in a process of its own inside the operator's sandbox ([`crate::Kernel::run_helper`]).
+    /// Once per name, inside the app's registration: otherwise the server does not start.
+    pub fn add_helper(&mut self, name: &str, run: crate::helper::HelperFn) {
+        let Some(app) = self.app.clone() else {
+            self.problems.push(format!("a helper ({name}) was declared outside an app's registration"));
+            return;
+        };
+        let what = name.strip_prefix(&format!("{app}.")).unwrap_or_default();
+        if what.is_empty() || what.len() > 40 || !what.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+            self.problems.push(format!("{name:?} is not a helper's name of {app} ({app}.<lowercase letters, digits and _>)"));
+        } else if self.helpers.insert(name.to_string(), run).is_some() {
+            self.problems.push(format!("the helper {name} is declared twice"));
+        }
+    }
+
+    /// The helper named `name` ([`HookRegistry::add_helper`]).
+    pub fn helper(&self, name: &str) -> Option<crate::helper::HelperFn> {
+        self.helpers.get(name).copied()
+    }
+
     /// The app that declared the kind of file `kind` ([`HookRegistry::file_kind`]).
     pub(crate) fn file_kind_app(&self, kind: &str) -> Option<&str> {
         self.file_kinds.get(kind).map(String::as_str)
@@ -691,6 +784,23 @@ impl HookRegistry {
 
     pub fn inbound_responder(&self, app: &str) -> Option<&Arc<dyn crate::connections::inbound::InboundResponder>> {
         self.inbound_responders.get(app)
+    }
+
+    /// Registers what answers `POST /api/callbacks/{package}/{name}` for the whole installation (S14-3): a service that
+    /// calls one address whichever workspace it is about (a phone provider's events). A name is lowercase letters,
+    /// digits, `_` and `-`; one registered twice stops the server ([`HookRegistry::settle`]).
+    pub fn add_callback(&mut self, package: &str, name: &str, callback: Arc<dyn Callback>) -> &mut Self {
+        let fits = |s: &str| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+        if !fits(package) || !fits(name) {
+            self.problems.push(format!("callback {package}/{name}: a package and a name are lowercase letters, digits, _ and -"));
+        } else if self.callbacks.insert((package.to_string(), name.to_string()), callback).is_some() {
+            self.problems.push(format!("callback {package}/{name} is registered twice"));
+        }
+        self
+    }
+
+    pub fn callback(&self, package: &str, name: &str) -> Option<&Arc<dyn Callback>> {
+        self.callbacks.get(&(package.to_string(), name.to_string()))
     }
 
     /// Adds a provider a workspace can connect to (crate::connect).

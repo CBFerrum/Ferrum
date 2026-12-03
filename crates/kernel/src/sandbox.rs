@@ -58,6 +58,8 @@ const NOT_COPIED: &[&str] = &[
     "passkey",
     "portal_signup",
     "action_link",
+    // A chat answer's token (crate::action_token): a way in to the live workspace.
+    "action_token",
     "support_grant",
     "support_access",
     "sso_logout_seen",
@@ -262,7 +264,7 @@ impl Kernel {
     /// Sets an event aside, dead, saying why, where administrators look (`dead_events`); a replay is asked again.
     pub(crate) async fn set_event_aside(&self, id: i64, lease: chrono::DateTime<chrono::Utc>, why: &str) -> Result<()> {
         let mut tx = self.db.system_tx().await?;
-        sqlx::query("update outbox set dead = true, last_error = $2 where id = $1 and available_at = $3")
+        sqlx::query("update outbox set dead = true, last_error = $2, available_at = now() where id = $1 and available_at = $3")
             .bind(id)
             .bind(why)
             .bind(lease)

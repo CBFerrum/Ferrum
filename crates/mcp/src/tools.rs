@@ -517,6 +517,7 @@ async fn run_tool(k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Result<Val
                 search: args.get("search").and_then(Value::as_str).map(str::to_string),
                 with_titles: args.get("with_titles").and_then(Value::as_bool).unwrap_or(false),
                 with_count: false,
+                ..Default::default()
             };
             let page = k.list(ctx, entity, &q).await?;
             Ok(serde_json::to_value(page).map_err(Error::internal)?)

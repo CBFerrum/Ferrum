@@ -97,6 +97,63 @@ impl Kernel {
         Ok(tenant)
     }
 
+    /// At boot, once the catalog is loaded and the migrations ran (BD-81): a package that gained a dependency installs it
+    /// into the workspaces that already have the package, as a fresh install would (roles, rules, seed data; role edits
+    /// kept, nothing uninstalled), audited `Package:install` with `{"by": "dependency of <package>"}`. One replica does
+    /// it (an advisory try-lock; another returns at once). Active workspaces only, not held by a move; one whose
+    /// packages name one this build does not have is skipped with a warning naming both, never an error at boot. How
+    /// many workspaces gained a package.
+    pub async fn close_installed_packages(&self) -> Result<u64> {
+        // The try-lock of a transaction kept open while the installs run in their own (as the maintenance round's).
+        let mut lock = self.db.pool.begin().await?;
+        let mine: bool = sqlx::query_scalar(
+            "select pg_try_advisory_xact_lock(hashtext('ferrum:closure')) and set_config('idle_in_transaction_session_timeout', '0', true) is not null",
+        )
+        .fetch_one(&mut *lock)
+        .await?;
+        if !mine {
+            return Ok(0);
+        }
+        let mut tx = self.db.system_tx().await?;
+        let workspaces: Vec<(Uuid, String, Vec<String>)> = sqlx::query_as(
+            "select t.id, t.slug, array_agg(p.name order by p.name) from tenant t join installed_package p on p.tenant_id = t.id \
+             where t.status = 'active' and not ferrum_workspace_held(t.id) group by t.id, t.slug",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let catalog = self.registry.catalog();
+        let mut changed = 0;
+        for (tenant, slug, installed) in workspaces {
+            let closure = match catalog.closure(&installed) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(workspace = %slug, "its packages' dependencies are not installed: {e}; this build does not have it");
+                    continue;
+                }
+            };
+            let added: Vec<&String> = closure.iter().filter(|p| !installed.contains(p)).collect();
+            if added.is_empty() {
+                continue;
+            }
+            if let Err(e) = self.install_packages(tenant, &installed).await {
+                tracing::warn!(workspace = %slug, "the packages its packages now depend on did not install: {e}");
+                continue;
+            }
+            let mut tx = self.db.system_tenant_tx(tenant).await?;
+            for p in &added {
+                // The installed package whose new version asks for it.
+                let by = installed.iter().find(|i| catalog.closure(std::slice::from_ref(*i)).is_ok_and(|c| c.contains(p))).cloned().unwrap_or_default();
+                let diff = serde_json::json!({"package": p, "by": format!("dependency of {by}")});
+                crate::audit::record_as(&mut tx, tenant, None, "boot", crate::audit::ADMIN, "Package", Uuid::now_v7(), "install", None, diff).await?;
+            }
+            tx.commit().await?;
+            changed += 1;
+        }
+        let _ = lock.rollback().await;
+        Ok(changed)
+    }
+
     /// Installs packages (and their dependencies) for a tenant. Idempotent; existing role
     /// permissions and seeded records are left untouched so tenant edits survive reinstalls.
     /// Returns what it installed: a package the workspace holds newer than this build's is left
@@ -154,11 +211,28 @@ impl Kernel {
                             .await?;
                     }
                 }
+                // A version that drops the mark every member holds takes the role from everyone, and the audit trail says so.
+                if !role.member_default {
+                    let cleared: bool =
+                        sqlx::query_scalar("select exists (select 1 from role where tenant_id = $1 and name = $2 and package = $3 and member_default)")
+                            .bind(tenant)
+                            .bind(&role.name)
+                            .bind(name)
+                            .fetch_one(&mut *tx)
+                            .await?;
+                    if cleared {
+                        let diff = serde_json::json!({"role": role.name, "member_default": false, "by": format!("package {name}")});
+                        crate::audit::record_as(&mut tx, tenant, None, "package", crate::audit::ADMIN, "Role", Uuid::nil(), "member_default", None, diff)
+                            .await?;
+                    }
+                }
                 // A package's portal mark follows its version (BD-02); its roles stay its own. Whether every portal person
-                // holds one is the workspace's once it has the role: set on install, never again (BD-89).
+                // holds one is the workspace's once it has the role: set on install, never again (BD-89). Whether every
+                // member holds one follows the package always: no route changes it.
                 sqlx::query(
-                    "insert into role (tenant_id, name, description, package, portal, portal_default) values ($1, $2, $3, $4, $5, $6) \
-                     on conflict (tenant_id, name) do update set portal = excluded.portal, portal_default = role.portal_default and excluded.portal \
+                    "insert into role (tenant_id, name, description, package, portal, portal_default, member_default) values ($1, $2, $3, $4, $5, $6, $7) \
+                     on conflict (tenant_id, name) do update set portal = excluded.portal, portal_default = role.portal_default and excluded.portal, \
+                     member_default = excluded.member_default \
                      where role.package = excluded.package",
                 )
                 .bind(tenant)
@@ -167,6 +241,7 @@ impl Kernel {
                 .bind(name)
                 .bind(role.portal)
                 .bind(role.portal_default)
+                .bind(role.member_default)
                 .execute(&mut *tx)
                 .await?;
                 // A rule row follows the releases of the package that wrote it, and of none other: two packages
@@ -394,6 +469,7 @@ impl Kernel {
             "timezone": settings.get("timezone").cloned().unwrap_or_else(|| serde_json::json!("UTC")),
             "language": settings.get("language").cloned().unwrap_or(Value::Null),
             "public_languages": settings.get("public_languages").cloned().unwrap_or(Value::Null),
+            "public_guard": settings.get("public_guard").cloned().unwrap_or(Value::Null),
             "fiscal_year_start_month": settings.get("fiscal_year_start_month").cloned().unwrap_or_else(|| serde_json::json!(1)),
             "require_two_factor": settings.get("require_two_factor").and_then(Value::as_bool).unwrap_or(false),
             "require_sso": settings.get("require_sso").and_then(Value::as_bool).unwrap_or(false),
@@ -458,6 +534,15 @@ impl Kernel {
                         return Err(Error::field("public_languages", "1 to 20 language tags (en, pt-BR), each once; the first is the default"));
                     }
                     clean.insert(k.clone(), serde_json::json!(list));
+                }
+                // The public guard's proof of work and hourly limits (crate::guard).
+                "public_guard" if v.is_null() => {
+                    clean.insert(k.clone(), Value::Null);
+                }
+                "public_guard" => {
+                    let g = crate::guard::Settings::parse(v)?;
+                    clean
+                        .insert(k.clone(), serde_json::json!({"bits": g.bits, "per_network_hour": g.per_network_hour, "per_address_hour": g.per_address_hour}));
                 }
                 "fiscal_year_start_month" => {
                     let m = v.as_u64().filter(|m| (1..=12).contains(m)).ok_or_else(|| Error::field("fiscal_year_start_month", "must be 1 to 12"))?;
@@ -557,6 +642,8 @@ impl Kernel {
                     ctx.person_only("changing what agents may do")?;
                     clean.insert(k.clone(), crate::agent::check_settings(self, ctx, v).await?);
                 }
+                // Only Kernel::set_api_level writes the switch, a person at a screen confirming that change (A11 2.3.2).
+                "api" => return Err(Error::field("api", "set it in API access")),
                 other => return Err(Error::field(other, "unknown setting")),
             }
         }

@@ -45,6 +45,30 @@ pub const HEARD_QUEUE: usize = 1024;
 /// window's, a bucket's set-up, the old files directory's rescue and move, a workspace's move) are outside that count.
 pub const DIRECT_LOCKS: u32 = 1;
 
+/// Session advisory lock around [`Db::migrate`]: what an interrupted migration left is dropped and the migrations run by
+/// one replica at a time, on the one direct connection that migrates.
+const MIGRATE_LOCK: i64 = 0x0FE2_207B;
+
+/// The indexes a migration builds `create [unique] index concurrently if not exists <name>` (lowercase names only).
+fn concurrent_indexes(sql: &str) -> Vec<String> {
+    let words: Vec<String> = sql.split_whitespace().map(str::to_ascii_lowercase).collect();
+    (0..words.len().saturating_sub(4))
+        .filter(|&i| words[i..i + 4] == ["concurrently", "if", "not", "exists"])
+        .map(|i| words[i + 4].trim_matches('"').to_string())
+        .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+        .collect()
+}
+
+#[cfg(test)]
+mod concurrent_index_tests {
+    #[test]
+    fn names_what_a_migration_builds_concurrently() {
+        let sql = "-- no-transaction\ncreate index concurrently if not exists file_object_rescan on file_object (tenant_id);\n\
+                   CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS Job_X on job (x); create index concurrently plain on t (x);";
+        assert_eq!(super::concurrent_indexes(sql), vec!["file_object_rescan".to_string(), "job_x".to_string()]);
+    }
+}
+
 /// The session locks a server replica takes on a connection detached from [`Db::direct`], so outside every pool's
 /// maximum, at most at once: at start the two-version window's (crate::window, then its start hold, one after the
 /// other); while it runs the bucket's set-up (until it has worked once) and the old files directory's rescue (hourly,
@@ -120,7 +144,20 @@ impl Trace {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        tokio::spawn(TRACE.try_with(Trace::clone).unwrap_or_default().scope(work))
+        // The request's mark goes with it (crate::api, A11 2.14.1): nothing spawned from a marked request drops it.
+        let cell = crate::api::cell();
+        tokio::spawn(crate::api::carry(cell, TRACE.try_with(Trace::clone).unwrap_or_default().scope(work)))
+    }
+
+    /// The mark of the request behind the current work, when a program or an outside person made it (crate::api): it
+    /// sits beside the trace, written only by the kernel, so a trace built inside the request keeps it.
+    pub fn call() -> Option<Arc<crate::api::ApiCall>> {
+        crate::api::call()
+    }
+
+    /// The network the request behind the current work came from (`net(addr)`), as the server set it for every request.
+    pub fn network() -> Option<String> {
+        crate::api::network()
     }
 
     /// The operation the current work belongs to (the request or job that started it), if any: what a
@@ -224,12 +261,15 @@ fn carrying(settings: &str, moves: bool, frozen: bool) -> Query<'static, Postgre
     let run = t.run.as_ref().map(|r| r.setting()).unwrap_or_default();
     // Queued work's transactions are all its own; a call's is only the one the gate opens (crate::agent::open_run).
     let agent_tx = if t.run.as_ref().is_some_and(|r| r.queued) { "queued" } else { "" };
+    // A fixed word (crate::api::ApiCall::word): what jobs and approval requests queued here are rebuilt with.
+    let audience = crate::api::call().map_or("", |c| c.word());
     let idle = IDLE_IN_TRANSACTION.as_secs();
     sqlx::query(AssertSqlSafe(format!(
         "select set_config('ferrum.correlation', $1, true), set_config('ferrum.causation', $2, true), \
          set_config('ferrum.traceparent', $3, true), set_config('ferrum.priority', $4, true), \
          set_config('ferrum.depth', '{}', true), set_config('ferrum.zone', '{zone}', true), set_config('ferrum.step_up', '{step_up}', true), set_config('ferrum.agent', '{agent}', true), \
          set_config('ferrum.agent_run', '{run}', true), set_config('ferrum.agent_tx', '{agent_tx}', true), \
+         set_config('ferrum.audience', '{audience}', true), \
          set_config('lock_timeout', '{LOCK_TIMEOUT}', true), \
          set_config('idle_in_transaction_session_timeout', '{idle}s', true), {settings}, {} as moving, {} as frozen",
         t.depth,
@@ -496,7 +536,37 @@ impl Db {
     /// Applies the kernel's own SQL migrations (idempotent; safe with several replicas: sqlx holds a session lock while
     /// it migrates, so on the direct address).
     pub async fn migrate(&self) -> Result<()> {
-        sqlx::migrate!("./migrations").run(&self.direct).await.map_err(|e| Error::Internal(format!("kernel migration failed: {e}")))
+        let ours = sqlx::migrate!("./migrations");
+        let mut conn = self.direct.acquire().await?;
+        sqlx::query("select pg_advisory_lock($1)").bind(MIGRATE_LOCK).execute(&mut *conn).await?;
+        let done = async {
+            // An index a no-transaction migration builds `concurrently if not exists` is left INVALID by a build that was
+            // interrupted, and `if not exists` would keep it so for good: dropped first (S7 review L4). Under this lock no
+            // other replica is building it now.
+            let applied = self.applied_migrations().await?;
+            let names: Vec<String> =
+                ours.iter().filter(|m| m.no_tx && !applied.contains(&m.version)).flat_map(|m| concurrent_indexes(m.sql.as_str())).collect();
+            if !names.is_empty() {
+                let invalid: Vec<String> = sqlx::query_scalar(
+                    "select c.relname::text from pg_index i join pg_class c on c.oid = i.indexrelid \
+                     where not i.indisvalid and pg_table_is_visible(c.oid) and c.relname = any($1)",
+                )
+                .bind(&names)
+                .fetch_all(&mut *conn)
+                .await?;
+                for name in invalid {
+                    tracing::warn!(index = %name, "dropping an index an interrupted migration left half built");
+                    sqlx::query(AssertSqlSafe(format!("drop index concurrently if exists \"{name}\""))).execute(&mut *conn).await?;
+                }
+            }
+            // `run_direct` on the one connection: `run(&mut conn)` makes every future that migrates (boot's) fail
+            // "Send is not general enough" (sqlx's Acquire bound).
+            ours.run_direct(None, &mut *conn, false).await.map_err(|e| Error::Internal(format!("kernel migration failed: {e}")))
+        }
+        .await;
+        // Ours, and sqlx's own, which it leaves held on a connection whose migration it refused.
+        let _ = sqlx::query("select pg_advisory_unlock_all()").execute(&mut *conn).await;
+        done
     }
 
     /// Transactions ask `ferrum_moving()` and `ferrum_workspace_frozen()` from here on: Kernel::boot says so once the
@@ -556,7 +626,10 @@ impl Db {
     /// an hour after it began.
     pub async fn sweep_rate_windows(&self) -> Result<u64> {
         let ended = "delete from rate_window where coalesce(ends_at, window_start + interval '1 hour') < now()";
-        Ok(sqlx::query(ended).execute(&self.pool).await?.rows_affected())
+        let windows = sqlx::query(ended).execute(&self.pool).await?.rows_affected();
+        // The guard's spent challenges, once no challenge they could stop is young enough to pass (crate::guard).
+        let spent = sqlx::query("delete from guard_spent where until < now()").execute(&self.pool).await?.rows_affected();
+        Ok(windows + spent)
     }
 
     /// A tenant transaction on the side pool, for a short autonomous write while another

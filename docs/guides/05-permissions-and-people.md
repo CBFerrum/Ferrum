@@ -195,6 +195,34 @@ administrator. The server refuses anything else when the rule is saved (`Permiss
 or changing a record that would end outside the person's reach is refused. A transition is a portal person's to
 take only when it names one of their portal roles.
 
+**Outside people on every path** (A11 2.2, R21, R25). The audience is the person's (`ferrum_kernel::api::audience`):
+`Customer` for a portal person, a guest or a member's customer self, never the credential's. Their context is made
+only from a screen credential (the portal's cookie, a page token bound to a session, a socket opened with the cookie, an
+app's own UI): a key, a bare token or an OAuth token of theirs is refused ("a customer's programs use the customer
+door"), and no key or assistant is made for them. On an app's entity (a package an app owns) they read the fields of
+its customer `api.read`/`api.list` blocks and nothing else, make no record write, submit, cancel, transition or
+attachment, and run only actions whose contract's audience is `customer` or `anyone`, answered with what `returns`
+declares. No rule on a floor entity loads for them (`PermSet::without_floor`). Until each app's slice declares its
+operations, the pairs `crates/kernel/data/portal_undeclared.txt` lists keep today's behaviour at portal screens only,
+counted (`ferrum_portal_undeclared_total`); the list only shrinks (`scripts/agent_parity.py`). Work they leave (a job,
+an approval) completes as them: the request's audience is written on it (`job.audience`,
+`approval_request.requester_audience`) and the context rebuilt from it is the customer self. A request a program or an
+outside person makes is marked beside its `Trace` (`Trace::call()`, `Trace::network()`), which only the kernel writes
+and `Trace::spawn` keeps; an app builds no `Trace` and spawns no plain task (`scripts/check_contexts.py`).
+
+**Identity fields: whose record it is** (A11 2.3.1 rule 12). A customer's records are reached only through a verified
+identity, never by an address someone typed. An identity field is a link to `User` declaring
+`identity: {verified: true, address: <data field>}`, on a record or on each row of a party's people. Three writers set
+it: the kernel at create, to the outside person making the record (or the system acting for them); a member at a
+screen, who picks the person; and `Kernel::bind_identity(ctx, tx, proof)`, from a `CodeProof` that only
+`Kernel::verify_code_proof` makes, for a code `Kernel::invite_identity` sent to the address the record holds (the
+purpose is `identity_purpose(entity, id, field, row)`). A proof binds once, only while the record's address is still
+the one that answered, and never a field that names someone else; every other write is refused, the system's included.
+For an outside person `if_owner` means `created_by` and identity fields (an `owner_fields` address no longer counts),
+and a portal rule's `via` ends at an identity field. A package's rule that does not loads only while it is a row of
+`crates/meta/data/unverified-portal-paths.md`, which only shrinks (`scripts/identity_paths.py --check`, in local and
+app CI); a rule saved at a screen on a record whose people have identity fields must use them.
+
 **An app's portal pages** (`shell.portal` in the manifest; [docs/plugins.md](../plugins.md), *Portal pages*): drawn
 by the app's own interface at `/portal/{id}/`, calling the app's own endpoints. Portal people hold no roles, so those
 endpoints find what is theirs by `ctx.email` (proven by the code they signed in with), then read or change it as the

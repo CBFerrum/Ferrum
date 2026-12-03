@@ -325,10 +325,19 @@ async fn scenario() {
     let item = got.result["items"].as_array().unwrap().iter().find(|i| i["i"] == "open").cloned().expect("the card");
     assert_eq!(dec(&item["widget"]["value"]), Decimal::from(950));
     assert!(item["widget"]["as_of"].is_string(), "every widget says when it was read");
-    assert!(
-        ask(pat.clone(), "studio.dashboard.data", json!({"params": {"dashboard": pats_id.to_string()}})).await.is_err(),
-        "the gate asks a rule on Dashboard"
-    );
+    // a_member_without_a_studio_role_reads_a_shared_dashboard_through_the_gate (N1: Dashboard Viewer, held by every
+    // member; removing it from Studio's package is the proof)
+    assert!(pat.roles.is_empty() && pat.default_roles.iter().any(|r| r == "Dashboard Viewer"), "{:?}", pat.default_roles);
+    let pats_data = ask(pat.clone(), "studio.dashboard.data", json!({"params": {"dashboard": pats_id.to_string()}}))
+        .await
+        .expect("a_member_without_a_studio_role_reads_a_shared_dashboard_through_the_gate");
+    assert!(pats_data.result["items"].as_array().is_some_and(|i| i.iter().any(|i| i["i"] == "note")), "{}", pats_data.result);
+    // an_unshared_dashboard_is_not_found: through the gate too, never forbidden
+    let hidden = k.insert(&a, DASHBOARD, obj(json!({"label": "Admins only", "sharing": "private", "layout": []}))).await.unwrap();
+    let e = ask(pat.clone(), "studio.dashboard.data", json!({"params": {"dashboard": uid(&hidden["id"]).to_string()}}))
+        .await
+        .expect_err("an_unshared_dashboard_is_not_found");
+    assert_eq!(e.code(), "not_found", "an_unshared_dashboard_is_not_found: {e}");
     let e =
         ask(viewer.clone(), "studio.dashboard.data", json!({"params": {"dashboard": pats_id.to_string()}})).await.expect_err("Pat's board is not the viewer's");
     assert_eq!(e.code(), "not_found");

@@ -122,6 +122,11 @@ pub struct UseDef {
     pub capability: String,
     /// The versions of it the app was built for, a semver range (`^0.6`): another installed version is not called.
     pub version: String,
+    /// The app works without it: the package need not depend on the provider, and a call where the provider is not
+    /// installed answers `capability_unavailable` ("{capability} is not installed here"), which the caller reads as
+    /// "absent". Where it is installed, everything is as a plain use.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
 }
 
 /// A package's approval policy on submitting or cancelling its documents, or on one of its entities' actions
@@ -680,7 +685,7 @@ pub struct HandoverDef {
 }
 
 /// Field types erasure can blank (text, contact details, dates and JSON such as form answers); a
-/// child table loses its rows.
+/// child table loses its rows; a secret field's stored secret is deleted (the record shows none set).
 pub const ERASABLE_TYPES: &[FieldType] = &[
     FieldType::Data,
     FieldType::Text,
@@ -691,6 +696,12 @@ pub const ERASABLE_TYPES: &[FieldType] = &[
     FieldType::Date,
     FieldType::Json,
     FieldType::Table,
+    // Coordinates and other figures about a person (N7): erased to null, a required one to 0.
+    FieldType::Decimal,
+    FieldType::Currency,
+    FieldType::Percent,
+    FieldType::Int,
+    FieldType::Secret,
 ];
 
 /// A fully loaded package: manifest + entity files + SQL + print templates.
@@ -1006,7 +1017,13 @@ pub struct ActionDef {
     /// writing an audit entry, in a read-only transaction when run on its own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
-    /// Bound to no record (A11 2.3.1): input `{params}`, permission `read` (then `read_only`) or `create`.
+    /// A query that asks an outside service after its read (N3): the app's `action`/`collection` hook reads what it
+    /// needs and returns it; the kernel's `DocHook::answer_outside` asks
+    /// the service after the gate's read-only transaction ended, holding no database connection. Only with `read_only`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
+    /// Bound to no record (A11 2.3.1): input `{params}`, permission `read` (then `read_only`), `create`, or `write` (N5a:
+    /// given by name to people who cannot create records; anyone else needs entity-wide `write`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub collection: bool,
     /// What the action asks for before it runs (the UI shows a dialog; the API takes them as the
@@ -1207,6 +1224,20 @@ pub struct ActionParam {
 
 /// The types a `list`'s items and a row's fields may have: one value each, never a file, a list or a row.
 pub const ITEM_TYPES: &[&str] = &["data", "text", "select", "int", "decimal", "date", "check", "link"];
+/// Every type an action's or a transition's parameter may have: one value ([`ITEM_TYPES`] and the strings apps declare,
+/// `datetime`, `email`, `currency`, `json`), a `list`, a `row` or `files`. Anything else is refused when a package loads.
+pub const PARAM_TYPES: &[&str] =
+    &["data", "text", "select", "int", "decimal", "date", "check", "link", "datetime", "email", "currency", "json", "list", "row", "files"];
+
+/// Refused unless `p` has a type the platform knows: a parameter of an unknown type would be taken as text with none of
+/// what its author meant (2 Dec: `type: secret` left a private key unmasked; a parameter's secrecy is `secret: true`).
+pub fn param_type_problem(p: &ActionParam) -> Option<String> {
+    if PARAM_TYPES.contains(&p.ptype.as_str()) {
+        return None;
+    }
+    let hint = if p.ptype == "secret" { "; a secret parameter is data or text with secret: true" } else { "" };
+    Some(format!("parameter '{}': unknown type {}{hint} (one of {})", p.name, p.ptype, PARAM_TYPES.join(", ")))
+}
 /// The most items a `list` parameter takes.
 pub const MAX_LIST_ITEMS: u32 = 500;
 
@@ -1436,6 +1467,10 @@ pub struct FieldDef {
     /// `link_field.target_field`: copied from the linked record when the link changes.
     #[serde(default)]
     pub fetch_from: Option<String>,
+    /// Whose record (or row) this is (A11 2.3.1 rule 12, APIQ-2): a link to `User` set by the kernel at create to the
+    /// outside person creating it, by a person at a screen, or bound by a code sent to the `address` field; never typed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<crate::api::Identity>,
     #[serde(default)]
     pub description: Option<String>,
     /// How forms edit the field where its type alone does not say: `studio_query` for a json field
@@ -1518,6 +1553,9 @@ pub struct RoleDef {
     /// whose rules reach only the person's own records. Only a portal role may be one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub portal_default: bool,
+    /// Held by every member without being given it: read and named actions only. Never with `portal` or `visitor`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub member_default: bool,
     /// Held by anyone on the customer door, an anonymous visitor included (A11 2.3.1): only what
     /// [`PermissionDef::visitor_problem`] lets through. Never with `portal`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

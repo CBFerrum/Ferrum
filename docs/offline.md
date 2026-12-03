@@ -7,13 +7,16 @@ what was typed, Field Service keeps a technician's day and Logistics a driver's 
 
 * **Cached reads**: what someone works from (a till's price book and its register). They are kept
   for the person under the workspace's *lease* and forgotten, every app's at once, when the lease
-  ends, when another person signs in on the device, or when the person is signed out everywhere,
-  turned off or their password changes.
+  ends, when another person signs in on the device, when the person signs out on this device (in
+  any tab, with the pages apps keep for offline use), or, at the next start, when they are signed
+  out everywhere, turned off or their password changes.
 * **Work not sent yet**: a sale made offline, changes not yet stored. It is kept for its person until
   it is sent, whatever the lease says, since forgetting it would lose what they did; nobody else
   signed in on the device is shown it or sends it. It goes with an `Idempotency-Key` (and an
   `Idempotency-Digest` where the body is rebuilt on each try), so the server does it once however
   often it arrives: the server keeps each key's answer for 30 days ([API](api.md#conventions)).
+  Signing out on a device that holds some asks first: send it now, keep it for the person (sent
+  when they sign in here again), or discard it (asked again: it cannot be undone).
 
 Only members keep anything: guests, portal people and service accounts never do. A page that cannot store anything (a private window,
 a full disk) works online only, and says so where it matters.

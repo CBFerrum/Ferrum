@@ -226,17 +226,29 @@ impl Catalog {
         Ok(())
     }
 
-    /// The entities packages `deps` add fields to, with those fields (in dependency order, as a workspace has them).
+    /// The entities packages `deps` add fields and actions to, with those fields and actions (in dependency order, as a
+    /// workspace has them).
     fn seen_by(&self, deps: &[String]) -> HashMap<String, EntityDef> {
         let mut out: HashMap<String, EntityDef> = HashMap::new();
         for p in self.order.iter().filter(|n| deps.contains(n)).filter_map(|n| self.packages.get(n)) {
             for ov in &p.manifest.overlays {
                 for op in &ov.ops {
-                    let OverlayOp::AddField { field, .. } = op else { continue };
                     let Some((_, base)) = self.entities.get(&ov.entity) else { continue };
-                    let e = out.entry(ov.entity.clone()).or_insert_with(|| base.clone());
-                    if !e.fields.iter().any(|f| f.name == field.name) {
-                        e.fields.push(field.clone());
+                    match op {
+                        OverlayOp::AddField { field, .. } => {
+                            let e = out.entry(ov.entity.clone()).or_insert_with(|| base.clone());
+                            if !e.fields.iter().any(|f| f.name == field.name) {
+                                e.fields.push(field.clone());
+                            }
+                        }
+                        // N5b: a package role may name an action an overlay it depends on (or its own) adds.
+                        OverlayOp::AddAction { action } => {
+                            let e = out.entry(ov.entity.clone()).or_insert_with(|| base.clone());
+                            if !e.actions.iter().any(|a| a.name == action.name) {
+                                e.actions.push(action.clone());
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -305,7 +317,8 @@ impl Catalog {
                     return invalid(format!("{name}: uses {id}: a capability's id is {{package}}.{{entity}}.{{operation}}"));
                 }
                 let package = id.split('.').next().unwrap_or_default();
-                if !deps.iter().any(|d| d == package) {
+                // An optional use names an app that may be absent: it is no requirement, so no dependency is asked for.
+                if !u.optional && !deps.iter().any(|d| d == package) {
                     return invalid(format!("{name}: uses {id}, of {package}, which is not a package it depends on"));
                 }
                 if semver::VersionReq::parse(&u.version).is_err() {
@@ -360,6 +373,29 @@ impl Catalog {
                 if role.visitor && role.portal {
                     return invalid(format!("{name}: role {}: a role is visitor or portal, never both", role.name));
                 }
+                if role.member_default && (role.portal || role.visitor) {
+                    return invalid(format!("{name}: role {}: a role every member holds is no portal or visitor role (member_default)", role.name));
+                }
+                if role.member_default
+                    && let Some(perm) = role.permissions.iter().find(|p| {
+                        p.write
+                            || p.create
+                            || p.delete
+                            || p.submit
+                            || p.cancel
+                            || p.export
+                            || p.import
+                            || !p.read_groups.is_empty()
+                            || !p.write_groups.is_empty()
+                            || !p.hide.is_empty()
+                            || p.if_owner
+                            || p.via.is_some()
+                            || p.shared.is_some()
+                            || !p.condition.is_empty()
+                    })
+                {
+                    return invalid(format!("{name}: role {} on {}: a role every member holds grants read and named actions only", role.name, perm.entity));
+                }
                 for perm in &role.permissions {
                     if perm.entity != "*" && !self.entities.contains_key(&perm.entity) {
                         return invalid(format!("{name}: role {} references unknown entity {}", role.name, perm.entity));
@@ -378,6 +414,11 @@ impl Catalog {
                         crate::holds_personal_data(e, |n| self.packages.values().any(|p| p.manifest.personal_data.iter().any(|d| d.entity == n)))
                     });
                     if let Some(why) = role.portal.then(|| perm.portal_problem(personal)).flatten() {
+                        return invalid(format!("{name}: portal role {}: {why}", role.name));
+                    }
+                    // A portal path ends at an identity field, or is on the shrinking list (A11 2.3.1 rule 12, APIQ-2).
+                    let listed = perm.via.as_deref().is_some_and(|v| crate::api::listed_unverified_path(name, &role.name, &perm.entity, v));
+                    if let Some(why) = role.portal.then(|| crate::api::portal_path_problem(perm, entity, listed)).flatten() {
                         return invalid(format!("{name}: portal role {}: {why}", role.name));
                     }
                 }
@@ -433,7 +474,7 @@ impl Catalog {
                             || f.strip_prefix(table)
                                 .and_then(|r| r.strip_prefix('.'))
                                 .and_then(row_field)
-                                .is_some_and(|x| crate::types::ERASABLE_TYPES.contains(&x.ftype) && x.ftype != FieldType::Table)
+                                .is_some_and(|x| crate::types::ERASABLE_TYPES.contains(&x.ftype) && !matches!(x.ftype, FieldType::Table | FieldType::Secret))
                     };
                     if let Some(f) = pd.erase.iter().find(|f| !erasable(f)) {
                         return invalid(format!("{name}: personal data of {}: erase {f}: name {table} (its rows go) or {table}.<field> (blanked)", pd.entity));
@@ -461,7 +502,10 @@ impl Catalog {
                 }
                 for f in &pd.erase {
                     if field(f).is_none_or(|x| !crate::types::ERASABLE_TYPES.contains(&x.ftype)) {
-                        return invalid(format!("{name}: personal data of {}: {f} is not a text, contact, date, JSON or table field", pd.entity));
+                        return invalid(format!(
+                            "{name}: personal data of {}: {f} is not a text, contact, date, number, JSON, table or secret field",
+                            pd.entity
+                        ));
                     }
                 }
                 if pd.phone.as_deref().is_some_and(|f| field(f).is_none_or(|x| !matches!(x.ftype, FieldType::Phone | FieldType::Data))) {
@@ -1051,6 +1095,9 @@ pub(crate) fn validate_entity(e: &EntityDef, all: &HashMap<&str, &EntityDef>, cu
                 crate::MAX_PARAM_BYTES >> 20
             ));
         }
+        if let Some(why) = a.params.iter().find_map(crate::types::param_type_problem) {
+            return Err(format!("action {}: {why}", a.name));
+        }
         if let Some(p) = a.params.iter().find(|p| p.secret && !["data", "text"].contains(&p.ptype.as_str())) {
             return Err(format!("action {}: secret parameter '{}' is data or text", a.name, p.name));
         }
@@ -1435,6 +1482,9 @@ pub(crate) fn validate_workflow(wf: &WorkflowDef, entities: &BTreeMap<String, (S
         if let Some(p) = t.params.iter().find(|p| p.name.trim().is_empty() || !names.insert(p.name.as_str())) {
             return Err(format!("transition {}: parameter '{}' is unnamed or named twice", t.action, p.name));
         }
+        if let Some(why) = t.params.iter().find_map(crate::types::param_type_problem) {
+            return Err(format!("transition {}: {why}", t.action));
+        }
         if let Some(p) = t.params.iter().find(|p| p.secret) {
             return Err(format!("transition {}: parameter '{}' cannot be secret: a transition keeps what it is given", t.action, p.name));
         }
@@ -1776,6 +1826,13 @@ mod tests {
         // A secret parameter is text; what is given once is a field of what it returns.
         assert!(with_actions("[{name: redeem, label: Redeem, params: [{name: pin, label: PIN, secret: true}]}]").is_ok());
         assert!(refused("[{name: redeem, label: Redeem, params: [{name: pin, label: PIN, type: int, secret: true}]}]").contains("data or text"));
+        // An unknown type is refused at load, not taken as text (2 Dec, Sign's seal key).
+        let e = refused("[{name: seal, label: Seal, params: [{name: key, label: Key, type: secret}]}]");
+        assert!(e.contains("unknown type secret") && e.contains("secret: true"), "{e}");
+        assert!(refused("[{name: go, label: Go, params: [{name: when, label: When, type: timestamp}]}]").contains("unknown type timestamp"));
+        for t in ["datetime", "email", "currency", "json"] {
+            assert!(with_actions(&format!("[{{name: go, label: Go, params: [{{name: v, label: V, type: {t}}}]}}]")).is_ok(), "{t}: apps declare it");
+        }
         let once = "contract: {returns: {type: object, properties: {code: {type: string}}}, answer_once: {fields: [code]}}";
         assert!(with_actions(&format!("[{{name: issue, label: Issue, {once}}}]")).is_ok());
         assert!(refused(&format!("[{{name: issue, label: Issue, {}}}]", once.replace("[code]", "[pin]"))).contains("answer_once"));
@@ -1856,6 +1913,19 @@ mod tests {
         assert!(refused("holds", "[{capability: holds.hold.place, version: ''}]").contains("not a range"));
         let unknown = serde_yaml::from_str::<PackageManifest>("{package: shop, version: '1', uses: [{capability: holds.hold.place, version: '1', as: admin}]}");
         assert!(unknown.unwrap_err().to_string().contains("unknown field"), "a use says nothing more");
+    }
+
+    #[test]
+    fn an_optional_use_needs_no_dependency() {
+        assert!(with_uses("core", "[{capability: holds.hold.place, version: '^0.1', optional: true}]").is_ok(), "the provider may be absent");
+        let plain = with_uses("core", "[{capability: holds.hold.place, version: '^0.1'}]").unwrap_err().to_string();
+        assert!(plain.contains("not a package it depends on"), "without optional, refused as before: {plain}");
+        let shape = with_uses("core", "[{capability: holds.place, version: '^0.1', optional: true}]").unwrap_err().to_string();
+        assert!(shape.contains("{package}.{entity}.{operation}"), "the id must still parse: {shape}");
+        let range = with_uses("core", "[{capability: holds.hold.place, version: latest, optional: true}]").unwrap_err().to_string();
+        assert!(range.contains("not a range"), "{range}");
+        let m: PackageManifest = serde_yaml::from_str("{package: shop, version: '1', uses: [{capability: holds.hold.place, version: '1'}]}").unwrap();
+        assert!(!serde_json::to_string(&m.uses).unwrap().contains("optional"), "left out when false");
     }
 
     #[test]
@@ -1947,5 +2017,132 @@ mod tests {
         let e =
             Catalog::from_packages(vec![core, aa, bb("{x: 0, y: 0, w: 3, h: 2, type: shortcut, label: Go, dashboard: Elsewhere}")]).unwrap_err().to_string();
         assert!(e.contains("names the Dashboard 'Elsewhere'"), "{e}");
+    }
+
+    /// A package `boards` with entity Board and `role` as its one role.
+    fn with_role(role: &str) -> std::result::Result<Catalog, MetaError> {
+        let boards = "[{name: Board, label: Board, kind: master, fields: [{name: name, type: data}], \
+                      actions: [{name: data, label: Data, collection: true, permission: read, read_only: true}]}]";
+        Catalog::from_packages(vec![
+            pkg("{package: core, version: '1'}", CORE),
+            pkg(&format!("{{package: boards, version: '0.1.0', depends: [core], roles: [{role}]}}"), boards),
+        ])
+    }
+
+    #[test]
+    fn a_member_default_role_is_never_portal_or_visitor() {
+        with_role("{name: Board Viewer, member_default: true, permissions: [{entity: Board, actions: [data]}]}").expect("a member's default role");
+        for marks in ["portal: true", "visitor: true"] {
+            let e = with_role(&format!("{{name: Board Viewer, member_default: true, {marks}, permissions: []}}")).unwrap_err().to_string();
+            assert!(e.contains("boards: role Board Viewer: a role every member holds is no portal or visitor role (member_default)"), "{marks}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_member_default_role_grants_read_and_actions_only() {
+        with_role("{name: Board Viewer, member_default: true, permissions: [{entity: Board, read: true, actions: [data]}]}").expect("read and an action");
+        for rule in [
+            "write: true",
+            "create: true",
+            "delete: true",
+            "export: true",
+            "import: true",
+            "if_owner: true",
+            "read_groups: [x]",
+            "hide: [name]",
+            "condition: {name: x}",
+        ] {
+            let e = with_role(&format!("{{name: Board Viewer, member_default: true, permissions: [{{entity: Board, read: true, {rule}}}]}}"))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("boards: role Board Viewer on Board: a role every member holds grants read and named actions only"), "{rule}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_collection_action_may_ask_write() {
+        let with = |permission: &str| {
+            Catalog::from_packages(vec![
+                pkg("{package: core, version: '1'}", CORE),
+                pkg(
+                    "{package: fleet, version: '0.1.0', depends: [core]}",
+                    &format!(
+                        "[{{name: Device, label: Device, kind: master, fields: [{{name: name, type: data}}], \
+                         actions: [{{name: fleet_command, label: Send Command, collection: true, permission: {permission}}}]}}]"
+                    ),
+                ),
+            ])
+        };
+        with("write").expect("a collection action may ask write");
+        let e = with("delete").unwrap_err().to_string();
+        assert!(e.contains("a collection action's permission is create or write, or read with read_only"), "{e}");
+    }
+
+    /// N5b: `holds` (Hold, its own action `place`), `plus` adding `weigh`, and `role` as `role_pkg`'s one role.
+    fn with_overlay_role(role_pkg: &str, depends: &str, role: &str) -> Result<Catalog, MetaError> {
+        let holds = "[{name: Hold, label: Hold, kind: document, fields: [{name: qty, type: int}], actions: [{name: place, label: Place}]}]";
+        let plus =
+            "{package: plus, version: '0.9.0', depends: [holds], overlays: [{entity: Hold, ops: [{op: add_action, action: {name: weigh, label: Weigh}}]}]}";
+        let mut pkgs = vec![pkg("{package: core, version: '1'}", CORE), pkg("{package: holds, version: '0.1.0', depends: [core]}", holds)];
+        if role_pkg == "plus" {
+            let manifest = plus.trim_end_matches('}').to_string() + &format!(", roles: [{role}]}}");
+            pkgs.push(pkg(&manifest, "[]"));
+        } else {
+            pkgs.push(pkg(plus, "[]"));
+            pkgs.push(pkg(&format!("{{package: {role_pkg}, version: '0.1.0', depends: [{depends}], roles: [{role}]}}"), "[]"));
+        }
+        Catalog::from_packages(pkgs)
+    }
+
+    #[test]
+    fn a_package_role_may_name_an_action_an_overlay_adds() {
+        with_overlay_role("plus", "", "{name: Weigher, permissions: [{entity: Hold, actions: [weigh]}]}").expect("the overlay's own package");
+        with_overlay_role("staff", "plus", "{name: Weigher, permissions: [{entity: Hold, actions: [weigh]}]}").expect("a package depending on it");
+    }
+
+    #[test]
+    fn an_action_nobody_adds_is_still_refused() {
+        let e = with_overlay_role("plus", "", "{name: Weigher, permissions: [{entity: Hold, actions: [nope]}]}").unwrap_err().to_string();
+        assert!(e.contains("Hold has no action nope"), "{e}");
+    }
+
+    #[test]
+    fn a_package_that_does_not_depend_on_the_overlay_cannot_name_it() {
+        let e = with_overlay_role("staff", "holds", "{name: Weigher, permissions: [{entity: Hold, actions: [weigh]}]}").unwrap_err().to_string();
+        assert!(e.contains("Hold has no action weigh"), "{e}");
+    }
+
+    #[test]
+    fn a_decimal_field_may_be_declared_for_erasure() {
+        let with = |erase: &str| {
+            Catalog::from_packages(vec![
+                pkg("{package: core, version: '1'}", CORE),
+                pkg(
+                    &format!("{{package: maps, version: '0.1.0', depends: [core], personal_data: [{{entity: Place, match: owner, erase: [{erase}]}}]}}"),
+                    "[{name: Place, label: Place, kind: master, fields: [{name: owner, type: email}, {name: lat, type: decimal}, \
+                      {name: visits, type: int}, {name: seen, type: check}]}]",
+                ),
+            ])
+        };
+        with("owner, lat, visits").expect("coordinates and counts may be erased");
+        let e = with("seen").unwrap_err().to_string();
+        assert!(e.contains("seen is not a text, contact, date, number, JSON, table or secret field"), "{e}");
+    }
+
+    #[test]
+    fn outside_needs_read_only() {
+        let with = |action: &str| {
+            Catalog::from_packages(vec![
+                pkg("{package: core, version: '1'}", CORE),
+                pkg(
+                    "{package: metrics, version: '0.1.0', depends: [core]}",
+                    &format!("[{{name: Metric, label: Metric, kind: master, fields: [{{name: name, type: data}}], actions: [{action}]}}]"),
+                ),
+            ])
+        };
+        with("{name: value, label: Value, read_only: true, outside: true, permission: read, contract: {effect: query, completion: The value}}")
+            .expect("a read that asks outside after it");
+        let e = with("{name: value, label: Value, outside: true, permission: write, contract: {completion: The value}}").unwrap_err().to_string();
+        assert!(e.contains("Metric: action value: an action that asks an outside service after its read is read_only"), "{e}");
     }
 }

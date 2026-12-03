@@ -96,6 +96,9 @@ impl Kernel {
         if !scope.admits(tx, ctx.tenant, &doc).await? {
             return Err(Error::NotFound(ent.def.label.clone()));
         }
+        if ctx.is_system && ent.def.called_for_outside.is_some() {
+            crate::api::reach_record(&ent, &doc)?;
+        }
         // A read of a marked entity is recorded here, in the same transaction, or not made (crate::controls).
         crate::controls::record_read(tx, ctx, &ent.def.name, crate::controls::Read::One(id)).await?;
         self.mask_record(ctx, tx, &ent, doc).await
@@ -139,6 +142,8 @@ impl Kernel {
         if ctx.outside && ctx.perms.shared(entity) == Some(true) {
             return Ok(());
         }
+        // Outside people attach nothing to an app's entity but through its declared actions (A11 2.2 R25).
+        crate::api::outside_change(self, ctx, &ent, "attach")?;
         let scope = row_scope(ctx, &ent, Action::Write)?;
         let doc = self.load_marked(tx, ctx, &ent, id, false).await?.ok_or_else(|| Error::NotFound(ent.def.label.clone()))?;
         if !scope.admits(tx, ctx.tenant, &doc).await? {
@@ -163,6 +168,12 @@ impl Kernel {
                     }
                 }
             }
+        }
+        // An outside person on an app's entity reads the fields its customer `api` blocks show and nothing else, by every
+        // path that reads through here (A11 2.2 R25, API-3a); a listed pair keeps today's portal screens for now.
+        if ctx.outside && !ctx.is_system && crate::api::app_entity(self, ent) && !crate::api::portal_undeclared(ctx, &ent.def.name, "read") {
+            let shown = ferrum_meta::api::outside_fields(&ent.def).unwrap_or_default();
+            doc.retain(|k, _| shown.contains(k) || SYSTEM_KEYS.contains(&k.as_str()));
         }
         if ctx.perms.admin {
             return doc;
@@ -230,6 +241,7 @@ impl Kernel {
             (sort_field, desc) = ("created_at".to_string(), true);
         }
         let keyset_ok = matches!(sort_field.as_str(), "created_at" | "updated_at");
+        let counted = child_counts_asked(ctx, &ent, &q.with_child_counts)?;
         if let Some(fields) = &q.fields {
             for f in fields {
                 if !SYSTEM_KEYS.contains(&f.as_str()) && ent.field(f).is_none() {
@@ -277,6 +289,31 @@ impl Kernel {
         if q.with_titles {
             self.add_titles(ctx, tx, &ent, &mut docs).await?;
         }
+        if !counted.is_empty() {
+            let ids: Vec<Uuid> = docs.iter().filter_map(|d| d.get("id")?.as_str()?.parse().ok()).collect();
+            let mut counts: HashMap<Uuid, Map<String, Value>> = HashMap::new();
+            for (field, child) in &counted {
+                let rows: Vec<(Uuid, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+                    "select c.parent_id, count(*) from {} c where c.tenant_id = $1 and c.parent_id = any($2){} group by c.parent_id",
+                    child.table,
+                    child.predicate("c")
+                )))
+                .bind(ctx.tenant)
+                .bind(&ids)
+                .fetch_all(&mut **tx)
+                .await?;
+                for id in &ids {
+                    let n = rows.iter().find(|r| r.0 == *id).map_or(0, |r| r.1);
+                    counts.entry(*id).or_default().insert(field.clone(), json!(n));
+                }
+            }
+            for d in docs.iter_mut() {
+                let id = d.get("id").and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok());
+                if let Some(c) = id.and_then(|id| counts.remove(&id)) {
+                    d.insert("_counts".into(), Value::Object(c));
+                }
+            }
+        }
         let read = crate::controls::Read::Many {
             how: if q.search.is_some() { "search" } else { "list" },
             filters: &q.filters,
@@ -290,7 +327,7 @@ impl Kernel {
         }
         if let Some(fields) = &q.fields {
             for d in docs.iter_mut() {
-                d.retain(|k, _| k == "id" || k == "_titles" || fields.iter().any(|f| f == k));
+                d.retain(|k, _| k == "id" || k == "_titles" || k == "_counts" || fields.iter().any(|f| f == k));
             }
         }
         Ok(Page { rows: docs, next_cursor, total })
@@ -519,6 +556,8 @@ impl Kernel {
         let ctx: &Ctx = &held;
         guard_kind(&ent)?;
         ctx.require(entity, Action::Create)?;
+        // Outside people make no record of an app's entity but through its declared actions (A11 2.2 R25).
+        crate::api::outside_change(self, ctx, &ent, "create")?;
         let id = match input.get("id") {
             None | Some(Value::Null) => Uuid::now_v7(),
             Some(v) => uuid_of(Some(v)).ok_or_else(|| Error::field("id", "must be a UUID"))?,
@@ -531,6 +570,14 @@ impl Kernel {
         self.apply_input(ctx, &ent, &mut doc, &input, None, &mut errors, amended_from.is_some(), &mut secrets);
         if !errors.is_empty() {
             return Err(Error::Validation(errors));
+        }
+        // A record an outside person makes (or the system makes for them) is theirs by its identity fields (APIQ-2).
+        if ctx.outside && !ctx.user.is_nil() {
+            for f in ent.def.fields.iter().filter(|f| f.identity.is_some()) {
+                if doc.get(&f.name).is_none_or(Value::is_null) {
+                    doc.insert(f.name.clone(), Value::String(ctx.user.to_string()));
+                }
+            }
         }
         let actor = if !ctx.user.is_nil() { Value::String(ctx.user.to_string()) } else { Value::Null };
         doc.insert("id".into(), json!(id.to_string()));
@@ -557,7 +604,13 @@ impl Kernel {
             let n = numbering::assign(&self.db, ctx, tx, &ent, &doc).await?;
             doc.insert("number".into(), json!(n));
         }
+        // The app's work for an outside caller makes a floor record only for one the caller holds (A11 2.14.2).
+        if ctx.is_system && ent.def.called_for_outside.is_some() {
+            crate::api::reach_record(&ent, &doc)?;
+        }
         store::insert_row(tx, &ctx.schema, &ent, ctx.tenant, &doc).await?;
+        // What a marked request's work makes, its outside caller holds in it.
+        crate::api::hold_made(&ent.def.name, id);
         self.claim_files(ctx, tx, &ent, id, &doc, None).await?;
         self.write_secrets(ctx, tx, &ent, id, &secrets).await?;
         let stored = self.load_marked(tx, ctx, &ent, id, false).await?.ok_or_else(|| Error::internal("insert vanished"))?;
@@ -582,6 +635,7 @@ impl Kernel {
         let held = crate::settings::with(self, ctx, tx, ctx.schema.settings_read(&ent)).await?;
         let ctx: &Ctx = &held;
         guard_kind(&ent)?;
+        crate::api::outside_change(self, ctx, &ent, "write")?;
         let scope = row_scope(ctx, &ent, Action::Write)?;
         let old = self.load_marked(tx, ctx, &ent, id, true).await?.ok_or_else(|| Error::NotFound(ent.def.label.clone()))?;
         if !scope.admits(tx, ctx.tenant, &old).await? {
@@ -692,6 +746,20 @@ impl Kernel {
                 .execute(&mut **tx)
                 .await?;
         }
+        // Its files go with it: the rows now, the bytes after the deletion lag once this commits. Files of a kind its app
+        // keeps for its own work (`<app>.<name>`), tied to the record, too. (A held record never reaches here.)
+        let kinds = self.hooks.package_owner(&ent.package).map(|app| format!("{app}."));
+        let keys: Vec<String> = sqlx::query_scalar(
+            "delete from file_object where tenant_id = $1 and record_id = $3 and (entity = $2 or ($4::text is not null and left(entity, length($4)) = $4)) \
+             returning storage_key",
+        )
+        .bind(ctx.tenant)
+        .bind(&ent.def.name)
+        .bind(id)
+        .bind(kinds)
+        .fetch_all(&mut **tx)
+        .await?;
+        crate::outbox::release_objects(tx, ctx.tenant, &keys).await?;
         self.emit(ctx, tx, &ent, id, "deleted", "delete", None, Some(&old), None).await
     }
 
@@ -838,6 +906,7 @@ impl Kernel {
         if ent.workflow.is_some() && workflow_state.is_none() && !ctx.is_system {
             return Err(Error::invalid("this document is controlled by a workflow; use a workflow action"));
         }
+        crate::api::outside_change(self, ctx, &ent, "submit")?;
         let scope = row_scope(ctx, &ent, Action::Submit)?;
         let old = self.load_marked(tx, ctx, &ent, id, true).await?.ok_or_else(|| Error::NotFound(ent.def.label.clone()))?;
         if !scope.admits(tx, ctx.tenant, &old).await? {
@@ -935,6 +1004,7 @@ impl Kernel {
         if ent.workflow.is_some() && workflow_state.is_none() && !ctx.is_system {
             return Err(Error::invalid("this document is controlled by a workflow; use a workflow action"));
         }
+        crate::api::outside_change(self, ctx, &ent, "cancel")?;
         let scope = row_scope(ctx, &ent, Action::Cancel)?;
         let old = self.load_marked(tx, ctx, &ent, id, true).await?.ok_or_else(|| Error::NotFound(ent.def.label.clone()))?;
         if !scope.admits(tx, ctx.tenant, &old).await? {
@@ -1006,7 +1076,27 @@ impl Kernel {
     pub async fn run_action_tx(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, action: &str, params: &Value) -> Result<Value> {
         // A secret parameter is never shown back, in an error's text either.
         let secrets = self.entity(ctx, entity).ok().and_then(|e| e.def.actions.iter().find(|a| a.name == action).map(|a| a.secret_values(params)));
-        self.action_given(ctx, tx, entity, id, action, params, false).await.map_err(|e| e.redact(&secrets.unwrap_or_default()))
+        let out = self.action_given(ctx, tx, entity, id, action, params, false).await.map_err(|e| e.redact(&secrets.unwrap_or_default()))?;
+        Ok(self.shape_for(ctx, entity, action, out))
+    }
+
+    /// What an action's answer may carry to an outside caller (A11 2.14.5, API-3a): on an app's entity, only what its
+    /// contract's `returns` declares (closed by API-1's rule 2), failing closed; nothing but an approval's handle where it
+    /// declares none. Staff and the app's own work get the answer whole.
+    pub(crate) fn shape_for(&self, ctx: &Ctx, entity: &str, action: &str, out: Value) -> Value {
+        if !ctx.outside || ctx.is_system || out.get("_approval").is_some() {
+            return out;
+        }
+        let Ok(ent) = self.entity(ctx, entity) else { return out };
+        if !crate::api::app_entity(self, &ent) {
+            return out;
+        }
+        match ent.def.actions.iter().find(|a| a.name == action).and_then(|a| a.contract.as_ref()).and_then(|c| c.returns.as_ref()) {
+            Some(returns) => crate::api::shape(returns, &out),
+            // A listed pair keeps today's answer at a portal screen; anything else declared nothing, so carries nothing.
+            None if crate::api::portal_undeclared(ctx, entity, &format!("action:{action}")) => out,
+            None => Value::Null,
+        }
     }
 
     /// Runs action `action` of record `id` as `ctx` with `params` (`approved`: an approval request on it was just
@@ -1080,6 +1170,16 @@ impl Kernel {
         let ctx: &Ctx = &held;
         guard_kind(&ent)?;
         let def = ent.def.actions.iter().find(|a| a.name == action).ok_or_else(|| Error::NotFound(format!("action {action}")))?;
+        // An outside person runs on an app's entity only what is declared for them (its contract's audience), or a listed
+        // pair at a portal screen until the app's slice lands (A11 2.2 R25, API-3a).
+        if ctx.outside
+            && !ctx.is_system
+            && crate::api::app_entity(self, &ent)
+            && ferrum_meta::api::audience_of(def) < crate::api::audience(ctx)
+            && !crate::api::portal_undeclared(ctx, &ent.def.name, &format!("action:{action}"))
+        {
+            return Err(Error::Forbidden(format!("'{}' is not offered to people outside the workspace", def.label)));
+        }
         let scope = crate::ctx::action_gate(ctx, &ent, def)?;
         // Required, undeclared and shape are refused here, before an approval parks anything (approval-params); every
         // later use (its guard, the request, its effects, the app's handler) gets the checked value only (API-0 part B).
@@ -1088,6 +1188,14 @@ impl Kernel {
         let doc = self.load_marked(tx, ctx, &ent, id, !def.read_only).await?.ok_or_else(|| Error::NotFound(ent.def.label.clone()))?;
         if !scope.admits(tx, ctx.tenant, &doc).await? {
             return Err(Error::NotFound(ent.def.label.clone()));
+        }
+        // The app's work for an outside caller acts on a floor record only where the caller holds what it names (A11 2.14.2).
+        if ctx.is_system && ent.def.called_for_outside.is_some() {
+            crate::api::reach_record(&ent, &doc)?;
+        }
+        // The record an outside caller's own action reached is theirs in this request (A11 2.14.2 `held`).
+        if let Some(call) = crate::db::Trace::call().filter(|_| ctx.outside && !ctx.is_system) {
+            call.hold(&ent.def.name, id);
         }
         if !def.docstatus.is_empty() && !def.docstatus.contains(&(docstatus_of(&doc) as i16)) {
             return Err(Error::invalid(format!("'{}' is not available in this document status", def.label)));
@@ -1202,6 +1310,8 @@ impl Kernel {
         let held = crate::settings::with(self, ctx, tx, ctx.schema.settings_read(&ent)).await?;
         let ctx: &Ctx = &held;
         let wf = ent.workflow.clone().ok_or_else(|| Error::invalid(format!("{} has no workflow", ent.def.label)))?;
+        // Outside people move an app's record by its declared actions only (A11 2.2 R25).
+        crate::api::outside_change(self, ctx, &ent, "transition")?;
         let scope = row_scope(ctx, &ent, Action::Read)?;
         let doc = self.load_marked(tx, ctx, &ent, id, true).await?.ok_or_else(|| Error::NotFound(ent.def.label.clone()))?;
         if !scope.admits(tx, ctx.tenant, &doc).await? {
@@ -1384,6 +1494,30 @@ impl Kernel {
         self.follow_targets(ctx, tx, &ent, id).await
     }
 
+    /// Engine-level write of `values` that IS a new version (a provider's change, N4): no validation, hooks or event, as
+    /// [`Kernel::set_values_tx`]; the row locked, the version raised by one. The new version; the old one when nothing
+    /// differs. Only its own app (or the system) makes one.
+    pub async fn set_values_versioned_tx(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, values: Doc) -> Result<i64> {
+        let ent = self.entity(ctx, entity)?;
+        if !ctx.is_system && (ctx.app.is_none() || ctx.app.as_deref() != self.hooks.package_owner(&ent.package)) {
+            return Err(Error::Forbidden(format!("{entity}: a versioned engine write is its own app's")));
+        }
+        let mut normalized = Doc::new();
+        for (k, v) in values {
+            let f = ent.field(&k).ok_or_else(|| Error::Internal(format!("set_values: unknown field {k}")))?;
+            normalized.insert(k.clone(), normalize(f, &v).map_err(|m| Error::Internal(format!("set_values {k}: {m}")))?);
+        }
+        let (version, stored) = store::lock_version(tx, &ctx.schema, &ent, ctx.tenant, id).await?.ok_or_else(|| Error::NotFound(format!("{entity} {id}")))?;
+        let kept: Doc = normalized.into_iter().filter(|(k, v)| stored.get(k) != Some(v)).collect();
+        if kept.is_empty() {
+            return Ok(version);
+        }
+        store::set_values(tx, &ent, ctx.tenant, id, &kept).await?;
+        let version = store::bump_version(tx, &ent, ctx.tenant, id).await?;
+        self.follow_targets(ctx, tx, &ent, id).await?;
+        Ok(version)
+    }
+
     /// A record's service targets after an engine's write that is not a save (BD-45): worked out on the record as it
     /// now stands, their due and state fields written as the write was, with no new version and no event. Every write
     /// path keeps targets: a save in the pipeline, a breach, and these.
@@ -1522,6 +1656,10 @@ impl Kernel {
             if f.computed.is_some() || f.rollup.is_some() || ent.target_keeping(k).is_some() || counted(ctx, ent, k) {
                 continue;
             }
+            if !trusted && let Some(why) = identity_refusal(ctx, f, v, old.and_then(|o| o.get(k)), old.is_none()) {
+                errors.push(FieldError::new(k, why));
+                continue;
+            }
             if read_only(ent, f, stored.as_ref(), None, &user) && !ctx.is_system && !trusted {
                 if let Some(m) = refusal(f, v, old.and_then(|o| o.get(k))) {
                     errors.push(FieldError::new(k, m));
@@ -1635,6 +1773,7 @@ impl Kernel {
             // A row as stored, for its fields' `read_only_if` and its own rows' (a new row has none stored).
             let stored = (!base.is_empty() && (!cent.exprs.read_only_if.is_empty() || !cent.children.is_empty()))
                 .then(|| cent.cel_view(&Value::Object(base.clone()), &ctx.schema));
+            let new_row = base.is_empty();
             let mut row = base;
             for (k, v) in r {
                 if k == "id" || k == "idx" || k.starts_with('_') {
@@ -1645,6 +1784,10 @@ impl Kernel {
                     continue;
                 };
                 if f.computed.is_some() || f.rollup.is_some() {
+                    continue;
+                }
+                if !trusted && let Some(why) = identity_refusal(ctx, f, v, row.get(k), new_row) {
+                    errors.push(FieldError::new(k, why).at(&path));
                     continue;
                 }
                 if read_only(cent, f, stored.as_ref(), stored_parent, &user) && !ctx.is_system && !trusted {
@@ -1962,6 +2105,12 @@ impl Kernel {
         if let (Some(a), Some(o), Some(n)) = (audit_action.strip_prefix("workflow:"), old, new) {
             payload["transition"] = json!({"action": a, "from": o.get("workflow_state"), "to": n.get("workflow_state"), "by": payload["actor"]});
         }
+        // Which people's webhooks may hear of a deletion: decided here, while it is the record it was (S14-1), and kept
+        // beside the event, not in it.
+        let readers = match (event, old) {
+            ("deleted", Some(o)) => crate::webhooks::readers_of_deleted(self, tx, ctx.tenant, ent, o).await?,
+            _ => Vec::new(),
+        };
         if let Some(d) = new.or(old) {
             let v = Value::Object(d.clone());
             let size = |v: &Value| serde_json::to_vec(v).map(|b| b.len()).unwrap_or(usize::MAX);
@@ -1985,7 +2134,7 @@ impl Kernel {
             legal_entity: new.or(old).and_then(|d| uuid_of(d.get("company"))),
             version: version.map(|v| v as i32),
         };
-        outbox::enqueue_change(tx, ctx.tenant, &format!("{}.{event}", ent.def.name), source, payload).await
+        outbox::enqueue_change_with(tx, ctx.tenant, &format!("{}.{event}", ent.def.name), source, payload, &readers).await
     }
 
     /// Raises `event` on record `id` (`doc`, unchanged) that is about something besides a change of the record: in its
@@ -2059,6 +2208,26 @@ fn read_only(ent: &EffEntity, f: &FieldDef, stored: Option<&Value>, parent: Opti
 /// What a person is told when `read_only_if` turns their change away: the field's `read_only_message`, when the
 /// field is read-only only by its condition and the value sent differs from the one stored (both normalised, so a
 /// form sending the whole record back unchanged passes). `None`: the input is ignored, as before.
+
+/// Who writes an identity field (A11 2.3.1 rule 12, "Whose records a customer reaches"; APIQ-2): at create, the outside
+/// person it names (or the system acting for them); a member at a screen, who picks the person (their write rights are
+/// asked after this); and [`Kernel::bind_identity`], which writes it itself from a code its address answered. Every
+/// other change of it is refused, the system's included.
+fn identity_refusal(ctx: &Ctx, f: &FieldDef, v: &Value, old: Option<&Value>, creating: bool) -> Option<&'static str> {
+    f.identity.as_ref()?;
+    let given = |x: Option<&Value>| x.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
+    if given(Some(v)) == given(old) {
+        return None;
+    }
+    if creating && ctx.outside && given(Some(v)) == Some(ctx.user.to_string()) {
+        return None;
+    }
+    if ctx.at_screen() && !ctx.outside {
+        return None;
+    }
+    Some("this field says whose record it is: it is set when its person makes the record, by a member at a screen, or by a code its address answers")
+}
+
 fn refusal<'a>(f: &'a FieldDef, sent: &Value, stored: Option<&Value>) -> Option<&'a str> {
     let m = f.read_only_message.as_deref().filter(|_| !f.read_only && !matches!(f.ftype, FieldType::Table | FieldType::Secret))?;
     let stored = normalize(f, stored.unwrap_or(&Value::Null)).ok();
@@ -2422,6 +2591,33 @@ fn check_state_needs(ent: &EffEntity, doc: &Doc, to: Option<(&ferrum_meta::Workf
 }
 
 /// A copy of a document suitable for creating a new record (amend/duplicate).
+/// The table fields a list counts rows of ([`ListQuery::with_child_counts`]), each with its table: at most
+/// [`query::MAX_CHILD_COUNTS`], each a table field of `ent` the caller reads whole: not hidden by a field group or a rule,
+/// and no rule hiding anything of its lines (a count of rows the caller may not see whole tells of them).
+fn child_counts_asked(ctx: &Ctx, ent: &EffEntity, names: &[String]) -> Result<Vec<(String, ferrum_meta::ChildInfo)>> {
+    if names.len() > query::MAX_CHILD_COUNTS {
+        return Err(Error::field("child_counts", format!("at most {} table fields are counted in one list", query::MAX_CHILD_COUNTS)));
+    }
+    let mut out: Vec<(String, ferrum_meta::ChildInfo)> = Vec::new();
+    for name in names {
+        let Some(child) = ent.field(name).filter(|f| f.ftype == FieldType::Table).and_then(|_| ent.children.get(name)) else {
+            return Err(Error::field(name, "not a table field of this record"));
+        };
+        let hidden_by_rule = ctx.perms.hidden(&ent.def.name).is_some_and(|h| h.contains(name))
+            || ctx.perms.entities.get(&ent.def.name).is_some_and(|e| !ctx.perms.admin && e.read_rules.iter().any(|r| r.hide.contains(name)));
+        let lines_hidden = !ctx.perms.admin
+            && (ctx.perms.write_hidden(&child.entity).is_some()
+                || ctx.perms.entities.get(&ent.def.name).is_some_and(|e| e.read_rules.iter().any(|r| r.line_hide.contains_key(&child.entity))));
+        if !query::readable(ctx, ent, name) || hidden_by_rule || lines_hidden {
+            return Err(Error::field(name, "you cannot read this field"));
+        }
+        if !out.iter().any(|(n, _)| n == name) {
+            out.push((name.clone(), child.clone()));
+        }
+    }
+    Ok(out)
+}
+
 pub fn copy_for_new(ent: &EffEntity, schema: &ferrum_meta::Schema, src: &Doc) -> Doc {
     let mut out = Doc::new();
     for f in &ent.def.fields {

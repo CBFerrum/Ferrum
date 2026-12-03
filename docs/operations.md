@@ -100,6 +100,7 @@ start; a secret, or a setting read from the environment by someone else, lives i
 | `ui_dir` | `FERRUM_UI_DIR` | text |  | installation, next start | Interfaces registered at start-up from a directory with one directory of built files per app id (`<dir>/<app>/index.html`), for apps whose crate carries none: an interface compiled into an app's crate is the one served, and a copy of it here is skipped with a warning. The image sets it to `/app/ui`, which holds the shell's and Studio's (built from Ferrum-Frontend at the commit the Dockerfile pins); point it elsewhere to run others. |
 | `ui_source` | `FERRUM_UI_SOURCE` | text |  | installation, next start | Development: a server listing built interfaces (`index.json`, as Ferrum-Frontend's `npm run build:apps` writes `dist-apps/`), fetched at start-up and every ten minutes, files checked against their digests. |
 | `connection_hosts` | `FERRUM_CONNECTION_HOSTS` | text |  | installation, at once | Hosts a connection may reach on a private address or over plain http, comma-separated: a service inside your own network. Others are https on public addresses only. |
+| `helpers` | `FERRUM_HELPERS` | int | `2` | installation, next start | How many file helpers (apps' parsers of untrusted files) run at once on a replica (default 2), so that parsing never takes the processor from requests. Helpers run only inside the operator's sandbox (see *File helpers*). |
 | `connection_upload_mb` | `FERRUM_CONNECTION_UPLOAD_MB` | int | `25` | installation, at once | The most a connection's call sends of stored files in one request, and the largest file it sends in chunks, in MiB (default 25). Raise it for services that take larger media in one request (Telegram 50); a description's file part may declare up to it, never past it ([BD-71](builder/decisions.md#bd-71-the-servers-upload-ceiling-and-a-file-parts-own)). |
 | `sso_allow_private` | `FERRUM_SSO_ALLOW_PRIVATE` | bool | `false` | installation, next start | `true` lets single sign-on reach an identity provider on a private address or over plain http (one inside your own network, such as an in-cluster Keycloak); default `false`. |
 | `push_services` | `FERRUM_PUSH_SERVICES` | text |  | installation, at once | The push services notifications go to, comma-separated: hosts (their subdomains too, over https) or exact origins. Empty: the browsers' own, Chrome's and Edge's (`fcm.googleapis.com`), Firefox's (`push.services.mozilla.com`), Safari's (`push.apple.com`) and Windows' (`notify.windows.com`); see [Notifications on devices](#notifications-on-devices-web-push). |
@@ -765,6 +766,11 @@ the operators' install from one has not run on a cluster without internet.
   sync's lock the same five minutes. A release that adds an index to every entity makes the first start after it take
   a while on large tables. What cannot be built that way, an exclusion constraint added to an existing table, holds the
   table while it checks the rows.
+* **A package's new dependency is installed where the package is.** When a release's package depends on one it did
+  not (Commerce on Payments), the first server of that release to start (the one that migrates) installs it into every
+  active workspace that has the package and is not moving, as a fresh install would (roles, rules, seed data; edits
+  to roles kept), each audited `Package:install` "dependency of <package>" (BD-98). A workspace naming a package this
+  build does not have is skipped with a warning naming both; the start goes on.
 * **Approvals by administrators wait a week after the upgrade that brings them.** An approval step whose approvers are
   "the workspace's administrators" counts only people who have been administrators for seven days
   ([BD-83](builder/decisions.md#bd-83-who-is-acting-the-calling-app-how-each-context-was-made-approvals-at-screens)).
@@ -1518,7 +1524,9 @@ read: saving one is refused, saying why.
   its record deleted, a connection or channel deleted, a sign-in disconnected), and otherwise in the hourly upkeep (a
   decided approval's parameters, a disconnected connector's credentials, rows the database removed with others).
 - **Changing a connection's hosts asks for its secrets again**: they were given for the hosts its description reached
-  then, and are not sent anywhere else. A later change of one secret (an administrator's, or the platform's own: a
+  then (its base, the hosts it adds, and a sign-in provider's token, registration and revocation addresses), and are
+  not sent anywhere else. **Upgrading to this release**: OAuth connections' secrets were kept for the base and its
+  hosts alone, so they ask for them once (give them again, or connect again where the platform registered the client). A later change of one secret (an administrator's, or the platform's own: a
   registered client, a DPoP key) keeps only the secrets given for the new hosts; the others are given again. A save
   that keeps the hosts keeps the secrets, and its audit entry names each operation that changed by a digest of it.
 - **A connection an app owns (`exclusive`) is its app's alone**: only that app's own operations save, delete, give
@@ -1842,8 +1850,61 @@ to the bucket. What it finds is refused, is not stored, and goes on the audit tr
 | The scanner is down | Uploads fail with `503` until it is back: an outage must not be a way in. A direct upload, or one in parts, can be completed again; its bytes wait. |
 | A file past its limit | Stored, marked `unscanned`, and logged. `FERRUM_CLAMAV_MAX_MB` (default 25) must match ClamAV's `StreamMaxLength`: raise both to `FERRUM_DIRECT_UPLOAD_MAX_BYTES` if every file must be scanned. Set above the scanner's real limit, a file between the two fails as if the scanner were down. |
 
-`file_object.scan_status` says which files were scanned. Files stored before a scanner was configured
-stay `unscanned`, and signatures added later do not reach files already stored.
+`file_object.scan_status` says which files were scanned (`scanned_at`, and `scan_signatures`: ClamAV's daily
+signature version). **Rescans** (hourly, one job per workspace with work, at most 500 files or 2 GiB a run): files stored
+unscanned under the scanner's limit (before a scanner was set, or before its limit was raised), then files of the last
+seven days against each new signature version, once. A scanner that is down makes the rescan wait, costing nothing.
+What a rescan finds is **held back** (`infected`): refused on every read (downloads, sites, pulls, copies, mail
+attachments, print images, the workspace's export, which lists it under `files_left_out`), audited `malware_found`,
+announced as the event `ferrum.file.quarantined`, and told to every administrator. Someone who may read its record is
+told it is held back (403 `quarantined`); anyone else finds nothing. An administrator lists them
+(`GET /api/admin/files/quarantined`) and deletes one, or releases a false positive with a reason
+(`POST /api/admin/files/{id}/release`, audited `malware_released`; a released file is not rescanned). The doctor counts
+both. An upload the scanner refuses answers 422 `malware_found`. Files the platform makes itself are stored `unscanned`:
+generated documents are then rescanned as any backlog is; a workspace's export is not rescanned.
+
+Known limits of holding a file back: a copy already out of the server's hands stays readable where it went (a public
+file or a brand file a browser or CDN cached: they are sent `public, max-age=300`, so for at most five minutes; an
+export made before the hold; a direct link for at most its few minutes). The administrators' notice says so: copies
+exported or cached before the moment of the scan may still hold the file. A file an app derives from a stored one
+(`Kernel::keep_file_from` with the source file's id) takes that file's scan state, read by the platform; one it keeps
+from scratch is scanned and stored from one open file, and refused if its bytes changed in between. An administrator
+deletes an app's own kind of file the scanner holds back (`DELETE /api/files/{id}`, audited `File:delete` with
+`{"infected": true}`); one not held back stays its app's.
+
+## File helpers (untrusted parsers)
+
+An app may parse files people send (a PDF's text, an Office file's text, a picture's details) in a **helper**: the
+server's own program started again as `<program> __helper <name>`. A parser bug in such a file is code run on the
+server, so the platform runs helpers **only inside a sandbox the operator gives it**, and refuses every helper call
+without one ("file helpers are not configured on this installation"). Apps then do without: no preview, no extracted
+text, the file itself still stored and scanned.
+
+The sandbox is the first line of `/run/ferrum/helper-sandbox` (a mounted file, never a setting in the database:
+whoever writes it runs a program). The server opens it once, never through a symlink (on Kubernetes, mount it by
+`subPath`), and refuses to start unless the file and its directory belong to root or the server's user and no one else
+may write either. It is
+split on spaces, with no quoting; `{dir}` stands for the helper's private working directory and `{program}` for the
+server's program; the helper's command is appended. The server reads it at start.
+
+| The platform enforces by itself | Only the sandbox can enforce |
+|---|---|
+| A fixed command (no name, type or field of a request reaches it); an empty environment; stdin, stdout and stderr only | That the helper does not read the server's files, the vault's key files or `/proc/<server>/environ` (it runs as the server's user) |
+| A private, empty working directory (mode 0700) removed with all it holds afterwards | No network |
+| Its own process group, killed whole at the wall time, at the output cap, when it ends, and when the caller stops waiting (a client that disconnects) | A process that leaves the group (`setsid`) or outlives it: use a PID namespace and die-with-parent |
+| CPU time, open files (16), no core dumps, a file size of 0 (a file cannot grow; it can still be truncated, renamed or deleted where the user may); memory on Linux only (macOS ignores it); no-new-privileges on Linux | Which system calls it may make (seccomp, Landlock) |
+| `FERRUM_HELPERS` (default 2) at once per replica; its output capped by the caller | |
+
+Example, Linux with bubblewrap (unprivileged user namespaces; the helper runs under no-new-privileges, so a setuid
+`bwrap` will not start):
+
+```
+bwrap --unshare-all --die-with-parent --new-session --clearenv --ro-bind /usr /usr --ro-bind-try /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind {program} {program} --bind {dir} {dir} --chdir {dir} --dev /dev --proc /proc
+```
+
+nsjail works the same way (`nsjail --config /etc/ferrum/helper.cfg --`). On macOS, for development only:
+`sandbox-exec -f /etc/ferrum/helper.sb` with a profile that denies the network and file reads outside `{program}` and
+the system libraries. Check the sandbox with a file the app parses before relying on it: the platform does not test it.
 
 ## Checking a deployment
 

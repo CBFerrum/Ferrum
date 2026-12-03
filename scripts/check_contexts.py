@@ -8,7 +8,10 @@ place makes a person at a screen.
 Findings, each failing the check:
 - `Made::Screen` named outside `crates/kernel/src/auth.rs` (`Kernel::request_ctx_as`) and the type's own file;
 - `is_system = true` or `is_system: true` with no `made` within four lines either side: code that elevates a context
-  must say it is the system's now (`Ctx::elevated` does both).
+  must say it is the system's now (`Ctx::elevated` does both);
+- in an app's code (anything outside this repository), `Trace {`, `Trace::default()` or a plain `tokio::spawn(`: a trace
+  the platform did not make, or a task that leaves the request's mark behind (A11 2.14.1, T8). `Trace::spawn` and
+  `Trace::at_priority` keep it.
 Tests, examples and build artefacts are not read (secret_paths.sources and code_lines).
 """
 import re
@@ -21,6 +24,8 @@ import secret_paths  # noqa: E402
 SCREEN = re.compile(r"\bMade::Screen\b")
 SYSTEM = re.compile(r"\bis_system\s*(=|:)\s*true\b")
 SCREEN_MAKERS = {"crates/kernel/src/auth.rs", "crates/kernel/src/ctx.rs"}
+TRACE = re.compile(r"\bTrace\s*\{|\bTrace::default\(\)|\btokio::spawn\(")
+PLATFORM = Path(__file__).resolve().parent.parent
 
 
 def findings(root: Path, name: str) -> list:
@@ -36,6 +41,8 @@ def findings(root: Path, name: str) -> list:
                 out.append(f"{place}:{n}: only Kernel::request_ctx_as makes a person at a screen")
             if SYSTEM.search(code) and not any("made" in lines.get(m, "") for m in range(n - 4, n + 5)):
                 out.append(f"{place}:{n}: is_system set without made (use Ctx::elevated, or set made = Made::System)")
+            if TRACE.search(code) and not root.resolve().is_relative_to(PLATFORM):
+                out.append(f"{place}:{n}: an app builds no trace and spawns no plain task (use Trace::spawn; the request's mark stays)")
     return out
 
 

@@ -103,6 +103,10 @@ impl ferrum_kernel::files::FileStore for StorageFiles {
     async fn delete(&self, key: &str) -> Result<()> {
         self.0.delete(std::path::Path::new(key)).await.map_err(|e| Error::Unavailable(format!("storage: {e}")))
     }
+    async fn copy(&self, from: &str, to: &str) -> Result<()> {
+        // On the store's side: the bytes never pass through the server.
+        self.1.op.copy(from, to).await.map_err(|e| Error::Unavailable(format!("storage: {e}")))
+    }
     async fn writer(&self, key: &str) -> Result<Box<dyn ferrum_kernel::files::ObjectWriter + '_>> {
         // In parts of the store's own size, as uploads in parts are joined (crate::objects).
         let w = self.1.op.writer_with(key).chunk(crate::objects::PART_BYTES as usize).await.map_err(|e| Error::Unavailable(format!("storage: {e}")))?;

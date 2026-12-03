@@ -39,7 +39,8 @@ recorded (below). There is no exactly-once, and nothing should assume it.
 
 **What one event goes through, in order:** webhook deliveries are queued for the subscribed webhooks
 (an audit event only for those that name its topic, never for `*`; an app's webhook gets which record,
-never `doc` or `was`), followers are told (first attempt only), automations run, then each registered
+never `doc` or `was`; a person's webhook keeps which record alone and is sent the record as its owner reads it when
+it goes, docs/api.md "Webhooks a person owns"), followers are told (first attempt only), automations run, then each registered
 event sink is called, in registration order (plugin subscriptions are one): an app's sinks only in the
 workspaces that installed one of its packages, as its document hooks run. Each automation and each sink
 has its own outcome: one that fails does not stop the others, and the event is tried again for what failed
@@ -79,6 +80,9 @@ bulk priority can follow its `updated`); a retry goes behind later events; two r
 workspace's events at once; and during an upgrade or after a rollback, an event written by a newer build can be
 delivered after later events of the same workspace (an older server leaves it for a newer one, docs/operations.md).
 Anything that depends on order compares `source_version`.
+A finished or stopped event keeps no lease in the future (N11): offered again, it is taken by the next dispatch. A test
+re-delivers a sent event with `ferrum_testkit::Workspace::offer_again(event_id)`, never raw SQL on `outbox`; a
+scenario that times out says of a waiting row whether it is "leased until" a moment or failed.
 
 **Fairness.** A batch gives each workspace with work at most 10 events, of 50, and handles each workspace's
 share on its own, side by side. The next batch does not wait for the slowest share: it is claimed while shares are

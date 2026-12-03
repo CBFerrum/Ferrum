@@ -572,7 +572,8 @@ impl Kernel {
                 out.extend(entity_capabilities(self, ctx, ent));
             }
         }
-        let mut out: Vec<Capability> = out.into_iter().filter(|c| allowed(ctx, c)).filter_map(|c| c.sealed().ok()).collect();
+        let mut out: Vec<Capability> =
+            out.into_iter().filter(|c| allowed(ctx, c) && crate::api::admits(self, ctx, &c.id).is_ok()).filter_map(|c| c.sealed().ok()).collect();
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
     }
@@ -619,6 +620,9 @@ impl Kernel {
 
     /// One capability for a run acting as its solution's own account (`granted`, see [`allowed_as`]).
     pub(crate) fn capability_as(&self, ctx: &Ctx, id: &str, granted: bool) -> Result<Capability> {
+        // From the id alone, before anything is built (A11 2.14.2, R9): the switch, the key's narrowing, the audience,
+        // the floor and the sunset; the app's own work, by what the request reaches.
+        crate::api::admits(self, ctx, id)?;
         let candidates = if id.starts_with("ferrum.") {
             platform_capabilities()
         } else {
@@ -637,28 +641,25 @@ impl Kernel {
     /// The events processes can start on or wait for: each readable entity's own, and those packages
     /// declare. `topic` is what the outbox carries.
     pub fn events(&self, ctx: &Ctx) -> Vec<Value> {
+        let mut out: Vec<Value> = crate::webhooks::record_events(ctx)
+            .into_iter()
+            .map(|e| {
+                json!({
+                    "id": format!("{}.{}.{}", e.package, snake(&e.entity), e.kind),
+                    "topic": format!("{}.{}", e.entity, e.kind),
+                    "entity": e.entity,
+                    "label": format!("{} {}", e.label, e.kind),
+                })
+            })
+            .collect();
+        out.extend(self.package_events(ctx));
+        out.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        out
+    }
+
+    /// The events the workspace's packages declare that the caller may hear of (one about an entity it may read).
+    pub fn package_events(&self, ctx: &Ctx) -> Vec<Value> {
         let mut out = vec![];
-        for ent in ctx.schema.entities.values() {
-            if ent.def.kind == EntityKind::Child || ctx.perms.access(&ent.def.name, Action::Read) == Access::None {
-                continue;
-            }
-            // `opened`: a signed link to the record first acted on by its visitor (BD-38), any entity's.
-            let mut kinds = vec!["created", "updated", "deleted", "opened"];
-            if ent.def.submittable {
-                kinds.extend(["submitted", "cancelled"]);
-            }
-            if ent.workflow.is_some() {
-                kinds.push("transitioned");
-            }
-            for kind in kinds {
-                out.push(json!({
-                    "id": format!("{}.{}.{kind}", ent.package, snake(&ent.def.name)),
-                    "topic": format!("{}.{kind}", ent.def.name),
-                    "entity": ent.def.name,
-                    "label": format!("{} {kind}", ent.def.label),
-                }));
-            }
-        }
         for name in &ctx.schema.packages {
             let Some(p) = self.registry.catalog().package(name).cloned() else { continue };
             for ev in &p.manifest.events {
@@ -696,7 +697,7 @@ impl Kernel {
         // runs itself.
         let run = cap.effect.changes().then(crate::agent::claim_run).flatten();
         let run = &run;
-        with_retry(|| async {
+        let out = with_retry(|| async {
             let mut tx = self.db.tenant_tx(ctx.tenant).await?;
             if let Some(run) = run {
                 crate::agent::open_run(&mut tx, run).await?;
@@ -705,11 +706,13 @@ impl Kernel {
                 // A read promises not to write; the database holds it to that.
                 sqlx::query("set transaction read only").execute(&mut *tx).await?;
             }
-            let out = self.invoke_tx_as(ctx, &mut tx, &inv, granted).await?;
+            let out = self.invoke_tx_inner(ctx, &mut tx, &inv, granted).await?;
             tx.commit().await?;
             Ok(out)
         })
-        .await
+        .await?;
+        // An outside answer is asked once the transaction is gone: no connection is held while the service answers (N3).
+        self.answered_outside(ctx, &cap.operation, cap.entity.as_deref(), out).await
     }
 
     /// Runs a capability in the caller's transaction, with its receipt.
@@ -721,7 +724,32 @@ impl Kernel {
         refuse_agent_outside_gate(ctx)?;
         reserved_key(inv)?;
         let cap = self.capability_as(ctx, &inv.capability, granted)?;
+        let (operation, entity) = (cap.operation.clone(), cap.entity.clone());
+        let done = self.run_capability(ctx, tx, cap, inv, None).await?;
+        // In a caller's transaction an outside answer is asked in place (N3).
+        self.answered_outside(ctx, &operation, entity.as_deref(), done).await
+    }
+
+    /// [`Kernel::invoke_tx_as`] without the outside answer: [`Kernel::invoke_as`] asks for it after its transaction.
+    async fn invoke_tx_inner(&self, ctx: &Ctx, tx: &mut Tx, inv: &Invocation, granted: bool) -> Result<Receipt> {
+        let cap = self.capability_as(ctx, &inv.capability, granted)?;
         self.run_capability(ctx, tx, cap, inv, None).await
+    }
+
+    /// `receipt` with its result answered by the service outside (N3) when `operation` is an action declared `outside`:
+    /// the first hook of the entity that answers `answer_outside` with what the read prepared. Any other: as it is.
+    async fn answered_outside(&self, ctx: &Ctx, operation: &Operation, entity: Option<&str>, mut receipt: Receipt) -> Result<Receipt> {
+        let (Operation::Action(name), Some(entity)) = (operation, entity) else { return Ok(receipt) };
+        if !crate::receipt::action_def(ctx, entity, name).is_some_and(|a| a.outside) {
+            return Ok(receipt);
+        }
+        for h in self.hooks.for_tenant(entity, &ctx.schema.packages) {
+            if let Some(v) = h.answer_outside(self, ctx, name, &receipt.result).await? {
+                receipt.result = v;
+                return Ok(receipt);
+            }
+        }
+        Err(Error::NotFound(format!("handler for the outside answer of {name}")))
     }
 
     /// App `handle`'s call of another app's operation, for `ctx`'s person, in the caller's transaction `tx`
@@ -737,7 +765,7 @@ impl Kernel {
         refuse_agent_outside_gate(ctx)?;
         reserved_key(inv)?;
         let catalog = self.registry.catalog();
-        let ranges: Vec<&str> = ctx
+        let uses: Vec<&ferrum_meta::UseDef> = ctx
             .schema
             .packages
             .iter()
@@ -745,14 +773,20 @@ impl Kernel {
             .filter_map(|p| catalog.package(p))
             .flat_map(|p| &p.manifest.uses)
             .filter(|u| u.capability == inv.capability)
-            .map(|u| u.version.as_str())
             .collect();
+        let ranges: Vec<&str> = uses.iter().map(|u| u.version.as_str()).collect();
         if ranges.is_empty() {
             return Err(refused(Code::PermissionDenied, format!("{app} does not use {} here: none of its packages installed declares it", inv.capability)));
         }
         // The calling app, named on the context its operation runs with (BD-83); effects inside it name none.
         let system = Ctx { app: Some(app.to_string()), ..crate::actions::system(ctx) };
-        let cap = self.capability_as(&system, &inv.capability, false)?;
+        let cap = match self.capability_as(&system, &inv.capability, false) {
+            // An optional use of an app not installed here: the caller reads this as "absent" (nothing was written).
+            Err(Error::Refused { code, .. }) if code == Code::CapabilityUnavailable.as_str() && uses.iter().any(|u| u.optional) => {
+                return Err(refused(Code::CapabilityUnavailable, format!("{} is not installed here", inv.capability)));
+            }
+            found => found?,
+        };
         let installed = semver::Version::parse(&cap.version).ok();
         let within = |range: &&str| semver::VersionReq::parse(range).is_ok_and(|r| installed.as_ref().is_some_and(|v| r.matches(v)));
         if !ranges.iter().any(within) {
@@ -765,13 +799,32 @@ impl Kernel {
         // A refusal takes back all the call wrote, its receipt too, and nothing the caller wrote before it: a caller that
         // carries on commits none of it. Savepoints nest, so a call made inside another's operation is undone alone.
         sqlx::query("savepoint app_call").execute(&mut **tx).await?;
-        // A query answers as the caller (the person, a records key, an agent): it never reads past their reach. What
-        // changes something runs as the system for the person, as approved at install.
-        let runner = if cap.effect.changes() { &system } else { ctx };
+        // A query answers as the caller (the person, a records key, an agent): it never reads past their reach, except
+        // the one action query the app declared and was granted, which the use itself grants (N2): the app's handler
+        // bounds its answer to its contract. A record's `list` or `get` stays the person's. What changes something runs
+        // as the system for the person, as approved at install.
+        let asking = match (&cap.operation, cap.effect.changes()) {
+            (Operation::Action(name), false) => Some(Ctx {
+                app: Some(app.to_string()),
+                perms: std::sync::Arc::new(ctx.perms.granting_action(cap.entity.as_deref().unwrap_or_default(), name)),
+                ..ctx.clone()
+            }),
+            (_, false) => Some(Ctx { app: Some(app.to_string()), ..ctx.clone() }),
+            _ => None,
+        };
+        // An outside caller's query runs as the system (A11 2.14.2, API-3b): the handler's read is the app's, held by
+        // `api::reach` to what the caller holds, and reaches them only through the calling operation's pruned `returns`.
+        let outside = crate::db::Trace::call().is_some_and(|c| c.audience != crate::api::Audience::Staff);
+        let runner = match (&asking, outside) {
+            (Some(a), false) => a,
+            _ => &system,
+        };
+        let (operation, entity) = (cap.operation.clone(), cap.entity.clone());
         let done = match self.run_capability(runner, tx, cap, &Invocation { effect_key: key, ..inv.clone() }, Some(app)).await {
             Ok(done) if done.result.get("_approval").is_some() => {
                 Err(refused(Code::PermissionDenied, format!("{} waits for an approval here, and a call from {app} does it or fails", done.capability)))
             }
+            Ok(done) => self.answered_outside(runner, &operation, entity.as_deref(), done).await,
             done => done,
         };
         // Rolled back to, a savepoint stays: released as well, so that a refusal of the call around this one rolls back

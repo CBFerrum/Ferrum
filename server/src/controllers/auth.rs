@@ -8,6 +8,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Form, Json};
 use ferrum_kernel::auth::{Session, SignIn};
+use ferrum_kernel::guard::{Submission, Verdict};
 use ferrum_kernel::identity::DIRECTORY;
 use ferrum_kernel::portal_signup::SignupRequest;
 use ferrum_kernel::shell::StepUp;
@@ -252,6 +253,62 @@ async fn login_second_factor(State(app): State<AppContext>, headers: HeaderMap, 
 struct SendCodeReq {
     tenant: String,
     email: String,
+    /// The page's solved challenge (`GET /api/auth/guard`): needed only after five wrong codes for the address within
+    /// the hour (A11 D10), when no code is mailed without it.
+    #[serde(default)]
+    guard: Option<GuardAnswer>,
+}
+
+/// A public write's answer to its page's challenge (ferrum_kernel::guard): the token, the proof of work's nonce, and
+/// the honeypot field a person never sees.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct GuardAnswer {
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    nonce: String,
+    #[serde(default)]
+    website: Option<String>,
+}
+
+/// The scopes a sign-in page asks a challenge for.
+const GUARDED: [&str; 2] = ["portal.sign_up", "portal.code"];
+
+#[derive(Deserialize)]
+struct GuardQuery {
+    tenant: String,
+    scope: String,
+}
+
+/// `GET /api/auth/guard?tenant=<workspace>&scope=portal.sign_up|portal.code`: a challenge for the sign-in page's public
+/// write, which `/_shell/v1/guard.js` solves while the person types.
+async fn guard_challenge(State(app): State<AppContext>, headers: HeaderMap, Query(q): Query<GuardQuery>) -> ApiResult<Response> {
+    let st = app_state(&app)?;
+    st.login_limiter.check_from(&headers, &crate::extract::named_workspace(&st.kernel, &q.tenant).await).await?;
+    if !GUARDED.contains(&q.scope.as_str()) {
+        return Err(ApiError(Error::field("scope", "portal.sign_up or portal.code")));
+    }
+    let tenant = guarded_workspace(&st.kernel, &q.tenant).await?;
+    Ok(Json(st.kernel.guard_challenge(tenant, &q.scope).await?).into_response())
+}
+
+/// The workspace a guarded sign-in route names.
+async fn guarded_workspace(k: &Kernel, slug: &str) -> ApiResult<Uuid> {
+    let slug = slug.trim().to_ascii_lowercase();
+    if slug.is_empty() || slug.len() > 63 || slug == DIRECTORY {
+        return Err(ApiError(Error::field("tenant", "names no workspace")));
+    }
+    Ok(k.tenant_by_slug(&slug).await.map(|(id, _)| id).map_err(|_| Error::NotFound("workspace".into()))?)
+}
+
+/// Checks `answer` for a public write in `scope` that will message `address`: whether it is a person's (`Pass`) or the
+/// honeypot was filled (`Spam`: the caller answers as if it had done the write, and does nothing).
+async fn guarded(k: &Kernel, headers: &HeaderMap, slug: &str, scope: &str, answer: &GuardAnswer, address: &str) -> ApiResult<Verdict> {
+    let tenant = guarded_workspace(k, slug).await?;
+    let ip = client_ip(headers);
+    let s = Submission { token: &answer.token, nonce: &answer.nonce, honeypot: answer.website.as_deref(), client_ip: &ip, address: Some(address) };
+    Ok(k.guard_check(tenant, scope, &s).await?)
 }
 
 /// The least an answer to "email me a code" takes, so how long it takes says nothing about the
@@ -267,7 +324,17 @@ async fn send_code(State(app): State<AppContext>, headers: HeaderMap, Json(req):
         return Err(ApiError(Error::field("tenant", "names no workspace")));
     }
     let until = tokio::time::Instant::now() + CODE_ANSWER;
-    let sent = st.kernel.send_sign_in_code(&req.tenant, &req.email).await;
+    let sent = async {
+        let solved = match &req.guard {
+            Some(g) => match guarded(&st.kernel, &headers, &req.tenant, "portal.code", g, &req.email).await? {
+                Verdict::Pass => true,
+                Verdict::Spam => return Ok(()),
+            },
+            None => false,
+        };
+        Ok::<_, ApiError>(st.kernel.send_sign_in_code_guarded(&req.tenant, &req.email, solved).await?)
+    }
+    .await;
     tokio::time::sleep_until(until).await;
     sent?;
     Ok(Json(json!({"sent": true})).into_response())
@@ -287,8 +354,28 @@ pub async fn sign_up_with_code(k: &Kernel, req: &SignupRequest, network: &str) -
     Ok(json!({"sent": true}))
 }
 
-async fn sign_up(State(app): State<AppContext>, headers: HeaderMap, Json(req): Json<SignupRequest>) -> ApiResult<Response> {
+/// What `POST /api/auth/code/sign-up` takes: [`SignupRequest`]'s fields and the page's solved challenge (S4-P5),
+/// which it needs.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignUpBody {
+    tenant: String,
+    role: String,
+    name: String,
+    email: String,
+    #[serde(default)]
+    passes: Map<String, Value>,
+    #[serde(default)]
+    guard: Option<GuardAnswer>,
+}
+
+async fn sign_up(State(app): State<AppContext>, headers: HeaderMap, Json(body): Json<SignUpBody>) -> ApiResult<Response> {
     let st = app_state(&app)?;
+    let req = SignupRequest { tenant: body.tenant, role: body.role, name: body.name, email: body.email, passes: body.passes };
+    let answer = body.guard.ok_or_else(|| ApiError(Error::field("guard", "the page's challenge is not solved: reload it and try again")))?;
+    if guarded(&st.kernel, &headers, &req.tenant, "portal.sign_up", &answer, &req.email).await? == Verdict::Spam {
+        return Ok(Json(json!({"sent": true})).into_response());
+    }
     Ok(Json(sign_up_with_code(&st.kernel, &req, &crate::extract::client_net(&headers)).await?).into_response())
 }
 
@@ -640,6 +727,55 @@ async fn logout_all(Auth(ctx): Auth, State(app): State<AppContext>) -> ApiResult
 /// the page sends the browser there, which signs the person out at the provider too and comes back
 /// to this host's sign-in page. Not where the zone admits no staff, where its addresses are not
 /// served.
+/// Whether an OAuth client is a first-party client the operator registered (`app:{name}`, the native shell's), not an
+/// app's own page (`app:{app}:{workspace}`, shape D) nor anyone's third-party client.
+fn first_party_client(client_id: &str) -> bool {
+    client_id.strip_prefix("app:").is_some_and(|name| !name.is_empty() && !name.contains(':'))
+}
+
+/// `POST /api/auth/native/session` (S13 P2): the native shell's OAuth access token of the first-party client becomes a
+/// browser session on the workspace's host: the session cookie is set (`{"home": "/", "session"}`), recorded as a
+/// sign-in `native`, listed with the person's sessions and revocable there. Refused (403): a cookie, an API key (a
+/// support key too), an app token, an agent's token, another client's token, a host in its leaving period; staff where
+/// the zone admits none are answered as a bad token; the login limiter slows repeats (429).
+async fn native_session(State(app): State<AppContext>, headers: HeaderMap) -> ApiResult<Response> {
+    let st = app_state(&app)?;
+    st.login_limiter.check_from(&headers, "native-session").await?;
+    let refused = || ApiError(Error::Forbidden("only the native app's own sign-in opens a browser session here".into()));
+    let token = crate::extract::bearer(&headers).ok_or_else(refused)?;
+    if token.starts_with("fk_") {
+        return Err(refused());
+    }
+    let bad = || ApiError(Error::Unauthorized("session expired or invalid; please sign in again".into()));
+    let data = st.sessions.validate(&token).await.ok_or_else(bad)?;
+    let claims = &data.claims;
+    let first_party = claims.get("client_id").and_then(Value::as_str).is_some_and(first_party_client);
+    let narrowed = ["agent", "app", "sid", "bsid", "mfa", "records"].iter().any(|k| claims.contains_key(*k));
+    if !first_party || narrowed || claims.get("setup_2fa").and_then(Value::as_bool).unwrap_or(false) {
+        return Err(refused());
+    }
+    if st.shell.leaving(&headers).await?.is_some() {
+        return Err(refused());
+    }
+    let user: Uuid = data.pid.parse().map_err(|_| bad())?;
+    let tenant: Uuid = claims.get("tenant").and_then(Value::as_str).and_then(|s| s.parse().ok()).ok_or_else(bad)?;
+    let token_version = claims.get("tv").and_then(Value::as_i64).unwrap_or(-1) as i32;
+    st.shell.check_host(&headers, tenant).await?;
+    // The token's person as of now: a token minted before a password change or a sign-out everywhere opens nothing.
+    st.kernel.load_ctx(tenant, user, Some(token_version), crate::extract::request_id(&headers)).await.map_err(|_| bad())?;
+    let Ok(entry) = crate::zone::sign_in(&st, &headers, tenant, user).await else { return Err(bad()) };
+    let s = Session { tenant, user, token_version };
+    let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let ttl = st.shell.session_ttl();
+    st.kernel.record_sign_in(tenant, user, "signed_in", "native", &crate::zone::arrival(&st, &headers).await).await?;
+    let sid = st.kernel.open_session_proved(&s, ttl, ua, &client_ip(&headers), None, entry.name(), None, &["oauth"]).await?;
+    let mut res = Json(json!({"home": "/", "session": sid})).into_response();
+    let h = res.headers_mut();
+    h.append(header::SET_COOKIE, crate::shell::set_cookie(st.shell.secure, &device_token(&st, &s, ttl.as_secs(), "sid", sid)?, ttl));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(res)
+}
+
 async fn logout(State(app): State<AppContext>, method: axum::http::Method, headers: HeaderMap) -> ApiResult<Response> {
     let st = app_state(&app)?;
     let mut next = None;
@@ -1340,6 +1476,7 @@ pub fn routes() -> Routes {
         .add("/code", post(send_code))
         .add("/code/sign-in", post(sign_in_with_code))
         .add("/code/sign-up", post(sign_up))
+        .add("/guard", get(guard_challenge))
         .add("/sso", get(sso_options))
         .add("/sso/start", post(sso_start))
         .add("/sso/finish", post(sso_finish))
@@ -1356,6 +1493,7 @@ pub fn routes() -> Routes {
         .add("/2fa/recovery-codes", post(two_factor_recovery_codes))
         .add("/logout_all", post(logout_all))
         .add("/logout", post(logout))
+        .add("/native/session", post(native_session))
         .add("/token", post(page_token))
         .add("/sessions", get(sessions))
         .add("/sessions/{id}", delete(revoke_session))

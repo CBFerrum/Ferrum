@@ -3390,6 +3390,7 @@ dependencies = [
  "hickory-resolver",
  "hmac 0.12.1",
  "jsonwebtoken",
+ "libc",
  "minijinja",
  "qrcode",
  "rand 0.9.5",

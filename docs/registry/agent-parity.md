@@ -291,6 +291,7 @@ Doors outside the kernel allowed: 310
 | `server/src/controllers/admin.rs` | POST | `/api/admin/backfills/{package}/{name}/rerun` | `rerun_backfill` | administration |
 | `server/src/controllers/admin.rs` | POST | `/api/admin/close` | `close_workspace` | administration |
 | `server/src/controllers/admin.rs` | POST | `/api/admin/events/{id}/replay` | `replay_event` | administration |
+| `server/src/controllers/admin.rs` | POST | `/api/admin/files/{id}/release` | `release_file` | administration |
 | `server/src/controllers/admin.rs` | POST | `/api/admin/legal-holds` | `place_legal_hold` | administration |
 | `server/src/controllers/admin.rs` | POST | `/api/admin/legal-holds/{id}/release` | `release_legal_hold` | administration |
 | `server/src/controllers/admin.rs` | POST | `/api/admin/pack/install` | `post_pack_install` | administration |
@@ -390,6 +391,8 @@ Doors outside the kernel allowed: 310
 | `server/src/controllers/auth.rs` | POST | `/api/auth/step-up/provider` | `step_up_provider` | identity |
 | `server/src/controllers/auth.rs` | POST | `/api/auth/step-up/provider/finish` | `step_up_provider_finish` | identity |
 | `server/src/controllers/auth.rs` | POST | `/api/auth/token` | `page_token` | identity |
+| `server/src/controllers/callbacks.rs` | POST | `/api/callbacks/{package}/{name}` | `callback` | protocol: an outside service's installation-wide callback |
+| `server/src/controllers/capabilities.rs` | POST | `/api/capabilities/{id}/invoke` | `invoke` | operation: invoke_capability |
 | `server/src/controllers/collab.rs` | DELETE | `/api/comments/{id}` | `delete_comment` | collaboration |
 | `server/src/controllers/collab.rs` | DELETE | `/api/files/{id}` | `delete_file` | collaboration |
 | `server/src/controllers/collab.rs` | PATCH | `/api/comments/{id}` | `edit_comment` | collaboration |
@@ -519,6 +522,9 @@ Doors outside the kernel allowed: 310
 | `server/src/controllers/system.rs` | POST | `/api/files/uploads/{id}/complete` | `complete_upload` | debt |
 | `server/src/controllers/system.rs` | POST | `/api/tenants` | `create_tenant` | administration |
 | `server/src/controllers/system.rs` | PUT | `/api/files/uploads/{id}/parts/{offset}` | `upload_part` | debt |
+| `server/src/controllers/webhooks.rs` | DELETE | `/api/webhooks/{id}` | `remove` | administration |
+| `server/src/controllers/webhooks.rs` | POST | `/api/webhooks` | `create` | administration |
+| `server/src/controllers/webhooks.rs` | POST | `/api/webhooks/{id}/deliveries/{delivery}/replay` | `replay` | administration |
 | `server/src/controllers/work.rs` | DELETE | `/api/away` | `clear_away` | collaboration |
 | `server/src/controllers/work.rs` | POST | `/api/away` | `set_away` | collaboration |
 | `sign:src/site.rs` | POST | `["signing", t, "code"]` | `signing::send_code` | public |

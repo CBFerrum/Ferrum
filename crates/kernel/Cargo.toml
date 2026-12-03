@@ -23,7 +23,7 @@ thiserror = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 sqlx = { workspace = true }
-tokio = { workspace = true, features = ["process", "io-util"] }
+tokio = { workspace = true, features = ["process", "io-util", "fs"] }
 tracing = { workspace = true }
 async-trait = { workspace = true }
 dashmap = { workspace = true }
@@ -62,6 +62,10 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 # The DNS record that proves a domain of a workspace's own (shell.rs, `domain_record`): TXT lookups, no cache kept.
 hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config"] }
 
+# Limits on a confined helper's process (helper.rs: setrlimit, prctl); already in the tree through tokio.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tokio = { workspace = true }
 # The test identity provider (saml_it.rs), there when the saml feature is on.
@@ -73,3 +77,8 @@ ferrum-testkit = { path = "../testkit" }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "helper_it"
+# Its own main: the test program is also the program a helper is run as (`<program> __helper <name>`).
+harness = false

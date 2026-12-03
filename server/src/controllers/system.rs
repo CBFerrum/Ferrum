@@ -217,6 +217,13 @@ async fn metrics(State(app): State<AppContext>, headers: HeaderMap) -> ApiResult
     apps.push_str(&crate::zone::network_metrics_text());
     apps.push_str(&crate::zone::unknown_sign_in_metrics_text());
     apps.push_str(&crate::zone::audit_sink_metrics_text(&st.kernel).await);
+    // API-3a's interim rule (A11 2.2 R25): portal screens kept on pairs an app has not declared yet; each app's slice takes
+    // its pairs to none.
+    apps.push_str(&format!(
+        "# HELP ferrum_portal_undeclared_total Portal requests let through on a pair an app has not declared for customers yet.\n\
+         # TYPE ferrum_portal_undeclared_total counter\nferrum_portal_undeclared_total {}\n",
+        ferrum_kernel::api::portal_undeclared_total()
+    ));
     apps.push_str(&logic);
     apps.push_str(&reads);
     apps.push_str(&deferrals);
@@ -359,14 +366,18 @@ async fn upload(Auth(ctx): Auth, State(app): State<AppContext>, mut mp: Multipar
             return Err(ApiError(Error::field("public", "only images (PNG, JPEG, WebP, GIF, AVIF) and PDFs can be public")));
         }
     }
+    // Counted and scanned as every other upload is (S7 review M1): found is refused, an outage refuses too.
+    st.kernel.check_storage_quota(ctx.tenant, data.len() as u64).await?;
+    let scanned = st.kernel.scan_bytes(&ctx, &name, &data).await?;
     let id = Uuid::now_v7();
     let key = format!("tenants/{}/{}", ctx.tenant, id);
     app.storage.upload(std::path::Path::new(&key), &data).await.map_err(|e| ApiError(Error::Unavailable(format!("storage: {e}"))))?;
     let sha = hex::encode(Sha256::digest(&data));
     let mut tx = st.kernel.db.tenant_tx(ctx.tenant).await?;
     sqlx::query(
-        "insert into file_object (tenant_id, id, entity, record_id, file_name, content_type, size_bytes, storage_key, sha256, created_by, is_public, shared) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        "insert into file_object (tenant_id, id, entity, record_id, file_name, content_type, size_bytes, storage_key, sha256, created_by, is_public, shared, \
+           scan_status, scanned_at, scan_signatures) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, case when $13 = 'clean' then now() end, case when $13 = 'clean' then $14::int end)",
     )
     .bind(ctx.tenant)
     .bind(id)
@@ -381,6 +392,8 @@ async fn upload(Auth(ctx): Auth, State(app): State<AppContext>, mut mp: Multipar
     .bind(public)
     // What an outside person uploads is shared by nature (BD-22), as the kernel's own uploads keep it.
     .bind(ctx.outside)
+    .bind(scanned)
+    .bind(ferrum_kernel::scan::last_signatures())
     .execute(&mut *tx)
     .await
     .map_err(Error::from)?;
@@ -391,13 +404,14 @@ async fn upload(Auth(ctx): Auth, State(app): State<AppContext>, mut mp: Multipar
 
 const PUBLIC_TYPES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif", "image/avif", "application/pdf"];
 
-/// A public file, without signing in. Content never changes for an id, so it caches forever.
+/// A public file, without signing in. Cached for minutes: one the malware scanner holds back later must leave caches
+/// soon (S7 review L2).
 async fn download_public(State(app): State<AppContext>, Path(id): Path<Uuid>, headers: HeaderMap) -> ApiResult<Response> {
     let st = app_state(&app)?;
     let mut tx = st.kernel.db.system_tx().await?;
     let row: Option<(String, String, String)> = sqlx::query_as(
         "select f.file_name, f.content_type, f.storage_key from file_object f join tenant t on t.id = f.tenant_id \
-                        where f.id = $1 and f.is_public and t.status = 'active'",
+                        where f.id = $1 and f.is_public and t.status = 'active' and f.scan_status <> 'infected'",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
@@ -408,7 +422,7 @@ async fn download_public(State(app): State<AppContext>, Path(id): Path<Uuid>, he
     let mut resp = streamed(&st, &key, &headers).await?;
     let h = resp.headers_mut();
     file_headers(h, &ctype, &name, true);
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=31536000, immutable"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=300"));
     h.insert("content-security-policy", HeaderValue::from_static(FILE_SANDBOX));
     Ok(resp)
 }
@@ -542,16 +556,22 @@ async fn complete_upload(Auth(ctx): Auth, State(app): State<AppContext>, Path(id
 async fn download(Auth(ctx): Auth, State(app): State<AppContext>, Path(id): Path<Uuid>, headers: HeaderMap) -> ApiResult<Response> {
     let st = app_state(&app)?;
     let mut tx = st.kernel.db.tenant_tx(ctx.tenant).await?;
-    let row: Option<(String, String, String, Option<String>, Option<Uuid>, Option<Uuid>, bool)> =
-        sqlx::query_as("select file_name, content_type, storage_key, entity, record_id, created_by, shared from file_object where tenant_id = $1 and id = $2")
-            .bind(ctx.tenant)
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(Error::from)?;
+    type Row = (String, String, String, Option<String>, Option<Uuid>, Option<Uuid>, bool, String, Option<String>);
+    let row: Option<Row> = sqlx::query_as(
+        "select file_name, content_type, storage_key, entity, record_id, created_by, shared, scan_status, scan_finding from file_object \
+         where tenant_id = $1 and id = $2",
+    )
+    .bind(ctx.tenant)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(Error::from)?;
     tx.commit().await.map_err(Error::from)?;
-    let (name, ctype, key, entity, record, by, shared) = row.ok_or_else(|| ApiError(Error::NotFound("file".into())))?;
+    let (name, ctype, key, entity, record, by, shared, status, finding) = row.ok_or_else(|| ApiError(Error::NotFound("file".into())))?;
     st.kernel.may_download_file(&ctx, id, entity.as_deref(), record, by, shared).await?;
+    if status == "infected" {
+        return Err(ferrum_kernel::scan::quarantined(&name, finding.as_deref()).into());
+    }
     if let Some(link) = direct_link(&st, &ctx, &key, &ctype, &name, entity.as_deref()).await? {
         return Ok(link);
     }

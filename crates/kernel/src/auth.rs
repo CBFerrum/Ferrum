@@ -15,6 +15,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+/// The kind of credential a request holds, as [`Kernel::request_ctx_held`] needs it (A11 2.2, 2.14.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// The browser's session cookie, or the web app's page token bound to it: a person at a screen.
+    Screen,
+    /// A page token bound to a site session (BD-89): the person's customer self, at a screen.
+    SiteScreen,
+    /// The person's own credential that is no screen for decisions: a socket opened with the session cookie, an app's
+    /// own UI's token (A11 2.2, "Which credentials are programs").
+    Person,
+    /// Anything else: an API key, a bare bearer token, an OAuth token, an app's or an agent's token.
+    Program,
+}
+
 const MAX_FAILED_LOGINS: i32 = 5;
 pub(crate) const LOCK_MINUTES: i32 = 15;
 /// An emailed sign-in code works for this long, takes this many wrong tries, and a person is sent
@@ -356,6 +370,12 @@ impl Kernel {
     /// The answer says nothing about the address: nobody by that address, someone who is not a
     /// portal person, a disabled one or one sent too many codes lately all get no mail and `Ok`.
     pub async fn send_sign_in_code(&self, tenant_slug: &str, email: &str) -> Result<()> {
+        self.send_sign_in_code_guarded(tenant_slug, email, false).await
+    }
+
+    /// [`Kernel::send_sign_in_code`], where `solved` says the request passed the public guard (crate::guard, scope
+    /// `portal.code`): after five wrong codes for the address within the hour, only such a request is mailed a code.
+    pub async fn send_sign_in_code_guarded(&self, tenant_slug: &str, email: &str, solved: bool) -> Result<()> {
         if self.mailer.is_none() {
             return Err(Error::Unavailable("this server sends no email, so it cannot send sign-in codes".into()));
         }
@@ -386,9 +406,9 @@ impl Kernel {
                 .bind(user)
                 .fetch_one(&mut *tx)
                 .await?;
-        // After five wrong codes for this address within the hour, the next code needs a solved guard (A11 D10): until the
-        // platform's guard is here (S4-P5) none is mailed. Wrong codes never lock the person: a stranger who knows the
-        // address cannot keep its owner out, only from more mail for a while.
+        // After five wrong codes for this address within the hour, the next code needs a solved guard (A11 D10, S4-P5):
+        // none is mailed without one. Wrong codes never lock the person: a stranger who knows the address cannot keep its
+        // owner out, only from more mail unless they solve a page's challenge each time.
         let wrong: i64 = sqlx::query_scalar(
             "select coalesce(sum(attempts), 0)::bigint from sign_in_code where tenant_id = $1 and user_id = $2 and created_at > now() - interval '1 hour'",
         )
@@ -396,7 +416,7 @@ impl Kernel {
         .bind(user)
         .fetch_one(&mut *tx)
         .await?;
-        if lately >= CODES_PER_HOUR || wrong >= CODE_TRIES as i64 {
+        if lately >= CODES_PER_HOUR || (wrong >= CODE_TRIES as i64 && !solved) {
             tx.commit().await?;
             return Ok(());
         }
@@ -452,6 +472,10 @@ impl Kernel {
         let Some((tenant, user, token_version, locked, two_factor, required)) = person else {
             // Someone outside confirming their sign-up: made a portal person now, and signed in.
             let made = crate::portal_signup::confirm(&mut tx, tenant_slug, &email, &code).await?;
+            // The code it answered proved the address (N9).
+            if let Some(s) = &made {
+                self.prove_address(&mut tx, s.tenant, &email, "code_sign_up").await?;
+            }
             let required: bool = match &made {
                 Some(s) => {
                     sqlx::query_scalar("select coalesce(settings->'require_two_factor' = 'true'::jsonb, false) from tenant where id = $1")
@@ -493,6 +517,8 @@ impl Kernel {
             return Err(denied());
         }
         sqlx::query("update sign_in_code set used_at = now() where id = $1").bind(id).execute(&mut *tx).await?;
+        // The code it answered proved the account's address (N9).
+        self.prove_address(&mut tx, tenant, &email, "code_sign_in").await?;
         let session = Session { tenant, user, token_version };
         if two_factor {
             tx.commit().await?;
@@ -536,7 +562,95 @@ impl Kernel {
         networks: &[String],
     ) -> Result<(Uuid, String)> {
         ctx.person_only("making an API key")?;
+        // An outside person's programs use the customer door: no secret key is theirs (A11 2.2 R21, API-3a).
+        if ctx.outside {
+            return Err(Error::Forbidden("a customer's programs use the customer door: no API key is made for a person outside the workspace".into()));
+        }
         self.mint_key(ctx, user, name, expires_at, scope, networks).await
+    }
+
+    /// [`Kernel::create_api_key_on`] narrowed to `apps` and `operations` (A11 2.6.1; API-3b): a server's key for the
+    /// capability door alone, which never reaches more than its owner (it narrows their rights, adds none). `apps` are
+    /// installed apps' ids (at most 50), `operations` capability ids or `{prefix}.*` (at most 200), each shown on the key.
+    pub async fn create_api_key_narrowed(
+        &self,
+        ctx: &Ctx,
+        name: &str,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+        networks: &[String],
+        apps: Option<&[String]>,
+        operations: Option<&[String]>,
+    ) -> Result<(Uuid, String)> {
+        let installed = crate::api::levels(self, &ctx.schema);
+        if let Some(a) = apps {
+            if a.is_empty() || a.len() > 50 {
+                return Err(Error::field("apps", "1 to 50 apps"));
+            }
+            if let Some(x) = a.iter().find(|x| !installed.contains_key(x.as_str())) {
+                return Err(Error::field("apps", format!("{x} is not an app installed here")));
+            }
+        }
+        if let Some(o) = operations {
+            let shaped = regex::Regex::new(r"^[a-z0-9_]+(\.[a-z0-9_]+){0,2}(\.\*)?$").expect("pattern");
+            if o.is_empty() || o.len() > 200 || o.iter().any(|x| !shaped.is_match(x)) {
+                return Err(Error::field("operations", "1 to 200 operations, each an id or a prefix ending .*"));
+            }
+        }
+        let (id, key) = self.create_api_key_on(ctx, ctx.user, name, expires_at, None, networks).await?;
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        sqlx::query("update api_key set apps = $3, operations = $4 where tenant_id = $1 and id = $2")
+            .bind(ctx.tenant)
+            .bind(id)
+            .bind(apps)
+            .bind(operations)
+            .execute(&mut *tx)
+            .await?;
+        crate::audit::record_admin(&mut tx, ctx, "ApiKey", id, "narrow", None, serde_json::json!({"apps": apps, "operations": operations})).await?;
+        tx.commit().await?;
+        Ok((id, key))
+    }
+
+    /// Rotates key `id` without downtime (A11 2.6.1; API-3b): a new key with the same owner, narrowing, networks and
+    /// scope, `rotated_from` naming the old one, whose expiry becomes at most `overlap_hours` (1 to 168) from now; both
+    /// work until then. Its owner, or an administrator for an integration's key, at a screen; one transaction; audited.
+    pub async fn rotate_api_key(&self, ctx: &Ctx, id: Uuid, overlap_hours: i64) -> Result<(Uuid, String)> {
+        ctx.person_only("rotating an API key")?;
+        if !(1..=168).contains(&overlap_hours) {
+            return Err(Error::field("overlap_hours", "1 to 168 hours"));
+        }
+        let (prefix, secret) = new_key();
+        let new_id = Uuid::now_v7();
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let made = sqlx::query(
+            "insert into api_key (tenant_id, id, user_id, name, prefix, secret_hash, expires_at, scope, networks, apps, operations, per_minute, per_day, \
+               api_version, rotated_from) \
+             select tenant_id, $3, user_id, name, $4, $5, expires_at, scope, networks, apps, operations, per_minute, per_day, api_version, id \
+             from api_key k where tenant_id = $1 and id = $2 and revoked_at is null and agent_id is null and (expires_at is null or expires_at > now()) \
+               and (user_id = $6 or ($7 and exists (select 1 from app_user u where u.tenant_id = k.tenant_id and u.id = k.user_id and u.kind = 'service')))",
+        )
+        .bind(ctx.tenant)
+        .bind(id)
+        .bind(new_id)
+        .bind(&prefix)
+        .bind(sha256_hex(&secret))
+        .bind(ctx.user)
+        .bind(ctx.is_admin)
+        .execute(&mut *tx)
+        .await?;
+        if made.rows_affected() == 0 {
+            return Err(Error::NotFound("API key".into()));
+        }
+        sqlx::query(
+            "update api_key set expires_at = least(coalesce(expires_at, 'infinity'), now() + make_interval(hours => $3)) where tenant_id = $1 and id = $2",
+        )
+        .bind(ctx.tenant)
+        .bind(id)
+        .bind(overlap_hours as i32)
+        .execute(&mut *tx)
+        .await?;
+        crate::audit::record_admin(&mut tx, ctx, "ApiKey", new_id, "rotate", None, serde_json::json!({"from": id, "overlap_hours": overlap_hours})).await?;
+        tx.commit().await?;
+        Ok((new_id, format!("fk_{prefix}_{secret}")))
     }
 
     async fn mint_key(
@@ -623,18 +737,31 @@ impl Kernel {
         let (prefix, secret) = rest.split_once('_').ok_or_else(denied)?;
         let mut tx = self.db.system_tx().await?;
         #[allow(clippy::type_complexity)]
-        let row: Option<(Uuid, Uuid, String, bool, i32, Option<String>, Option<Vec<String>>, bool, Option<Uuid>)> = sqlx::query_as(
+        let row: Option<(
+            Uuid,
+            Uuid,
+            String,
+            bool,
+            i32,
+            Option<String>,
+            Option<Vec<String>>,
+            bool,
+            Option<Uuid>,
+            Uuid,
+            Option<Vec<String>>,
+            Option<Vec<String>>,
+        )> = sqlx::query_as(
             "select k.tenant_id, k.user_id, k.secret_hash, \
              (k.revoked_at is null and (k.expires_at is null or k.expires_at > now()) and u.is_active and t.status = 'active'), \
              u.token_version, k.scope, k.networks, \
-             (k.apps is not null or k.operations is not null), k.agent_id \
+             (k.apps is not null or k.operations is not null), k.agent_id, k.id, k.apps, k.operations \
              from api_key k join app_user u on u.tenant_id = k.tenant_id and u.id = k.user_id join tenant t on t.id = k.tenant_id \
              where k.prefix = $1",
         )
         .bind(prefix)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((tenant, user, hash, valid, tv, scope, networks, narrowed, agent)) = row else {
+        let Some((tenant, user, hash, valid, tv, scope, networks, narrowed, agent, key, apps, operations)) = row else {
             return Err(denied());
         };
         let computed = sha256_hex(secret);
@@ -658,6 +785,9 @@ impl Kernel {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        // The request is a program's: marked with the key and its narrowing, which `api::admits` reads (A11 2.6.1). An
+        // outside person holds no key (`request_ctx_held` refuses one), so the audience is staff.
+        crate::api::mark_call(crate::api::ApiCall::of_key(key, apps, operations));
         Ok((Session { tenant, user, token_version: tv }, scope, narrowed, agent))
     }
 
@@ -736,31 +866,37 @@ impl Kernel {
         let outside = matches!(kind.as_str(), "portal" | "guest");
         let is_admin = is_admin && !outside;
         // (name, until, given): a role every portal person holds and they were not given is held by default only.
-        let roles: Vec<(String, Option<DateTime<Utc>>, bool)> =
-            match kind.as_str() {
-                "guest" => vec![],
-                // The portal roles given, and those every portal person holds (BD-89).
-                "portal" => {
-                    sqlx::query_as(
-                        "select r.name, case when ur.expires_at > now() then ur.expires_at end, \
+        let roles: Vec<(String, Option<DateTime<Utc>>, bool)> = match kind.as_str() {
+            "guest" => vec![],
+            // The portal roles given, and those every portal person holds (BD-89).
+            "portal" => {
+                sqlx::query_as(
+                    "select r.name, case when ur.expires_at > now() then ur.expires_at end, \
                            ur.user_id is not null and (ur.expires_at is null or ur.expires_at > now()) from role r \
                          left join user_role ur on ur.tenant_id = r.tenant_id and ur.role = r.name and ur.user_id = $2 \
                          where r.tenant_id = $1 and r.portal \
                            and (r.portal_default or (ur.user_id is not null and (ur.expires_at is null or ur.expires_at > now()))) order by r.name",
-                    )
-                    .bind(tenant)
-                    .bind(user)
-                    .fetch_all(&mut *tx)
-                    .await?
-                }
-                _ => sqlx::query_as(
-                    "select role, expires_at, true from user_role where tenant_id = $1 and user_id = $2 and (expires_at is null or expires_at > now()) order by role",
                 )
                 .bind(tenant)
                 .bind(user)
                 .fetch_all(&mut *tx)
-                .await?,
-            };
+                .await?
+            }
+            // The roles given, and those every member holds (N1, `member_default`) and was not given.
+            _ => {
+                sqlx::query_as(
+                    "select role, expires_at, true from user_role where tenant_id = $1 and user_id = $2 and (expires_at is null or expires_at > now()) \
+                     union all select r.name, null::timestamptz, false from role r where r.tenant_id = $1 and r.member_default and not r.portal \
+                       and not exists (select 1 from user_role ur where ur.tenant_id = r.tenant_id and ur.role = r.name and ur.user_id = $2 \
+                         and (ur.expires_at is null or ur.expires_at > now())) \
+                     order by 1",
+                )
+                .bind(tenant)
+                .bind(user)
+                .fetch_all(&mut *tx)
+                .await?
+            }
+        };
         let until = roles.iter().filter_map(|r| r.1).min();
         // Two sets (BD-89, second read): a role held only by default counts for entity rights and a record's action and
         // transition roles ([`Ctx::has_record_role`]), and nowhere else a role is asked for.
@@ -843,6 +979,7 @@ impl Kernel {
     /// [`Kernel::request_ctx`], made [`Made::Screen`](crate::ctx::Made::Screen) when `screen`: the request's credential
     /// is an interactive session's (the browser's cookie, or the web app's page token bound to it), as the server decides
     /// from the token's claims; [`Made::Key`](crate::ctx::Made::Key) otherwise. The only place a screen is made (BD-83).
+    /// [`Kernel::request_ctx_held`] with the credential's kind.
     pub async fn request_ctx_as(
         &self,
         tenant: Uuid,
@@ -852,13 +989,54 @@ impl Kernel {
         entry: &Arc<crate::zones::Entry>,
         screen: bool,
     ) -> Result<Ctx> {
+        let held = if screen { Held::Screen } else { Held::Program };
+        self.request_ctx_held(tenant, user, token_version, request_id, entry, held).await
+    }
+
+    /// The one maker of request contexts (S1-P0c; A11 2.14.1, API-3a), by the kind of credential the request holds. An
+    /// outside person's context is made only from a screen credential (the portal's cookie, a page token bound to a
+    /// session, a socket opened with the cookie): any other is refused, so their programs use the customer door (R21).
+    /// A page token of a site session is the customer self. No rule on a floor entity loads for an outside person, and
+    /// a request a program or an outside person makes is marked (crate::api), which only the platform does.
+    pub async fn request_ctx_held(
+        &self,
+        tenant: Uuid,
+        user: Uuid,
+        token_version: Option<i32>,
+        request_id: String,
+        entry: &Arc<crate::zones::Entry>,
+        held: Held,
+    ) -> Result<Ctx> {
         // What this request does outside is asked about this workspace (crate::sandbox).
         crate::sandbox::serving(tenant);
-        let core = self.core(tenant, user, token_version).await?;
-        self.admit(&core.kind, tenant, user, entry).await?;
-        admit_network(&core, tenant, user, entry)?;
-        let made = if screen { crate::ctx::Made::Screen } else { crate::ctx::Made::Key };
-        self.ctx_of(&core, tenant, user, request_id, Some(entry.clone()), made).await
+        let ctx = match held {
+            Held::SiteScreen => self.customer_ctx(tenant, user, token_version, request_id, Some(entry)).await?,
+            _ => {
+                let core = self.core(tenant, user, token_version).await?;
+                self.admit(&core.kind, tenant, user, entry).await?;
+                admit_network(&core, tenant, user, entry)?;
+                let made = if held == Held::Screen { crate::ctx::Made::Screen } else { crate::ctx::Made::Key };
+                self.ctx_of(&core, tenant, user, request_id, Some(entry.clone()), made).await?
+            }
+        };
+        if ctx.outside && held == Held::Program {
+            return Err(Error::Unauthorized("a customer's programs use the customer door".into()));
+        }
+        let ctx = match ctx.outside {
+            true => Ctx { perms: Arc::new(ctx.perms.without_floor(&ctx.schema)), ..ctx },
+            false => ctx,
+        };
+        let ctx = match held {
+            // A program reaches only the apps the switch leaves open to programs (A11 2.5): one mechanism, the limit.
+            Held::Program => crate::api::switched(self, ctx, crate::api::Level::Server),
+            _ => ctx,
+        };
+        match held {
+            Held::Program => crate::api::mark_call(crate::api::ApiCall::program(crate::api::audience(&ctx))),
+            _ if ctx.outside => crate::api::mark_call(crate::api::ApiCall::new(crate::api::audience(&ctx), None)),
+            _ => {}
+        }
+        Ok(ctx)
     }
 
     /// The context of `user` as a customer (a site session, docs/builder/decisions.md BD-89): loaded as if a portal person
@@ -1614,6 +1792,14 @@ impl Kernel {
         if let Some(why) = portal.then(|| p.portal_problem(holds_personal(ctx, &p.entity))).flatten() {
             return Err(Error::field("entity", why));
         }
+        // A portal path to a record whose people are named by identity fields ends at one (A11 2.3.1 rule 12, APIQ-2);
+        // elsewhere the administrator's rule is the workspace's own declaration (BD-02), as before.
+        if portal && identity_path_needed(ctx, p) {
+            let def = |n: &str| ctx.schema.entity(n).map(|e| &e.def);
+            if let Some(why) = ferrum_meta::api::portal_path_problem(p, def, false) {
+                return Err(Error::field("via", why));
+            }
+        }
         sqlx::query(
             "insert into role_permission (tenant_id, role, entity, can_read, can_write, can_create, can_delete, can_submit, can_cancel, \
              can_export, can_import, if_owner, read_groups, write_groups, match_rule, rule_key, via, actions, shared, hide, packaged) \
@@ -1661,13 +1847,15 @@ impl Kernel {
     /// [`Kernel::set_role_portal`] in the caller's transaction (a pack's install).
     pub(crate) async fn set_role_portal_in(&self, ctx: &Ctx, tx: &mut Tx, role: &str, portal: bool) -> Result<()> {
         Self::require_admin(ctx)?;
-        let exists: bool = sqlx::query_scalar("select exists (select 1 from role where tenant_id = $1 and name = $2)")
+        let member_default: Option<bool> = sqlx::query_scalar("select member_default from role where tenant_id = $1 and name = $2")
             .bind(ctx.tenant)
             .bind(role)
-            .fetch_one(&mut **tx)
+            .fetch_optional(&mut **tx)
             .await?;
-        if !exists {
-            return Err(Error::NotFound(format!("role {role}")));
+        match member_default {
+            None => return Err(Error::NotFound(format!("role {role}"))),
+            Some(true) if portal => return Err(Error::field("portal", "a role every member holds is not a portal role")),
+            _ => {}
         }
         if portal {
             #[allow(clippy::type_complexity)]
@@ -1750,14 +1938,15 @@ impl Kernel {
     /// [`Kernel::set_role_portal_default`] in the caller's transaction (a pack's install).
     pub(crate) async fn set_role_portal_default_in(&self, ctx: &Ctx, tx: &mut Tx, role: &str, on: bool) -> Result<()> {
         Self::require_admin(ctx)?;
-        let portal: Option<bool> = sqlx::query_scalar("select portal from role where tenant_id = $1 and name = $2 for update")
+        let marks: Option<(bool, bool)> = sqlx::query_as("select portal, member_default from role where tenant_id = $1 and name = $2 for update")
             .bind(ctx.tenant)
             .bind(role)
             .fetch_optional(&mut **tx)
             .await?;
-        match portal {
+        match marks {
             None => return Err(Error::NotFound(format!("role {role}"))),
-            Some(false) if on => return Err(Error::field("portal_default", "only a portal role is held by every portal person")),
+            Some((_, true)) if on => return Err(Error::field("portal", "a role every member holds is not a portal role")),
+            Some((false, _)) if on => return Err(Error::field("portal_default", "only a portal role is held by every portal person")),
             _ => {}
         }
         let in_conflict: bool = sqlx::query_scalar("select exists (select 1 from role_conflict where tenant_id = $1 and $2 in (role_a, role_b))")
@@ -1804,6 +1993,21 @@ fn sweep_users<V>(users: &dashmap::DashMap<(Uuid, Uuid), (V, Instant)>, over: us
 }
 
 impl Kernel {
+    /// The active members holding `role` now (given, not expired; never a role held by default), with their
+    /// addresses lower-cased, ordered by address. Role-membership changes are already events: an app that caches
+    /// holders re-reads them on use.
+    pub async fn role_holders(&self, tx: &mut Tx, tenant: Uuid, role: &str) -> Result<Vec<(Uuid, String)>> {
+        Ok(sqlx::query_as(
+            "select u.id, lower(u.email::text) from user_role ur join app_user u on u.tenant_id = ur.tenant_id and u.id = ur.user_id \
+             where ur.tenant_id = $1 and ur.role = $2 and u.is_active and u.kind = 'member' \
+             and (ur.expires_at is null or ur.expires_at > now()) order by 2",
+        )
+        .bind(tenant)
+        .bind(role)
+        .fetch_all(&mut **tx)
+        .await?)
+    }
+
     /// Tells each workspace's administrators, once per role and entity, of a role whose field groups now show less
     /// than before (S9 R13): its group-only rows on an entity it reads nothing of grant nothing, and on one it reads only
     /// some records of they show only on those. Run with the hourly upkeep; how many notices went out.
@@ -1854,15 +2058,38 @@ impl Kernel {
     }
 }
 
-/// Refused when `role` is one every portal person holds (BD-89): `what` (a conflict rule, a recipient) never names one,
-/// since who holds it is never written down person by person.
+/// Refused when `role` is one every portal person holds (BD-89) or every member holds (N1, `member_default`): `what` (a
+/// conflict rule, a recipient) never names one, since who holds it is never written down person by person.
 pub(crate) async fn not_held_by_every_portal_person(tx: &mut Tx, tenant: Uuid, role: &str, what: &str) -> Result<()> {
-    let default: Option<bool> =
-        sqlx::query_scalar("select portal_default from role where tenant_id = $1 and name = $2").bind(tenant).bind(role).fetch_optional(&mut **tx).await?;
-    match default {
-        Some(true) => Err(Error::invalid(format!("{what} may not name {role}: it is held by every portal person"))),
+    let marks: Option<(bool, bool)> = sqlx::query_as("select portal_default, member_default from role where tenant_id = $1 and name = $2")
+        .bind(tenant)
+        .bind(role)
+        .fetch_optional(&mut **tx)
+        .await?;
+    match marks {
+        Some((true, _)) => Err(Error::invalid(format!("{what} may not name {role}: it is held by every portal person"))),
+        Some((_, true)) if what == "a conflict rule" => {
+            Err(Error::invalid("a conflict rule names this role, and no conflict rule names one every member holds"))
+        }
+        Some((_, true)) => Err(Error::invalid(format!("role {role} is held by every member: name people or another role"))),
         _ => Ok(()),
     }
+}
+
+/// Whether portal rule `p`'s path must end at an identity field when saved (APIQ-2): the record (or child row) it ends on
+/// declares one, so an address on it names nobody's record.
+fn identity_path_needed(ctx: &Ctx, p: &PermissionDef) -> bool {
+    let Some(via) = p.via.as_deref() else { return false };
+    let Ok(steps) = ferrum_meta::via::resolve(&p.entity, via, |n| ctx.schema.entity(n).map(|e| &e.def)) else { return false };
+    let mut at = p.entity.clone();
+    for s in &steps {
+        match s {
+            ferrum_meta::via::ViaStep::Link { to, .. } => at = to.clone(),
+            ferrum_meta::via::ViaStep::Table { of, .. } => at = of.clone(),
+            ferrum_meta::via::ViaStep::Email { .. } => {}
+        }
+    }
+    ctx.schema.entity(&at).is_some_and(|e| e.def.fields.iter().any(|f| f.identity.is_some()))
 }
 
 #[cfg(test)]

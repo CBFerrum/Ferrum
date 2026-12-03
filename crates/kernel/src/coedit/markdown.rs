@@ -633,6 +633,12 @@ pub(super) fn append(txn: &mut TransactionMut, fragment: &yrs::XmlFragmentRef, m
 
 // ───────────────────────────── the document as Markdown ─────────────────────────────
 
+/// An equation's source as Markdown carries it between `$` delimiters: `<` and `>` as TeX's own `\\lt` and `\\gt`, so
+/// no tag a Markdown reader would pass through as HTML is ever written.
+fn md_tex(tex: &str) -> String {
+    tex.replace('<', "\\lt ").replace('>', "\\gt ")
+}
+
 fn escape(text: &str, out: &mut String) {
     for c in text.chars() {
         if matches!(c, '\\' | '*' | '_' | '`' | '[' | ']' | '~' | '<' | '|') {
@@ -669,6 +675,8 @@ fn number(v: Option<Out>) -> Option<i64> {
 
 /// What Markdown cannot say, of what a document may use (`format::features`' words).
 pub(super) const CANNOT: &[&str] = &[
+    "named styles",
+    "columns",
     "fonts",
     "text sizes",
     "text colours",
@@ -781,6 +789,14 @@ fn inline_md<T: ReadTxn>(el: &XmlElementRef, txn: &T, cx: &mut Cx) -> String {
                 }
             }
             XmlOut::Element(e) if &**e.tag() == "hardBreak" => out.push_str("\\\n"),
+            XmlOut::Element(e) if &**e.tag() == "dateChip" => out.push_str(&format::chip_date(&e, txn).unwrap_or_default()),
+            XmlOut::Element(e) if &**e.tag() == "mathInline" => {
+                if let Some(tex) = format::math_tex(&e, txn) {
+                    out.push('$');
+                    out.push_str(&md_tex(&tex));
+                    out.push('$');
+                }
+            }
             XmlOut::Element(e) if &**e.tag() == "footnoteRef" => {
                 let n = cx.notes;
                 if !cx.in_note {
@@ -849,6 +865,10 @@ fn blocks_md<T: ReadTxn>(children: impl Iterator<Item = XmlOut>, txn: &T, cx: &m
                 let fence = "`".repeat(longest.max(2) + 1);
                 format!("{fence}{lang}\n{code}\n{fence}")
             }
+            "mathBlock" => match format::math_tex(&e, txn) {
+                Some(tex) => format!("$${}$$", md_tex(&tex)),
+                None => continue,
+            },
             // A page break is a rule: Markdown has no pages.
             "horizontalRule" | "pageBreak" => "---".to_string(),
             "footnote" => continue,
