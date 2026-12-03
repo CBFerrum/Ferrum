@@ -1872,7 +1872,7 @@ or a form. A report (`status_at` present, the status mapped by `statuses`, and t
 provider's id at `id_at`) moves the send forward only (`sent`, then `delivered`; `failed` is final); one naming the
 send by `send_at` is applied even before the provider's answer is recorded, and adds the provider's id. `true` at
 `simulated_at` marks the send simulated (never taken back; the message log shows `simulated`). A reply (`from_at`,
-`text_at`) is kept beside the sends (S2-P1, BD-TBD): a row of the message log with `direction` `in` and state `received`,
+`text_at`) is kept beside the sends (S2-P1, BD-94): a row of the message log with `direction` `in` and state `received`,
 its sender's number in international form (`from_prefix` taken off; `from_plus` for a provider writing it without the
 `+`), its words (none for a picture), filed on the record of the latest send to that number on that channel kind in
 the last 30 days (else unfiled). It is kept once by the provider's id at `reply_id_at` (a retry, or a call captured

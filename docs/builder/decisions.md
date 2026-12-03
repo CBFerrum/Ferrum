@@ -2291,7 +2291,7 @@ meets has landed (AG-9) the build refuses every agent credential.
 **Why.** An agent must be a bounded, accountable actor that a person authorised, not a program holding a person's whole
 reach (A2-A3 2.1). A workspace made stricter later must bind every agent an owner configured earlier.
 
-## BD-TBD. Messages both ways
+## BD-94. Messages both ways
 
 **Decision.** The message log is two-way in the platform (S2): a reply from a number is a row of `message_send`
 (`direction 'in'`, state `received`), kept once by the provider's id of it or the digest of the item (a unique index:
