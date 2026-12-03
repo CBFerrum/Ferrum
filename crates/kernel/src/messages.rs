@@ -2857,6 +2857,24 @@ impl Kernel {
             .fetch_one(&mut **tx)
             .await?)
     }
+
+    /// [`Kernel::verify_code`], answering with the proof that `to`'s address answered (APIQ-2): none for a wrong, used
+    /// or expired code, and none for a number (a phone proves no address). The only maker of a
+    /// [`crate::identity::CodeProof`].
+    pub async fn verify_code_proof(&self, tx: &mut Tx, ctx: &Ctx, purpose: &str, to: &Recipient, code: &str) -> Result<Option<crate::identity::CodeProof>> {
+        if !self.verify_code(tx, ctx, purpose, to, code).await? {
+            return Ok(None);
+        }
+        let Some(address) = to.email.as_deref().filter(|_| to.phone.is_none()).map(|e| e.trim().to_lowercase()) else { return Ok(None) };
+        let record = crate::identity::parse_identity_purpose(purpose).map(|(e, id, _, _)| (e, id));
+        Ok(Some(crate::identity::CodeProof { tenant: ctx.tenant, address, purpose: purpose.to_string(), record, at: chrono::Utc::now() }))
+    }
+
+    /// N9's `prove_address` from a proof an app's own confirmation obtained ([`Kernel::verify_code_proof`]): the address
+    /// that answered is proven in this workspace (APIQ-2's twin of the kernel's own writers).
+    pub async fn prove_address_with(&self, tx: &mut Tx, proof: &crate::identity::CodeProof) -> Result<()> {
+        self.prove_address(tx, proof.tenant, &proof.address, "identity_code").await
+    }
 }
 
 /// Who a code is for, as codes are kept: an address, or a number in international form.

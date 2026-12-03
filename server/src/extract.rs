@@ -6,6 +6,7 @@ use crate::state::app_state;
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue};
+use ferrum_kernel::auth::Held;
 use ferrum_kernel::zones::{Credential, Entry};
 use ferrum_kernel::{Ctx, Error};
 use loco_rs::app::AppContext;
@@ -69,6 +70,25 @@ impl TokenSession {
     /// `Sec-Fetch-Site`.
     fn at_screen(&self) -> bool {
         screen_by_claims(self.credential, self.bound.is_some())
+    }
+
+    /// The kind of credential the kernel makes the request's context from (A11 2.2, 2.14.1; API-3a): a screen (a site
+    /// session's: the customer self), a person's own credential that decides nothing (an app's own UI), or a program.
+    fn held(&self) -> Held {
+        match (self.at_screen(), self.host.is_some()) {
+            (true, true) => Held::SiteScreen,
+            (true, false) => Held::Screen,
+            _ if self.app.is_some() => Held::Person,
+            _ => Held::Program,
+        }
+    }
+
+    /// [`TokenSession::held`] for a socket: one opened with a browser session's token is the person's, never a screen.
+    fn held_on_socket(&self) -> Held {
+        match self.held() {
+            Held::Screen | Held::SiteScreen => Held::Person,
+            other => other,
+        }
     }
 }
 
@@ -355,7 +375,11 @@ pub async fn ctx_from_token(st: &crate::state::AppState, token: &str, request_id
     if st.kernel.directory().await? == Some(t.session.tenant) {
         return Err(ApiError(Error::Unauthorized("this sign-in works only on the accounts host".into())));
     }
-    let ctx = st.kernel.request_ctx(t.session.tenant, t.session.user, Some(t.session.token_version), request_id, entry).await?.proved(t.step_up_at);
+    let ctx = st
+        .kernel
+        .request_ctx_held(t.session.tenant, t.session.user, Some(t.session.token_version), request_id, entry, t.held_on_socket())
+        .await?
+        .proved(t.step_up_at);
     only_through_the_api(st, &ctx, "SOCKET").await?;
     Ok(ctx)
 }
@@ -430,7 +454,7 @@ async fn caller_with_app(
         st.shell.check_directory(headers, t.session.tenant).await?;
     }
     let entry = crate::zone::entry(st, headers, t.credential).await;
-    let ctx = st.kernel.request_ctx_as(t.session.tenant, t.session.user, Some(t.session.token_version), rid, &entry, t.at_screen()).await?.proved(t.step_up_at);
+    let ctx = st.kernel.request_ctx_held(t.session.tenant, t.session.user, Some(t.session.token_version), rid, &entry, t.held()).await?.proved(t.step_up_at);
     let ctx = match t.agent {
         Some(agent) => st.kernel.agent_ctx(&ctx, agent).await?,
         None => ctx,
@@ -514,7 +538,11 @@ pub async fn socket_credential(st: &crate::state::AppState, headers: &HeaderMap,
                 return Err(ApiError(Error::Unauthorized("invalid session cookie".into())));
             }
             st.shell.check_host(headers, t.session.tenant).await?;
-            let ctx = st.kernel.request_ctx(t.session.tenant, t.session.user, Some(t.session.token_version), rid, entry).await?.proved(t.step_up_at);
+            let ctx = st
+                .kernel
+                .request_ctx_held(t.session.tenant, t.session.user, Some(t.session.token_version), rid, entry, t.held_on_socket())
+                .await?
+                .proved(t.step_up_at);
             Ok(Some((token, ctx)))
         }
         _ => Ok(None),

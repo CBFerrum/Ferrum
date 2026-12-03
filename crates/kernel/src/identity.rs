@@ -21,6 +21,7 @@ use base64::Engine;
 use rand::Rng;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// The directory's slug: the workspace whose people are the cluster's identities, and the accounts
@@ -1105,5 +1106,174 @@ mod tests {
         assert!(challenge_ok("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"));
         assert!(!challenge_ok("short"));
         assert!(!challenge_ok(&"a".repeat(129)));
+    }
+}
+
+// ── Identity fields: whose record it is (A11 2.3.1 rule 12, "Whose records a customer reaches"; APIQ-2) ──
+
+/// A code its address answered: made only by [`Kernel::verify_code_proof`], so no app can make one (its fields are the
+/// kernel's alone and it has no public constructor). Taken by value where it binds, so it binds once.
+#[derive(Debug)]
+pub struct CodeProof {
+    pub(crate) tenant: Uuid,
+    pub(crate) address: String,
+    pub(crate) purpose: String,
+    /// The record an identity code was sent for (its purpose names it): `(entity, id)`.
+    pub(crate) record: Option<(String, Uuid)>,
+    pub(crate) at: chrono::DateTime<chrono::Utc>,
+}
+
+impl CodeProof {
+    /// The address that answered, lower-cased and trimmed.
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// What the code was sent for.
+    pub fn purpose(&self) -> &str {
+        &self.purpose
+    }
+
+    /// The record an identity code was sent for.
+    pub fn record(&self) -> Option<(&str, Uuid)> {
+        self.record.as_ref().map(|(e, id)| (e.as_str(), *id))
+    }
+}
+
+/// The purpose a code inviting record `id`'s identity field `field` is sent for (`row`: the row of a party's people
+/// holding the field): what [`Kernel::verify_code_proof`] is asked with, and what [`Kernel::bind_identity`] reads.
+pub fn identity_purpose(entity: &str, id: Uuid, field: &str, row: Option<Uuid>) -> String {
+    match row {
+        Some(r) => format!("identity:{entity}:{id}:{field}:{r}"),
+        None => format!("identity:{entity}:{id}:{field}"),
+    }
+}
+
+/// `(entity, record, field, row)` of an identity code's purpose; none for any other code.
+pub(crate) fn parse_identity_purpose(p: &str) -> Option<(String, Uuid, String, Option<Uuid>)> {
+    let mut parts = p.split(':');
+    if parts.next()? != "identity" {
+        return None;
+    }
+    let entity = parts.next()?.to_string();
+    let id = parts.next()?.parse().ok()?;
+    let field = parts.next()?.to_string();
+    let row = match parts.next() {
+        Some(r) => Some(r.parse().ok()?),
+        None => None,
+    };
+    parts.next().is_none().then_some((entity, id, field, row))
+}
+
+/// Where identity field `field` of record `id` lives: the entity itself, or the child table whose row `row` holds it.
+struct IdentitySpot {
+    /// The entity (or child entity) declaring the field, and its declaration.
+    holder: Arc<ferrum_meta::EffEntity>,
+    decl: ferrum_meta::api::Identity,
+    /// `from <table> t where <this>`: the record's row, or the child row under it.
+    table: String,
+    pred: String,
+}
+
+fn identity_spot(ctx: &Ctx, entity: &str, field: &str, row: Option<Uuid>) -> Result<IdentitySpot> {
+    let ent = ctx.schema.entity(entity).cloned().ok_or_else(|| Error::NotFound(entity.to_string()))?;
+    let (holder, table, pred) = match row {
+        None => (ent.clone(), crate::ddl::q(&ent.table), crate::store::entity_predicate(&ent, "t")),
+        Some(_) => {
+            let info = ent
+                .children
+                .values()
+                .find(|i| ctx.schema.entity(&i.entity).is_some_and(|c| c.def.fields.iter().any(|f| f.name == field && f.identity.is_some())))
+                .ok_or_else(|| Error::field("field", format!("{field} is no identity field of a table of {entity}")))?;
+            let cent = ctx.schema.entity(&info.entity).cloned().ok_or_else(|| Error::NotFound(info.entity.clone()))?;
+            (cent, crate::ddl::q(&info.table), info.predicate("t"))
+        }
+    };
+    let decl = holder
+        .def
+        .fields
+        .iter()
+        .find(|f| f.name == field)
+        .and_then(|f| f.identity.clone())
+        .ok_or_else(|| Error::field("field", format!("{field} is no identity field of {}", holder.def.name)))?;
+    Ok(IdentitySpot { holder, decl, table, pred })
+}
+
+impl IdentitySpot {
+    /// `where` for the record (`$1` tenant, `$2` record) or, with a row, its child row (bound as `row_param`).
+    fn filter(&self, row: Option<Uuid>, row_param: &str) -> String {
+        match row {
+            None => format!("t.tenant_id = $1 and t.id = $2{}", self.pred),
+            Some(_) => format!("t.tenant_id = $1 and t.parent_id = $2 and t.id = {row_param}{}", self.pred),
+        }
+    }
+
+    /// The address the code goes to, and the person the field names now, read with the row locked.
+    async fn read(&self, tx: &mut Tx, tenant: Uuid, id: Uuid, field: &str, row: Option<Uuid>) -> Result<Option<(Option<String>, Option<String>)>> {
+        let address = crate::store::field_expr(&self.holder, &self.decl.address, "t").ok_or_else(|| Error::internal("identity address is not stored"))?;
+        let named = crate::store::field_expr(&self.holder, field, "t").ok_or_else(|| Error::internal("identity field is not stored"))?;
+        let sql = format!("select lower(trim(({address})::text)), ({named})::text from {} t where {} for update", self.table, self.filter(row, "$3"));
+        let mut q = sqlx::query_as::<_, (Option<String>, Option<String>)>(sqlx::AssertSqlSafe(sql)).bind(tenant).bind(id);
+        if let Some(r) = row {
+            q = q.bind(r);
+        }
+        Ok(q.fetch_optional(&mut **tx).await?)
+    }
+}
+
+impl Kernel {
+    /// Sends a one-time code to the address identity field `field` of record `id` (on row `row` of a party's people)
+    /// declares, as the record holds it now, so whoever answers it may bind the field to themselves
+    /// ([`Kernel::bind_identity`]). For app code acting for a person with write rights on the record; one live code per
+    /// record, field and row (a new one ends the one before).
+    pub async fn invite_identity(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, field: &str, row: Option<Uuid>) -> Result<crate::messages::Sent> {
+        let ent = self.entity(ctx, entity)?;
+        let scope = crate::ctx::row_scope(ctx, &ent, crate::ctx::Action::Write)?;
+        let doc = self.get_tx(ctx, tx, entity, id, true).await?;
+        if !scope.admits(tx, ctx.tenant, &doc).await? {
+            return Err(Error::NotFound(ent.def.label.clone()));
+        }
+        let spot = identity_spot(ctx, entity, field, row)?;
+        let (address, _) = spot.read(tx, ctx.tenant, id, field, row).await?.ok_or_else(|| Error::NotFound(ent.def.label.clone()))?;
+        let address = address.filter(|a| a.contains('@')).ok_or_else(|| Error::field(&spot.decl.address, "holds no address to send a code to"))?;
+        let to = crate::messages::Recipient { email: Some(address), ..Default::default() };
+        self.send_code(tx, ctx, &identity_purpose(entity, id, field, row), crate::action_link::CODE, &to, "email").await
+    }
+
+    /// Binds the identity field a code was sent for ([`Kernel::invite_identity`]) to the signed-in outside person who
+    /// answered it: the record (or the party's row) is locked, the address it holds now must be the one that proved
+    /// itself, and a field naming someone else already is refused. The proof is used up here.
+    pub async fn bind_identity(&self, ctx: &Ctx, tx: &mut Tx, proof: CodeProof) -> Result<()> {
+        if !ctx.outside || ctx.is_system || ctx.user.is_nil() {
+            return Err(Error::Forbidden("an identity is bound by the person outside who answered its code, signed in".into()));
+        }
+        if proof.tenant != ctx.tenant || proof.at < chrono::Utc::now() - chrono::Duration::minutes(10) {
+            return Err(Error::invalid("this code is no longer good: ask for a new one"));
+        }
+        let Some((entity, id, field, row)) = parse_identity_purpose(&proof.purpose) else {
+            return Err(Error::invalid("this code was not sent to bind a record's person"));
+        };
+        let spot = identity_spot(ctx, &entity, &field, row)?;
+        let (address, named) = spot.read(tx, ctx.tenant, id, &field, row).await?.ok_or_else(|| Error::NotFound(entity.clone()))?;
+        if address.as_deref() != Some(proof.address.as_str()) {
+            return Err(Error::invalid("the address on the record changed since the code was sent: ask for a new one"));
+        }
+        match named.as_deref().filter(|s| !s.is_empty()) {
+            Some(n) if n == ctx.user.to_string() => return Ok(()),
+            Some(_) => return Err(Error::Conflict("this record already names someone else".into())),
+            None => {}
+        }
+        let set = match spot.holder.storage_of(&field) {
+            Some(ferrum_meta::Storage::Column) => format!("{} = $3", crate::ddl::q(&field)),
+            Some(ferrum_meta::Storage::Ext) => format!("ext = jsonb_set(coalesce(ext, '{{}}'::jsonb), array['{field}'], to_jsonb($3::text))"),
+            None => return Err(Error::internal("identity field is not stored")),
+        };
+        let sql = format!("update {} t set {set} where {}", spot.table, spot.filter(row, "$4"));
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(ctx.tenant).bind(id).bind(ctx.user);
+        if let Some(r) = row {
+            q = q.bind(r);
+        }
+        q.execute(&mut **tx).await?;
+        Ok(())
     }
 }

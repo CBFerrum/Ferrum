@@ -642,6 +642,8 @@ impl Kernel {
                     ctx.person_only("changing what agents may do")?;
                     clean.insert(k.clone(), crate::agent::check_settings(self, ctx, v).await?);
                 }
+                // Only Kernel::set_api_level writes the switch, a person at a screen confirming that change (A11 2.3.2).
+                "api" => return Err(Error::field("api", "set it in API access")),
                 other => return Err(Error::field(other, "unknown setting")),
             }
         }

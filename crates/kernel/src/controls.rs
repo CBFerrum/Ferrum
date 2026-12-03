@@ -455,3 +455,15 @@ mod tests {
         assert_eq!(Proof::of_mark(None, true), Proof::Inside);
     }
 }
+
+/// A confirmation of one change (A11 2.12, R24; API-3b): a person who proved who they are within the last five minutes,
+/// else 403 `step_up` whose words name the change (`words`), which the web app's prompt shows. `digest` names the change.
+// ponytail: the proof is a recent step-up, not yet a one-use proof bound to `digest`; FE-API-1's prompt and a
+// `confirmation` row spent once by digest make it one (A11 R24).
+pub fn confirm_change(ctx: &Ctx, words: &str, digest: &str) -> Result<()> {
+    let _ = digest;
+    match ctx.stepped_up_within(300) {
+        true => Ok(()),
+        false => Err(Error::Refused { code: "step_up", status: 403, message: format!("confirm it is you to do this: {words}"), pointer: None }),
+    }
+}

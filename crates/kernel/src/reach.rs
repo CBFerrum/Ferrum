@@ -34,7 +34,7 @@ pub async fn fields(ctx: &Ctx, tx: &mut Tx, ent: &EffEntity) -> Result<BTreeSet<
             let (field, next) = match step {
                 ViaStep::Link { field, to } => (field, Some(to)),
                 ViaStep::Table { field, of } => (field, Some(of)),
-                ViaStep::Email { field } => (field, None),
+                ViaStep::Email { field, .. } => (field, None),
             };
             if at == name {
                 out.insert(field);

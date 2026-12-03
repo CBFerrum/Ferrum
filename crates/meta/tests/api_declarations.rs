@@ -339,3 +339,62 @@ fn customizations_cannot_declare_an_audience() {
     assert!(!schema.entity("Review").unwrap().def.actions.iter().any(|a| a.name == "x_show"), "not added");
     assert!(schema.warnings.iter().any(|w| w.message.contains("audience")), "{:?}", schema.warnings);
 }
+
+// ── API-1b: the floor's money and decision parts (A11 2.3.1 rule 1) ──
+
+/// The shop as a package whose manifest declares `money_tables` (A2-A3 AG-4), with the SQL that makes the table.
+fn money_shop() -> Result<Catalog, String> {
+    let m = MANIFEST.replacen("depends: [core]\n", "depends: [core]\nmoney_tables: [{table: shop_ledger, amount: amount, currency: currency}]\n", 1);
+    let files = BTreeMap::from([
+        ("package.yaml".to_string(), m),
+        ("entities/shop.yaml".to_string(), SHOP.to_string()),
+        ("sql/shop.sql".to_string(), "create table shop_ledger (id uuid primary key, amount numeric(18, 6) not null, currency text not null);\n".to_string()),
+    ]);
+    let p = load_package_files(&files).map_err(|e| e.to_string())?;
+    Catalog::from_packages(vec![core(), p]).map_err(|e| e.to_string())
+}
+
+#[test]
+fn audience_on_a_money_package_is_refused() {
+    // Guard: `floor_package` asks `money_tables` (api.rs).
+    let e = money_shop().map(|_| ()).unwrap_err();
+    assert!(e.contains("money tables") || e.contains("staff only"), "{e}");
+    assert!(e.contains("shop"), "{e}");
+    // The same shop without the money tables loads (the fixture is valid).
+    load("", "", false).expect("no money tables: the shop loads");
+}
+
+#[test]
+fn audience_on_an_operation_a3_classes_decides_is_refused() {
+    // Guard: `decides` in check_package's action loop (api.rs). As `commerce.order_refund.approve_refund`.
+    refused(
+        "        completion: The item is in the cart\n        audience: anyone\n",
+        "        completion: The item is in the cart\n        audience: anyone\n        agent: {money: false, destructive: false, decides: true}\n",
+        "decides",
+    );
+    // The same action classed as deciding nothing loads.
+    load(
+        "        completion: The item is in the cart\n        audience: anyone\n",
+        "        completion: The item is in the cart\n        audience: anyone\n        agent: {money: false, destructive: false, decides: false}\n",
+        false,
+    )
+    .expect("decides: false faces customers");
+}
+
+#[test]
+fn an_overlay_cannot_open_an_operation_that_decides() {
+    // Guard: the same `decides` check, reached for an overlay's `add_action` (the overlay's package is refused).
+    let shop = package(MANIFEST, SHOP).unwrap();
+    let opener = |decides: bool| {
+        package(
+            &format!(
+                "package: opener\nversion: 0.1.0\ndepends: [shop]\noverlays:\n  - entity: WebItem\n    ops:\n      - {{op: add_action, action: {{name: approve, label: Approve, permission: write, contract: {{effect: transactional_action, returns: {{type: object, properties: {{a: {{type: string}}}}}}, completion: Approved, audience: customer, agent: {{money: false, destructive: false, decides: {decides}}}}}}}}}\n"
+            ),
+            "[]",
+        )
+        .unwrap()
+    };
+    let e = Catalog::from_packages(vec![core(), shop.clone(), opener(true)]).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("opener") && e.contains("decides"), "{e}");
+    Catalog::from_packages(vec![core(), shop, opener(false)]).expect("an overlay's action deciding nothing may face customers");
+}

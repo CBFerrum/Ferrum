@@ -760,7 +760,10 @@ async fn traced(mut req: axum::extract::Request, next: axum::middleware::Next) -
         req.headers_mut().insert("x-request-id", id);
     }
     let traceparent = req.headers().get("traceparent").and_then(|v| v.to_str().ok()).filter(|v| valid_traceparent(v)).map(str::to_string);
-    ferrum_kernel::Trace { correlation, traceparent, ..Default::default() }.scope(next.run(req)).await
+    // Every request carries its network (A11 2.14.1, `Trace::network`), the apps' own routes included, and the cell its
+    // mark goes into once its context is made (ferrum_kernel::api).
+    let net = Some(crate::extract::net(&crate::extract::client_ip(req.headers())));
+    ferrum_kernel::api::request_scope(net, ferrum_kernel::Trace { correlation, traceparent, ..Default::default() }.scope(next.run(req))).await
 }
 
 /// `version-traceid-parentid-flags` in lower-case hexadecimal (W3C Trace Context): anything else

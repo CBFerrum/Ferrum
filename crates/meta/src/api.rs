@@ -18,6 +18,26 @@ pub enum Audience {
     Anyone,
 }
 
+/// How open an app is to programs (A11 2.3.2, 2.5): `off` (nothing but people at screens), `server` (secret keys, agents
+/// and every other program, with their rights; every app's default), `public` (customer apps too). Ordered: each opens
+/// what the one before does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    Off,
+    Server,
+    Public,
+}
+
+/// A workspace's `api` setting (A11 2.3.2): each app it names at its level; an app it does not name is at the default.
+/// Written only by `Kernel::set_api_level`; filled into [`crate::Schema`] by the kernel as it loads the schema.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiAccess {
+    #[serde(default)]
+    pub apps: BTreeMap<String, Level>,
+}
+
 /// An entity's record reads for callers outside the workspace. Absent: staff only.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -120,8 +140,95 @@ pub struct OutsideCalls {
     pub operations: Vec<String>,
 }
 
+/// An identity field's declaration (`identity: {verified: true, address: email}`, A11 2.3.1 rule 12): the field (a link
+/// to `User`) names the person, and `address` is the data field of the same record or row a code is sent to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Identity {
+    pub verified: bool,
+    pub address: String,
+}
+
+/// The portal paths that do not end at an identity field and still load (crates/meta/data/unverified-portal-paths.md,
+/// a list that only shrinks: `scripts/identity_paths.py --check`): `(package, role, entity, via)` rows of its table.
+const UNVERIFIED_PORTAL_PATHS: &str = include_str!("../data/unverified-portal-paths.md");
+
+/// Whether `(package, role, entity, via)` is a listed unverified portal path.
+pub fn listed_unverified_path(package: &str, role: &str, entity: &str, via: &str) -> bool {
+    UNVERIFIED_PORTAL_PATHS.lines().any(|l| {
+        let cells: Vec<&str> = l.trim().trim_matches('|').split('|').map(|c| c.trim().trim_matches('`')).collect();
+        cells.len() >= 4 && cells[..4] == [package, role, entity, via]
+    })
+}
+
+/// What is wrong with a portal rule's path (A11 2.3.1 rule 12): it ends at an identity field, or it reaches nothing.
+/// `listed` says whether the rule is on the list of unverified paths (a workspace's own rules never are).
+pub fn portal_path_problem<'a>(perm: &crate::PermissionDef, def: impl Fn(&str) -> Option<&'a EntityDef>, listed: bool) -> Option<String> {
+    let via = perm.via.as_deref()?;
+    let steps = crate::via::resolve(&perm.entity, via, def).ok()?;
+    match steps.last() {
+        Some(crate::via::ViaStep::Email { identity: true, .. }) => None,
+        _ if listed => None,
+        _ => Some(format!(
+            "a portal rule on {} reaches records by {via}, an address someone typed: a portal path ends at an identity field \
+             (a link to User with identity: {{verified: true, address: ...}})",
+            perm.entity
+        )),
+    }
+}
+
+/// What is wrong with identity field `f` of `e` (A11 2.3.1 rule 12): only on a link to `User`, verified, its address a
+/// data or email field of the same record or row.
+fn identity_problem(e: &EntityDef, f: &crate::FieldDef, i: &Identity) -> Option<String> {
+    if f.ftype != FieldType::Link || f.to.as_deref() != Some("User") {
+        return Some(format!("{}.{}: identity is only on a link to User", e.name, f.name));
+    }
+    if !i.verified {
+        return Some(format!("{}.{}: identity is verified: true (it is set by the kernel or bound by a code, never typed)", e.name, f.name));
+    }
+    if !e.fields.iter().any(|a| a.name == i.address && matches!(a.ftype, FieldType::Data | FieldType::Email)) {
+        return Some(format!("{}.{}: identity address {} is no data or email field of {}", e.name, f.name, i.address, e.name));
+    }
+    None
+}
+
 /// The gate codes a refusal's own words may replace (docs/logic/capabilities.md, "Refusals").
 pub const REFUSAL_CODES: &[&str] = &["schema_invalid", "forbidden", "capability_unavailable", "input_changed", "not_found", "conflict", "invalid"];
+
+/// Whether A3 classes action `a` on `e` `decides` (A11 2.3.1 rule 1, API-1b): its contract's `agent.decides`, or its
+/// entity's `agent` block deciding on every operation.
+pub fn decides(e: &EntityDef, a: &ActionDef) -> bool {
+    a.contract.as_ref().and_then(|c| c.agent.as_ref()).and_then(|g| g.decides) == Some(true)
+        || e.agent.as_ref().and_then(|b| b.decides.as_ref()) == Some(&crate::agents::Decides::All(true))
+}
+
+/// The packages no caller outside the workspace reaches (A11 2.3.1 rule 1, 2.9 R3): each holding an `internal` entity,
+/// and each whose manifest declares `money_tables`.
+pub fn floor_packages(schema: &crate::Schema) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = schema.money_packages.clone();
+    out.extend(schema.entities.values().filter(|e| e.def.internal).map(|e| e.package.clone()));
+    out
+}
+
+/// Whether `entity` is on the floor for callers outside (`floor`: [`floor_packages`] of the schema): a ledger, a line,
+/// or an entity of a floor package.
+pub fn floor_entity(schema: &crate::Schema, floor: &BTreeSet<String>, entity: &str) -> bool {
+    schema.entity(entity).is_some_and(|e| matches!(e.def.kind, EntityKind::Ledger | EntityKind::Child) || floor.contains(&e.package))
+}
+
+/// The fields of `e` a caller outside reads (its customer or anyone `api.read` and `api.list` blocks, A11 2.2 "Reads");
+/// none when it declares neither.
+pub fn outside_fields(e: &EntityDef) -> Option<BTreeSet<String>> {
+    let api = e.api.as_ref()?;
+    let mut out = BTreeSet::new();
+    if let Some(r) = &api.read {
+        out.extend(r.fields.iter().cloned());
+    }
+    if let Some(l) = &api.list {
+        out.extend(l.fields.iter().cloned());
+    }
+    (api.read.is_some() || api.list.is_some()).then_some(out)
+}
 
 /// What an operation's `audience` is: its contract's, or staff.
 pub fn audience_of(a: &ActionDef) -> Audience {
@@ -139,9 +246,10 @@ pub(crate) struct Loaded<'a> {
 }
 
 impl Loaded<'_> {
-    /// A package holding an `internal` entity: staff only, whatever it declares (2.9 R3; its money part is API-1b's).
+    /// A package holding an `internal` entity, or one whose manifest declares `money_tables` (A2-A3 AG-4): staff only,
+    /// whatever it declares (2.9 R3; the money part is API-1b's).
     fn floor_package(&self, package: &str) -> bool {
-        self.packages.get(package).is_some_and(|p| p.entities.iter().any(|e| e.internal))
+        self.packages.get(package).is_some_and(|p| p.entities.iter().any(|e| e.internal) || !p.manifest.money_tables.is_empty())
     }
 
     /// An entity no caller outside the workspace reaches (A11 2.3.1 rule 1).
@@ -190,9 +298,14 @@ pub(crate) fn check_package(all: &Loaded, name: &str, p: &Package) -> Result<(),
         }
     }
     for e in &p.entities {
+        for f in &e.fields {
+            if let Some(why) = f.identity.as_ref().and_then(|i| identity_problem(e, f, i)) {
+                return Err(why);
+            }
+        }
         if let Some(api) = &e.api {
             if all.floor(e) {
-                return Err(format!("{}: an entity of a package with internal entities, a ledger or a line is for staff only: no api", e.name));
+                return Err(format!("{}: an entity of a package with internal entities or money tables, a ledger or a line is for staff only: no api", e.name));
             }
             entity_api(all, e, api).map_err(|m| format!("{}: api: {m}", e.name))?;
         }
@@ -203,7 +316,15 @@ pub(crate) fn check_package(all: &Loaded, name: &str, p: &Package) -> Result<(),
     for (e, a, overlay) in actions {
         if audience_of(a) != Audience::Staff && (all.floor(e) || all.floor_package(name)) {
             return Err(format!(
-                "{}action {} on {}: an operation of a package with internal entities, or on a ledger or a line, faces staff only",
+                "{}action {} on {}: an operation of a package with internal entities or money tables, or on a ledger or a line, faces staff only",
+                if overlay { format!("overlay on {}: ", e.name) } else { String::new() },
+                a.name,
+                e.name
+            ));
+        }
+        if audience_of(a) != Audience::Staff && decides(e, a) {
+            return Err(format!(
+                "{}action {} on {}: an operation that decides (its agent block) faces staff only",
                 if overlay { format!("overlay on {}: ", e.name) } else { String::new() },
                 a.name,
                 e.name
@@ -474,6 +595,9 @@ fn outside_calls(all: &Loaded, package: &str, e: &EntityDef, o: &OutsideCalls) -
     for op in &o.operations {
         if !(op == "create" || op == "read" || e.actions.iter().any(|a| &a.name == op)) {
             return Err(format!("operation {op} is create, read or an action of {} its package declares", e.name));
+        }
+        if e.actions.iter().any(|a| &a.name == op && decides(e, a)) {
+            return Err(format!("operation {op} decides: never called for outside"));
         }
     }
     Ok(())

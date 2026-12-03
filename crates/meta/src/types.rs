@@ -1467,6 +1467,10 @@ pub struct FieldDef {
     /// `link_field.target_field`: copied from the linked record when the link changes.
     #[serde(default)]
     pub fetch_from: Option<String>,
+    /// Whose record (or row) this is (A11 2.3.1 rule 12, APIQ-2): a link to `User` set by the kernel at create to the
+    /// outside person creating it, by a person at a screen, or bound by a code sent to the `address` field; never typed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<crate::api::Identity>,
     #[serde(default)]
     pub description: Option<String>,
     /// How forms edit the field where its type alone does not say: `studio_query` for a json field
