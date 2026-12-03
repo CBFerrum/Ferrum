@@ -24,6 +24,22 @@ roles:
     permissions:
       - {entity: Order, read: true, write: true, create: true, delete: true, submit: true, cancel: true}
       - {entity: Notice, read: true, write: true, create: true, delete: true}
+      - {entity: Invite, read: true, write: true, create: true, delete: true}
+"#;
+
+/// A sender that claims and finishes in one step (N12): no sending state.
+const INVITE: &str = r#"name: Invite
+label: Invite
+kind: master
+title_field: subject
+fields:
+  - {name: subject, label: Subject, type: data}
+  - {name: status, label: Status, type: select, options: [Draft, Scheduled, Sent, Bounced, Cancelled], default: Draft}
+agent:
+  money: false
+  decides: false
+  sends: {field: status, waiting: [Scheduled], sending: [], done: [Sent], ended: [Cancelled]}
+  external: [create, update]
 "#;
 
 /// Records the app sends later from a state, as Comms sends a queued mail (A2-A3 2.2 `sends`).
@@ -82,6 +98,7 @@ fn package() -> Package {
         ("entities/order.yaml".to_string(), ENTITY.to_string()),
         ("entities/order_line.yaml".to_string(), LINE.to_string()),
         ("entities/notice.yaml".to_string(), NOTICE.to_string()),
+        ("entities/invite.yaml".to_string(), INVITE.to_string()),
     ]);
     ferrum_meta::catalog::load_package_files(&files).expect("package")
 }
@@ -564,5 +581,40 @@ fn a_versioned_engine_write_in_an_agents_call_is_row_guarded() {
         })
         .await;
         refused(decided, "agent step", "Order update would be decides");
+    });
+}
+
+#[test]
+fn a_one_step_sender_moves_from_waiting_to_done_inside_its_run() {
+    run(async {
+        let (kit, ws, clerk) = workspace("one-step").await;
+        let k = &kit.k;
+        let (_admin, agent) = sender(kit, &ws, &clerk).await;
+        let make = Invocation::new("origintest.invite.create", json!({"values": {"subject": "Join", "status": "Scheduled"}})).key("one-step-1");
+        let id = uid(&agent_run(agent, &[Class::Transactional, Class::External], false, k.invoke(&clerk, make)).await.expect("left waiting").result);
+        let stamp = |k: &Kernel| {
+            let tenant = ws.tenant;
+            async move {
+                let mut tx = k.db.tenant_tx(tenant).await.unwrap();
+                let (status, stamp): (String, Option<Value>) = sqlx::query_as("select status, agent_stamp from e_invite where tenant_id = $1 and id = $2")
+                    .bind(tenant)
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+                (status, stamp.unwrap_or(Value::Null))
+            }
+        };
+        assert!(stamp(k).await.1.is_object(), "stamped with its agent");
+        // Outside its run: FA003.
+        refused(k.update(&clerk, "Invite", id, obj(json!({"status": "Sent"})), None).await, "agent fence", "moves only inside Kernel::restore_record");
+        // Inside it, into a value neither done nor ended: FA006, naming the done values it may move to.
+        let bounced = k.restore_record(ws.tenant, "Invite", id, || k.update(&clerk, "Invite", id, obj(json!({"status": "Bounced"})), None)).await;
+        refused(bounced, "agent fence", "is claimed (Sent) before anything else");
+        // Inside it, straight to done: the stamp cleared.
+        let sent = k.restore_record(ws.tenant, "Invite", id, || k.update(&clerk, "Invite", id, obj(json!({"status": "Sent"})), None)).await;
+        assert!(matches!(sent, Ok(Restored::Done(_))), "a_one_step_sender_moves_from_waiting_to_done_inside_its_run: {sent:?}");
+        assert_eq!(stamp(k).await, ("Sent".to_string(), Value::Null), "sent: the stamp is gone");
     });
 }
