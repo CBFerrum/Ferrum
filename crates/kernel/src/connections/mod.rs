@@ -2962,9 +2962,8 @@ impl Kernel {
 // ── the `call` effect, queued ──
 
 /// Queues a call (the `call` effect with `queue`): made after the transaction commits, retried while the service
-/// says "later", up to [`CALL_ATTEMPTS`].
-/// What an action token for the call is asked for (S14-2): the job keeps the request, never a token,
-/// and makes the token as the call goes.
+/// says "later", up to [`CALL_ATTEMPTS`]. With `token`, what an action token for the call is asked for (S14-2): the job
+/// keeps the request, never a token, and makes the token as the call goes.
 pub(crate) async fn queue_with(tx: &mut Tx, ctx: &Ctx, c: &Call, token: Option<&crate::action_token::TokenRequest>) -> Result<Uuid> {
     let mut job = NewJob::new(CALL_KIND, json!({"call": c, "user": ctx.user, "token": token}));
     job.max_attempts = CALL_ATTEMPTS;
