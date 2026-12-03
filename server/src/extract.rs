@@ -432,7 +432,42 @@ async fn caller_with_app(
         Some(agent) => st.kernel.agent_ctx(&ctx, agent).await?,
         None => ctx,
     };
+    // A browser page's write is from the installed release of its app's interface (S13 P1): bearer calls never are.
+    if from_cookie && !matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS) {
+        ui_current(st, &ctx, headers).await?;
+    }
     Ok((ctx, t.device(), t.app, t.records))
+}
+
+/// `X-Ferrum-UI: {app}@{version}` as a page sends it: the app (`[a-z][a-z0-9_-]{0,63}`) and its version (at most 64
+/// characters); `None` for anything else, which is ignored.
+fn ui_header(headers: &HeaderMap) -> Option<(&str, &str)> {
+    let (app, version) = headers.get("x-ferrum-ui")?.to_str().ok()?.trim().split_once('@')?;
+    let app_ok = app.len() <= 64
+        && app.starts_with(|c: char| c.is_ascii_lowercase())
+        && app.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    let version_ok = (1..=64).contains(&version.len()) && !version.chars().any(|c| c.is_control() || c.is_whitespace());
+    (app_ok && version_ok).then_some((app, version))
+}
+
+/// Refuses a write from a page of an older release of an installed app's interface (409 `ui_outdated`, naming the app,
+/// the version the page has and the one it needs): the platform's own pages, an app not installed, an app whose pages
+/// come from a development server and a `dev` interface pass; reads are never asked.
+async fn ui_current(st: &crate::state::AppState, ctx: &Ctx, headers: &HeaderMap) -> Result<(), ApiError> {
+    let Some((app, have)) = ui_header(headers) else { return Ok(()) };
+    if app == crate::shell::SHELL_APP || have == "dev" {
+        return Ok(());
+    }
+    let Some(installed) = st.apps.shell_apps(ctx.tenant).await?.into_iter().find(|a| a.id == app) else { return Ok(()) };
+    if st.shell.dev_ui(ctx.tenant, app).is_some() || installed.version == have {
+        return Ok(());
+    }
+    Err(ApiError(Error::Refused {
+        code: "ui_outdated",
+        status: 409,
+        message: format!("This page is from an older version of {app}. Reload it."),
+        pointer: Some(serde_json::json!({"app": app, "have": have, "need": installed.version}).to_string()),
+    }))
 }
 
 /// The caller and the browser session behind its credential (`None` for tokens of API clients

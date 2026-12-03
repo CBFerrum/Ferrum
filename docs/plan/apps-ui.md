@@ -1300,7 +1300,11 @@ current tab with a warning that leaving ends it.
 * The platform API is versioned (`/api/v1`); an app's endpoints accept the previous minor of its own UI
   (its CI runs the previous release's UI contract tests against the new backend).
 * A call that cannot be served for an old UI answers `409 ui_outdated`; the kit offers "A new version
-  is available. Reload" and reloads by itself when the tab is idle.
+  is available. Reload" and reloads by itself when the tab is idle. **Built (S13 P1), by exact version:** a
+  cookie-session write whose `X-Ferrum-UI` names another version than the installed release of that app answers
+  409 `{"error"/"code": "ui_outdated", "app", "have", "need"}`; reads, bearer calls, the shell's own pages, an
+  unparsable header, an app served from a development server and a `dev` interface are never refused. No tolerance
+  for the previous minor: upgrades are operator actions and the product is not launched.
 * A failed dynamic import triggers one version check and at most one reload (a sessionStorage guard
   stops loops).
 * While an app's upgrade migrates a workspace, its entry pages show "CRM is being updated" and its API
