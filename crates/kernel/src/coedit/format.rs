@@ -14,7 +14,7 @@ use yrs::{Any, GetString, Map, Out, ReadTxn, Text, Xml, XmlElementRef, XmlFragme
 /// The header and footer fragments: pages 2 on (or all), and the first page's own.
 pub const REGIONS: [&str; 4] = ["header", "footer", "firstHeader", "firstFooter"];
 /// The newest stored format these exporters know.
-pub const FORMAT: i64 = 5;
+pub const FORMAT: i64 = 6;
 
 /// A value as a node keeps it (node attributes are `Out`s).
 pub(super) fn any(v: Option<Out>) -> Option<Any> {
@@ -363,6 +363,15 @@ pub fn origin(o: Option<&str>) -> Option<&str> {
 pub fn chip_date<T: ReadTxn>(e: &XmlElementRef, txn: &T) -> Option<String> {
     match any(e.get_attribute(txn, "date"))? {
         Any::String(s) if s.len() == 10 && chrono::NaiveDate::parse_from_str(&s, "%Y-%m-%d").is_ok() => Some(s.to_string()),
+        _ => None,
+    }
+}
+
+/// An equation's LaTeX source (format 6, `mathInline` and `mathBlock` with `tex`): 1 to 2,000 characters, none below
+/// U+0020; anything else shows nothing. Exporters carry the source, delimited and escaped for their format.
+pub(crate) fn math_tex<T: ReadTxn>(e: &XmlElementRef, txn: &T) -> Option<String> {
+    match any(e.get_attribute(txn, "tex"))? {
+        Any::String(s) if (1..=2000).contains(&s.chars().count()) && !s.chars().any(|c| c < ' ') => Some(s.to_string()),
         _ => None,
     }
 }
@@ -752,6 +761,9 @@ const NODES: [&str; 25] = [
     "pageField",
     "dateChip",
     "columnBreak",
+    // Equations (format 6): their LaTeX source.
+    "mathInline",
+    "mathBlock",
     "text",
 ];
 const MARKS: [&str; 13] = [
@@ -885,6 +897,7 @@ pub fn features<T: ReadTxn>(txn: &T) -> BTreeSet<String> {
                 }
             }
             "pageBreak" => uses("page breaks"),
+            "mathInline" | "mathBlock" => uses("equations"),
             "columnBreak" => uses("columns"),
             "tableOfContents" => uses("contents"),
             "footnoteRef" => uses("footnotes"),
@@ -1306,6 +1319,13 @@ pub(crate) mod fixtures {
         el(&mut txn, &p, "footnoteRef", &[]);
         let note = el(&mut txn, &fragment, "footnote", &[("id", Any::from("orphan1"))]);
         para(&mut txn, &note, &[], "a note nothing refers to");
+        // Equations (format 6): one whose source would close its element, and ones left out (a control character, too
+        // long, not text).
+        let p = para(&mut txn, &fragment, &[], "sum ");
+        el(&mut txn, &p, "mathInline", &[("tex", Any::from("</span><script>alert(1)</script>"))]);
+        el(&mut txn, &p, "mathInline", &[("tex", Any::from("a\u{7}b"))]);
+        el(&mut txn, &fragment, "mathBlock", &[("tex", Any::from("y".repeat(2001)))]);
+        el(&mut txn, &fragment, "mathBlock", &[("tex", Any::from(42))]);
         drop(txn);
         doc
     }

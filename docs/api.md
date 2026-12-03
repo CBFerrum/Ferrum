@@ -524,6 +524,12 @@ Limits: 8 MB per message and 1,200 messages per 10 seconds (closed with `1008`).
 falls 1,024 messages behind is closed with `1013` and resyncs. Other closes: `4400` for a message
 that is not the protocol. Exports: Drive's `GET /api/app/drive/files/{id}/content?format=html|pdf|txt`.
 
+Equations (stored format 6, nodes `mathInline` and `mathBlock` with `tex`, LaTeX source of 1 to 2,000 characters and
+no control character) are exported as their source: plain text and Markdown `$tex$` in a line and `$$tex$$` as a
+block (Markdown writes `<` and `>` as `\lt` and `\gt`); HTML and PDF `<span class="math" data-tex="…">\(…\)</span>`
+and `<div class="math" data-tex="…">\[…\]</div>`, escaped; Word a run in the character style `Math` (Cambria Math),
+a block centred. They are not drawn as mathematics. An equation with any other `tex` is left out.
+
 ## Calendars and contacts — `/api/dav`
 
 `/api/dav/{package}/…` (any method) signs a CalDAV or CardDAV app in with HTTP Basic (the person's email and an app

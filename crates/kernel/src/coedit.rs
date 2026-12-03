@@ -374,6 +374,23 @@ pub fn plain_text(doc: &Doc) -> String {
                     out.push_str(&format::chip_date(&e, txn).unwrap_or_default());
                     return;
                 }
+                // An equation is its source: `$tex$` in a line, `$$tex$$` as a block of its own.
+                if &*tag == "mathInline" {
+                    if let Some(tex) = format::math_tex(&e, txn) {
+                        out.push('$');
+                        out.push_str(&tex);
+                        out.push('$');
+                    }
+                    return;
+                }
+                if &*tag == "mathBlock" {
+                    if let Some(tex) = format::math_tex(&e, txn) {
+                        out.push_str("$$");
+                        out.push_str(&tex);
+                        out.push_str("$$\n");
+                    }
+                    return;
+                }
                 // An image's description and caption are among the document's words.
                 if &*tag == IMAGE {
                     out.push_str(string(e.get_attribute(txn, "alt")).unwrap_or_default().trim());
@@ -580,6 +597,77 @@ mod tests {
         assert!(html(&doc).contains("Due <time datetime=\"2026-12-24\">2026-12-24</time>") && !html(&doc).contains("script"), "{}", html(&doc));
         assert!(markdown(&doc).contains("Due 2026-12-24"), "{}", markdown(&doc));
         assert!(!format::features(&doc.transact()).iter().any(|f| f.starts_with("unknown")), "a node the exporters know");
+    }
+
+    /// A paragraph `E = ` with `tex` inline, and `tex` as a block of its own, in a document of `format`.
+    fn equations(tex: &str, format: f64) -> Doc {
+        use yrs::Map;
+        let doc = new_doc();
+        let fragment = doc.get_or_insert_xml_fragment(FRAGMENT);
+        let page = doc.get_or_insert_map("page");
+        let mut txn = doc.transact_mut();
+        page.insert(&mut txn, "format", Any::from(format));
+        let p = fragment.push_back(&mut txn, XmlElementPrelim::empty("paragraph"));
+        p.push_back(&mut txn, XmlTextPrelim::new("Energy "));
+        p.push_back(&mut txn, XmlElementPrelim::empty("mathInline")).insert_attribute(&mut txn, "tex", tex);
+        fragment.push_back(&mut txn, XmlElementPrelim::empty("mathBlock")).insert_attribute(&mut txn, "tex", tex);
+        drop(txn);
+        doc
+    }
+
+    /// The text of a Word file's body.
+    fn word_body(doc: &Doc) -> String {
+        use std::io::Read;
+        let (file, _) = docx_export(doc, "t", None, &|_| None).unwrap();
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(file)).unwrap();
+        let mut s = String::new();
+        z.by_name("word/document.xml").unwrap().read_to_string(&mut s).unwrap();
+        s
+    }
+
+    #[test]
+    fn equations_are_exported_as_their_source_in_every_format() {
+        let doc = equations("E = mc^2", 6.0);
+        assert_eq!(plain_text(&doc), "Energy $E = mc^2$\n$$E = mc^2$$", "plain and search text");
+        let html = html(&doc);
+        assert!(html.contains("<span class=\"math\" data-tex=\"E = mc^2\">\\(E = mc^2\\)</span>"), "{html}");
+        assert!(html.contains("<div class=\"math\" data-tex=\"E = mc^2\">\\[E = mc^2\\]</div>"), "{html}");
+        let md = markdown(&doc);
+        assert!(md.contains("Energy $E = mc^2$") && md.contains("\n\n$$E = mc^2$$"), "{md}");
+        let word = word_body(&doc);
+        assert!(word.contains("<w:rStyle w:val=\"Math\"/>") && word.contains(">$E = mc^2$<"), "{word}");
+        assert!(word.contains("<w:jc w:val=\"center\"/>") && word.contains(">$$E = mc^2$$<"), "{word}");
+    }
+
+    #[test]
+    fn an_equations_source_is_escaped() {
+        let doc = equations("x</span><script>alert(1)</script>\" onclick=\"y", 6.0);
+        let html = html(&doc);
+        assert!(!html.contains("<script") && !html.contains("\" onclick"), "{html}");
+        assert!(html.contains("data-tex=\"x&lt;/span&gt;&lt;script&gt;"), "{html}");
+        let md = markdown(&doc);
+        assert!(!md.contains('<') && md.contains("\\lt script\\gt "), "no tag a Markdown reader passes through: {md}");
+        assert!(!word_body(&doc).contains("<script"), "Word holds it as text");
+    }
+
+    #[test]
+    fn an_invalid_equation_is_left_out() {
+        for bad in ["y".repeat(2001), "a\u{7}b".to_string(), String::new()] {
+            let doc = equations(&bad, 6.0);
+            assert_eq!(plain_text(&doc), "Energy", "{bad:?}");
+            assert!(!html(&doc).contains("math"), "{bad:?}");
+            assert!(!markdown(&doc).contains('$'), "{bad:?}");
+            assert!(!word_body(&doc).contains("Math\"/>"), "{bad:?}");
+        }
+        assert!(plain_text(&equations(&"y".repeat(2000), 6.0)).contains("$$"), "2,000 characters is the most");
+    }
+
+    #[test]
+    fn format_six_is_known() {
+        let newer = |d: &Doc| format::features(&d.transact()).into_iter().any(|f| f.starts_with("content from a newer version of Docs"));
+        assert!(!newer(&equations("x", 6.0)), "format 6 is this version's");
+        assert!(newer(&equations("x", 7.0)), "format 7 is not");
+        assert!(!format::features(&equations("x", 6.0).transact()).iter().any(|f| f.starts_with("unknown")), "nodes the exporters know");
     }
 
     #[test]
