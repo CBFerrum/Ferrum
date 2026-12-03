@@ -63,6 +63,8 @@ pub struct Door {
     bodies: Arc<Mutex<Bodies>>,
     /// Requests shed, by bound (`ferrum_api_door_shed_total{bound}`).
     pub shed: Mutex<HashMap<&'static str, u64>>,
+    /// Visitors' cacheable answers (API-6, R17).
+    pub cache: crate::api_cache::MicroCache,
 }
 
 #[derive(Clone)]
@@ -102,6 +104,7 @@ impl Door {
             networks: Mutex::new(HashMap::new()),
             bodies: Arc::new(Mutex::new(Bodies::default())),
             shed: Mutex::new(HashMap::new()),
+            cache: Default::default(),
         }
     }
 
@@ -724,13 +727,80 @@ async fn invoke(
 ) -> ApiResult<Response> {
     let st = app_state(&app)?;
     let f = front(&st, &value, &method, &headers).await?;
-    let origin = f.origin.clone();
-    let answer = invoke_with(&st, f, &id, method, query, &headers, body).await;
-    Ok(with_cors(answer.unwrap_or_else(IntoResponse::into_response), origin.as_deref()))
+    let (origin, key, net) = (f.origin.clone(), f.key.clone(), f.net.clone());
+    let started = Instant::now();
+    let mut noted = Noted { recording: key.log_until.is_some_and(|u| chrono::Utc::now() < u), ..Default::default() };
+    let answer = invoke_with(&st, f, &id, method.clone(), query, &headers, body, &mut noted).await;
+    let (code, message) = match &answer {
+        Err(e) => (Some(e.0.code()), Some(e.0.to_string())),
+        Ok(_) => (None, None),
+    };
+    let res = answer.unwrap_or_else(IntoResponse::into_response);
+    // Counted for the key and its app; logged when refused (no bodies) or while the key records (API-6, A11 2.14.9).
+    st.kernel
+        .note_call(ferrum_kernel::api_usage::Call {
+            tenant: key.tenant_id,
+            key: key.id,
+            method: if method == Method::GET { "GET" } else { "POST" },
+            operation: &id,
+            status: res.status().as_u16(),
+            code,
+            message: message.as_deref(),
+            ms: started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32,
+            request_id: headers.get("x-request-id").and_then(|v| v.to_str().ok()).unwrap_or_default(),
+            address: Some(&net),
+            customer: noted.customer,
+            recording: noted.recording,
+            input: noted.input.as_ref(),
+            output: noted.output.as_ref(),
+            deprecated: noted.deprecated,
+        })
+        .await;
+    Ok(with_cors(res, origin.as_deref()))
 }
 
-async fn invoke_with(st: &AppState, f: Front, id: &str, method: Method, query: Vec<(String, String)>, headers: &HeaderMap, body: Body) -> ApiResult<Response> {
+/// What a door call leaves for its count and its log.
+#[derive(Default)]
+struct Noted {
+    recording: bool,
+    customer: Option<Uuid>,
+    input: Option<Value>,
+    output: Option<Value>,
+    deprecated: bool,
+}
+
+/// A cached answer (A11 2.11): 304 when the caller holds its `ETag`, else its body; public for its `cache` seconds.
+fn cached_answer(e: &crate::api_cache::Entry, headers: &HeaderMap, version: &'static str) -> Response {
+    let held = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|t| t.trim() == e.etag || t.trim() == "*"));
+    let mut res = match held {
+        true => StatusCode::NOT_MODIFIED.into_response(),
+        false => ([(header::CONTENT_TYPE, "application/json")], e.body.clone()).into_response(),
+    };
+    let h = res.headers_mut();
+    h.insert("ferrum-version", HeaderValue::from_static(version));
+    if let Ok(v) = HeaderValue::from_str(&e.etag) {
+        h.insert(header::ETAG, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&format!("public, max-age={}, stale-if-error={}", e.max_age, crate::api_cache::STALE_SECS)) {
+        h.insert(header::CACHE_CONTROL, v);
+    }
+    h.insert(header::VARY, HeaderValue::from_static("Origin, Ferrum-Version"));
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn invoke_with(
+    st: &AppState,
+    f: Front,
+    id: &str,
+    method: Method,
+    query: Vec<(String, String)>,
+    headers: &HeaderMap,
+    body: Body,
+    noted: &mut Noted,
+) -> ApiResult<Response> {
     let customer = customer_of(st, headers, &f.key).await?;
+    noted.customer = customer.as_ref().map(|c| c.user);
     let handles: Vec<String> = headers
         .get("ferrum-handle")
         .and_then(|v| v.to_str().ok())
@@ -757,6 +827,25 @@ async fn invoke_with(st: &AppState, f: Front, id: &str, method: Method, query: V
             }
         }
     };
+    if noted.recording {
+        noted.input = Some(input.clone());
+    }
+    // A visitor's cacheable read (R17): after `admits` and the visitor's rights, the micro-cache answers before any turn.
+    let declared = id.rsplit('.').next().and_then(|action| {
+        schema.entities.values().flat_map(|e| e.def.actions.iter()).find(|a| a.name == action).and_then(|a| a.contract.as_ref()).and_then(|c| c.cache)
+    });
+    let cache_key = match crate::api_cache::cacheable(customer.is_some(), !handles.is_empty(), method == Method::GET, declared) {
+        true => {
+            let rights = st.kernel.door_cacheable(&f.key, id).await?;
+            let canonical: Vec<String> = query.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            let k = crate::api_cache::key(f.key.tenant_id, schema.version, f.key.id, f.version, id, &rights, &canonical.join("&"));
+            if let Some(e) = st.door.cache.fresh(&k) {
+                return Ok(cached_answer(&e, headers, f.version));
+            }
+            Some(k)
+        }
+        false => None,
+    };
     let lane = match (customer.is_some(), method == Method::GET) {
         (true, _) => Lane::Customer,
         (false, true) => Lane::Read,
@@ -779,7 +868,24 @@ async fn invoke_with(st: &AppState, f: Front, id: &str, method: Method, query: V
         customer,
         client_ip: f.ip.clone(),
     };
-    let a = st.kernel.customer_door(req).await?;
+    let a = match st.kernel.customer_door(req).await {
+        Ok(a) => a,
+        // The database erring: a cacheable read is answered from what was cached, up to 300 s past fresh.
+        Err(e) if e.status() >= 500 => match cache_key.as_deref().and_then(|k| st.door.cache.stale(k)) {
+            Some(stale) => return Ok(cached_answer(&stale, headers, f.version)),
+            None => return Err(ApiError(e)),
+        },
+        Err(e) => return Err(ApiError(e)),
+    };
+    noted.deprecated = a.deprecated.is_some();
+    if noted.recording {
+        noted.output = Some(a.receipt.clone());
+    }
+    if let (Some(k), Some(secs)) = (cache_key, a.cache) {
+        let body = serde_json::to_vec(&a.receipt).map_err(|e| ApiError(Error::internal(e)))?;
+        let e = st.door.cache.put(k, body.into(), secs);
+        return Ok(cached_answer(&e, headers, f.version));
+    }
     let mut res = Json(a.receipt).into_response();
     let h = res.headers_mut();
     h.insert("ferrum-version", HeaderValue::from_static(f.version));
@@ -794,18 +900,23 @@ async fn invoke_with(st: &AppState, f: Front, id: &str, method: Method, query: V
             h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
         }
     }
-    if let Some((since, sunset)) = a.deprecated {
-        let at = since.and_hms_opt(0, 0, 0).map(|d| d.and_utc().timestamp()).unwrap_or_default();
-        if let Ok(v) = HeaderValue::from_str(&format!("@{at}")) {
-            h.insert("deprecation", v);
-        }
-        if let Some(v) =
-            sunset.and_then(|s| s.and_hms_opt(0, 0, 0)).and_then(|d| HeaderValue::from_str(&d.and_utc().format("%a, %d %b %Y %H:%M:%S GMT").to_string()).ok())
-        {
-            h.insert("sunset", v);
-        }
+    if let Some(d) = a.deprecated {
+        deprecation_headers(h, d);
     }
     Ok(res)
+}
+
+/// `Deprecation: @{epoch of deprecated_since}` (RFC 9745) and `Sunset: {HTTP-date}` (RFC 8594), on both doors (A11 2.10).
+pub fn deprecation_headers(h: &mut HeaderMap, (since, sunset): (chrono::NaiveDate, Option<chrono::NaiveDate>)) {
+    let at = since.and_hms_opt(0, 0, 0).map(|d| d.and_utc().timestamp()).unwrap_or_default();
+    if let Ok(v) = HeaderValue::from_str(&format!("@{at}")) {
+        h.insert("deprecation", v);
+    }
+    if let Some(v) =
+        sunset.and_then(|s| s.and_hms_opt(0, 0, 0)).and_then(|d| HeaderValue::from_str(&d.and_utc().format("%a, %d %b %Y %H:%M:%S GMT").to_string()).ok())
+    {
+        h.insert("sunset", v);
+    }
 }
 
 /// `GET /api/pk/{key}/capabilities`: what the caller may call, the key's audience view.

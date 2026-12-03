@@ -1,4 +1,5 @@
 //! Ferrum HTTP server (Loco).
+pub mod api_cache;
 pub mod app;
 pub mod appmgr;
 pub mod appmgr_mcp;

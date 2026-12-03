@@ -11,6 +11,7 @@ pub mod action_token;
 pub mod actions;
 pub mod agent;
 pub mod api;
+pub mod api_usage;
 pub mod approvals;
 pub mod apps;
 pub mod audit;
@@ -382,6 +383,9 @@ pub struct Kernel {
     pub(crate) chat_answers: std::sync::atomic::AtomicBool,
     /// Agents shut out of this kernel as a build without them shuts them out (crate::agent::Kernel::close_agents).
     pub(crate) agents_closed: std::sync::atomic::AtomicBool,
+    /// Calls counted and logged through the doors, waiting to be written (crate::api_usage; flushed each minute by
+    /// [`Kernel::spawn_usage_flush`]).
+    pub(crate) usage: api_usage::Usage,
 }
 
 impl Kernel {
@@ -567,6 +571,7 @@ impl Kernel {
             sinks: Default::default(),
             chat_answers: Default::default(),
             agents_closed: Default::default(),
+            usage: Default::default(),
         });
         kernel.notice_restore().await?;
         Ok(kernel)
@@ -660,6 +665,7 @@ impl Kernel {
         let purged = step("purging events", self.purge_old_events(self.settings.event_retention_days).await)
             + step("purging operation receipts", self.purge_receipts().await)
             + step("purging the customer door's old handles", self.purge_handles().await)
+            + step("the API's calls: written, kept 7 days, bodies 24 hours; deprecated uses told", self.api_upkeep().await)
             + step("blanking the assistant's old tool results", self.purge_tool_results().await)
             + step("purging OAuth codes, tokens and clients", self.oauth_purge().await)
             + step("purging OpenID codes and sign-ins", self.openid_purge().await)

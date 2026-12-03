@@ -520,6 +520,20 @@ impl Kernel {
         Ok((Some(call), Some(key)))
     }
 
+    /// What the server's micro-cache asks before it answers a visitor's cacheable read through `key` (A11 2.11, R17): the
+    /// visitor may call `id` now (the switch, the key, the audience, the floor, the visitor roles' rights; any refusal the
+    /// door's one 404), and what the answer depends on beside the input: the operation's version and a digest of the
+    /// visitor's rights, part of the cache's key, so no answer outlives a change of them.
+    pub async fn door_cacheable(&self, key: &PublishableKey, id: &str) -> Result<String> {
+        crate::api::own_scope(None, async {
+            let ctx = self.visitor_ctx(key, "cache".into()).await?;
+            let cap = self.capability_as(&ctx, id, false).map_err(|_| gone(id))?;
+            let rights = serde_json::to_vec(&*ctx.perms).map_err(Error::internal)?;
+            Ok(format!("{}|{}", cap.version, hex::encode(&Sha256::digest(&rights)[..16])))
+        })
+        .await
+    }
+
     /// `ctx` within the apps the switch leaves `public`, the request marked as the door's (R1, R18).
     fn door_marked(&self, ctx: Ctx, key: &PublishableKey) -> Ctx {
         crate::api::mark_call(crate::api::ApiCall::of_door(crate::api::audience(&ctx), key.id, key.apps.clone(), key.origins.clone()));

@@ -11,6 +11,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use ferrum_kernel::api::{Level, Narrowing};
+use ferrum_kernel::api_usage::KeyKind;
 use loco_rs::app::AppContext;
 use loco_rs::controller::Routes;
 use serde::Deserialize;
@@ -142,6 +143,59 @@ async fn renderer(Auth(ctx): Auth, State(app): State<AppContext>, Path(id): Path
         .into_response())
 }
 
+// ── What keys did (API-6, A11 2.10, 2.12) ──
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    hours: i64,
+}
+
+/// `POST /api/auth/api_keys/{id}/log {hours ≤ 24}`: the key records every call until then (its owner or an administrator).
+async fn record_api_key(Auth(ctx): Auth, State(app): State<AppContext>, Path(id): Path<Uuid>, Json(r): Json<Record>) -> ApiResult<Response> {
+    Ok(Json(app_state(&app)?.kernel.set_key_log(&ctx, KeyKind::Secret, id, r.hours).await?).into_response())
+}
+
+/// `POST /api/admin/publishable-keys/{id}/log {hours ≤ 24}` (an administrator).
+async fn record_publishable(Auth(ctx): Auth, State(app): State<AppContext>, Path(id): Path<Uuid>, Json(r): Json<Record>) -> ApiResult<Response> {
+    Ok(Json(app_state(&app)?.kernel.set_key_log(&ctx, KeyKind::Publishable, id, r.hours).await?).into_response())
+}
+
+/// `GET /api/api-keys/{id}/log` → `{id, log_until, recording, calls}`: whoever may manage the key.
+async fn api_key_log(Auth(ctx): Auth, State(app): State<AppContext>, Path(id): Path<Uuid>) -> ApiResult<Response> {
+    Ok(Json(app_state(&app)?.kernel.key_log(&ctx, KeyKind::Secret, id).await?).into_response())
+}
+
+/// `GET /api/publishable-keys/{id}/log` → `{id, log_until, recording, calls}`: an administrator.
+async fn publishable_log(Auth(ctx): Auth, State(app): State<AppContext>, Path(id): Path<Uuid>) -> ApiResult<Response> {
+    Ok(Json(app_state(&app)?.kernel.key_log(&ctx, KeyKind::Publishable, id).await?).into_response())
+}
+
+#[derive(Deserialize)]
+struct CallsQ {
+    key: Option<Uuid>,
+    status: Option<String>,
+    limit: Option<i64>,
+}
+
+/// `GET /api/api-calls?key=&status=ok|refused|failed&limit≤200` → `{calls: [{id, at, key, operation, method, status, code,
+/// error, message, duration_ms, input?, output?}]}`: a person's own keys' calls, an administrator's of every key.
+async fn api_calls(Auth(ctx): Auth, State(app): State<AppContext>, axum::extract::Query(q): axum::extract::Query<CallsQ>) -> ApiResult<Response> {
+    let calls = app_state(&app)?.kernel.api_calls(&ctx, q.key, q.status.as_deref(), q.limit.unwrap_or(100)).await?;
+    Ok(Json(json!({"calls": calls})).into_response())
+}
+
+/// The routes of what keys did, outside `/api/admin`.
+pub fn usage_routes() -> Routes {
+    use axum::routing::{get, post};
+    Routes::new()
+        .prefix("/api")
+        .add("/api-calls", get(api_calls))
+        .add("/api-keys/{id}/log", get(api_key_log))
+        .add("/publishable-keys/{id}/log", get(publishable_log))
+        .add("/auth/api_keys/{id}/log", post(record_api_key))
+}
+
 pub fn routes() -> Routes {
     use axum::routing::{delete, get, post, put};
     Routes::new()
@@ -154,4 +208,5 @@ pub fn routes() -> Routes {
         .add("/publishable-keys", get(publishable).post(create_publishable))
         .add("/publishable-keys/{id}", delete(revoke_publishable).patch(update_publishable))
         .add("/publishable-keys/{id}/renderer", post(renderer))
+        .add("/publishable-keys/{id}/log", post(record_publishable))
 }

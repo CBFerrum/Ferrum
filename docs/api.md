@@ -1472,6 +1472,33 @@ The gate's catalog over REST in every workspace, Studio or not (docs/logic/capab
 * `POST /api/capabilities/{id}/invoke` `{input, version?}`, with `Idempotency-Key` (required when it changes
   something) → its receipt; the same key and input again answers `repeated: true`; the gate's refusals otherwise.
 
+### What keys did: usage, calls, recording (A11 2.10, 2.14.9; API-6)
+
+Every call of a secret key at `/api/capabilities/{id}/invoke` and every call through a publishable key's door is counted
+per key, per app and per UTC day; the sign-in routes are not. A secret key with `per_day` is refused past it with 429
+`quota` until midnight UTC.
+
+* `GET /api/api-calls?key=&status=ok|refused|failed&limit=` (at most 200) → `{calls: [{id, at, key, operation, method,
+  status, code, error, message, duration_ms, input?, output?}]}`: `status` is `ok` (below 400), `refused` (4xx) or
+  `failed` (5xx), `code` the HTTP status. A person reads their own keys' calls; an administrator every key's. Refusals
+  are kept (at most 60 a minute a key, without bodies); every call only while the key records. Kept 7 days, bodies 24 hours.
+* `POST /api/auth/api_keys/{id}/log {hours}` (the key's owner or an administrator, at a screen) and
+  `POST /api/admin/publishable-keys/{id}/log {hours}` (an administrator) → `{id, log_until}`: the key records every call
+  for 1 to 24 hours. Off by default. A recorded input has its secret parameters, secret fields and anything named a
+  password, secret or token written as `[redacted]`; a recorded answer has no `handle` and no answer-once value; each at
+  most 16 KiB.
+* `GET /api/api-keys/{id}/log`, `GET /api/publishable-keys/{id}/log` → `{id, log_until, recording, calls}`: whoever may
+  manage that key.
+* `GET /api/admin/api` carries each key's (and publishable key's) `calls_30d` and `refused_30d`, each app's `calls_30d`
+  and `last_call`, and `deprecated` (the deprecated operations keys still call).
+* A deprecated operation answers `Deprecation: @{epoch}` and `Sunset: {date}` on both doors; the key's owner (an
+  integration's or a publishable key's: the administrators) is told once at first use and again 14 days before the
+  sunset (`api_deprecation`).
+* The customer door caches a visitor's `GET` of an operation that declares `cache` (no customer token, no handle):
+  `ETag`, `Cache-Control: public, max-age={cache}, stale-if-error=300`, `Vary: Origin, Ferrum-Version`; `If-None-Match`
+  answers 304. Each replica keeps it 60 s at most, per key and per the visitor's rights, and serves it up to 300 s more
+  only while the database errs. Everything else is `private, no-store`.
+
 ## Installation-wide callbacks — `POST /api/callbacks/{package}/{name}` (S14-3)
 
 For a service that calls one address whichever workspace it is about (a phone provider's events, a media server's

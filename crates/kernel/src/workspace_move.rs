@@ -71,6 +71,8 @@ pub enum Run {
 /// lives for minutes (codes, sign-in flows, direct uploads in progress), and the slugs retired here, which are this
 /// installation's record of the names it gave out (crate::shell::retire_slug): a workspace coming back finds its own.
 pub(crate) const LEFT_BEHIND: &[&str] = &[
+    // A key's calls are logs (A11 2.3.3): they stay with the replica set that answered them.
+    "api_call",
     "user_session",
     "push_subscription",
     "oauth_code",

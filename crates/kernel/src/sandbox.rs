@@ -39,6 +39,10 @@ const NOT_COPIED: &[&str] = &[
     // The customer door's keys and handles (A11 2.3.3): a sandbox's keys are made there, `pk_test_`.
     "publishable_key",
     "record_handle",
+    // What keys did (API-6): the live workspace's, not the sandbox's.
+    "api_call",
+    "api_usage",
+    "api_deprecated_use",
     "change_confirmation",
     "audit_event",
     "audit_anchor",

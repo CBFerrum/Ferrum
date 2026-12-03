@@ -4830,6 +4830,15 @@ Backups taken before the deletion still hold the workspace until they expire. Sa
 What devices may keep for people to work without a connection (a till's price book; work done
 offline until it is sent) follows one policy, set per workspace: [offline.md](offline.md).
 
+## API usage, logs and caching (API-6)
+
+Each replica counts the calls programs make through `/api/capabilities` and the customer door in memory and writes them
+each minute and at shutdown (`api_usage`, `api_call`, `api_deprecated_use`); a crashed replica loses at most a minute
+of counts. The daily maintenance deletes calls older than 7 days, blanks their bodies after 24 hours and tells the
+owners of keys still calling a deprecated operation. A CDN in front of the customer door may keep what it answers with
+`Cache-Control: public` (a visitor's cacheable reads only, `Vary: Origin, Ferrum-Version`); nothing else it answers is
+cacheable. A sandbox copies none of the three tables; a workspace's move leaves `api_call` behind.
+
 ## Routine tasks
 
 ```bash

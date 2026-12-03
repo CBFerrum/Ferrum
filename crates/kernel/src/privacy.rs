@@ -861,6 +861,9 @@ impl Kernel {
             if is_admin {
                 return Err(Error::invalid("this person is an administrator; take that away first"));
             }
+            // The calls they made as a customer through the door (API-6): what was buffered is written first, then gone.
+            self.flush_api_usage().await?;
+            sqlx::query("delete from api_call where tenant_id = $1 and customer = $2").bind(ctx.tenant).bind(id).execute(&mut *tx).await?;
         }
         let (mut erased, mut retained, mut held, mut journal, mut events, mut files) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0u64, 0u64);
         for (def, ids) in reached(ctx, &mut tx, &emails, phone.as_deref()).await? {

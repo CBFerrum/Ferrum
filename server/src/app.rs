@@ -530,6 +530,8 @@ impl Hooks for App {
         if state.kernel.booted.guest.is_none() {
             listeners.push(state.kernel.spawn_restore_marker(state.shutdown.subscribe()));
         }
+        // What keys did through the doors, written each minute and at shutdown (API-6).
+        listeners.push(state.kernel.spawn_usage_flush(state.shutdown.subscribe()));
         // Object storage, asked again until it has answered (readiness) and then every thirty seconds (the metric).
         listeners.push(crate::store::spawn_health(state.objects.clone(), state.shutdown.subscribe()));
         listeners.push(state.plugins.sockets.spawn_listener(state.kernel.db.clone(), state.shutdown.subscribe()));
@@ -700,6 +702,7 @@ impl Hooks for App {
             .add_route(controllers::prefs::routes())
             .add_route(controllers::admin::routes())
             .add_route(controllers::api_admin::routes())
+            .add_route(controllers::api_admin::usage_routes())
             .add_route(controllers::client_api::routes())
             .add_route(controllers::jobs::routes())
             .add_route(controllers::connect::routes())

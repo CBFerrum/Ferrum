@@ -651,6 +651,8 @@ impl crate::Kernel {
         let schema = &ctx.schema;
         let effective = levels(self, schema);
         let depends = app_depends(self, schema);
+        // Calls of the last 30 days, this workspace's only (API-6).
+        let (by_key, by_app) = self.usage_30d(ctx.tenant).await?;
         let mut apps = Vec::new();
         for (app, eff) in &effective {
             let deps: Vec<&String> = depends.get(app).into_iter().flatten().collect();
@@ -680,7 +682,8 @@ impl crate::Kernel {
                 "app": app, "name": app,
                 "level": level_word(schema.api.apps.get(app).copied().unwrap_or(DEFAULT_LEVEL)), "effective": level_word(*eff),
                 "closed_by": closed_by, "depends_on": deps, "site": site,
-                "operations": {"customer": customer, "anyone": anyone}, "last_call": null, "calls_30d": null,
+                "operations": {"customer": customer, "anyone": anyone},
+                "last_call": by_app.get(app.as_str()).and_then(|a| a.1), "calls_30d": by_app.get(app.as_str()).map_or(0, |a| a.0),
             }));
         }
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
@@ -692,8 +695,18 @@ impl crate::Kernel {
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
+        // Each key with its calls and refusals of the last 30 days.
+        let counted = |mut k: serde_json::Value| {
+            let n = k["id"].as_str().and_then(|i| i.parse::<Uuid>().ok()).and_then(|i| by_key.get(&i)).copied().unwrap_or_default();
+            k["calls_30d"] = serde_json::json!(n.0);
+            k["refused_30d"] = serde_json::json!(n.1);
+            k
+        };
+        let keys: Vec<serde_json::Value> = keys.into_iter().map(counted).collect();
+        let publishable: Vec<serde_json::Value> = self.publishable_keys(ctx).await?.into_iter().map(counted).collect();
         Ok(serde_json::json!({
-            "apps": apps, "keys": keys, "publishable": self.publishable_keys(ctx).await?, "integrations": self.integrations(ctx).await?, "deprecated": [],
+            "apps": apps, "keys": keys, "publishable": publishable, "integrations": self.integrations(ctx).await?,
+            "deprecated": self.deprecated_uses(ctx.tenant).await?,
         }))
     }
 }

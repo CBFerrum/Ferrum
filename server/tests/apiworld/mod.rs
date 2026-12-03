@@ -185,13 +185,24 @@ fn acting_for(ctx: &Ctx) -> Ctx {
     c
 }
 
-/// The shop's items: `stock` answers how many are left.
+/// The shop's items: `stock` answers how many are left; `quote` a price, or 503 while [`QUOTE_DOWN`] holds (the database
+/// erring, as the micro-cache sees it).
 struct Items;
+
+/// While set, `shop.item.quote` answers 503 (api_cache_it).
+pub static QUOTE_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[async_trait]
 impl ferrum_kernel::DocHook for Items {
     async fn action(&self, _: &mut ferrum_kernel::HookCtx<'_>, name: &str, _: &ferrum_kernel::Doc, _: &Value) -> ferrum_kernel::Result<Option<Value>> {
-        Ok((name == "stock").then(|| json!({"left": 7})))
+        if name == "quote" && QUOTE_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ferrum_kernel::Error::Unavailable("the database is not answering".into()));
+        }
+        Ok(match name {
+            "stock" => Some(json!({"left": 7})),
+            "quote" => Some(json!({"total": "19.00"})),
+            _ => None,
+        })
     }
 }
 

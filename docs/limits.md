@@ -301,3 +301,16 @@ is deliberate for now, not a bug; when one matters to you, it is the place to st
   fonts, so non-Latin names render poorly; emailed links are readable by Mail managers (use access
   codes); without the Mail app, the signed PDF is emailed only when the server's mailer can
   attach files.
+
+## API usage and logs (API-6)
+
+| What | Limit |
+|---|---|
+| A secret key's calls a UTC day | its `per_day` (none by default); past it 429 `quota` until midnight UTC |
+| Refusals logged a key | 60 a minute (the rest counted only) |
+| A key's recording | 1 to 24 hours at a time, off by default |
+| A recorded input or answer | 16 KiB (past it `{"truncated": true}`) |
+| Calls kept | 7 days; their bodies 24 hours |
+| Calls waiting to be written, a replica | 10,000 (past it dropped and counted) |
+| The customer door's micro-cache | 60 s fresh, 300 s stale only while the database errs; 256 KiB an answer, 64 MiB a replica |
+
