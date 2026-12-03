@@ -1449,7 +1449,7 @@ pub(crate) fn checked_input(ctx: &Ctx, cap: &Capability, input: &Value) -> Resul
     if let Operation::Action(name) = &cap.operation
         && let Some(a) = crate::receipt::action_def(ctx, cap.entity.as_deref().unwrap_or_default(), name)
     {
-        let checked = crate::doc::given_params(&a.name, &a.params, input.get("params").unwrap_or(&Value::Null))?;
+        let checked = crate::doc::checked_params(&a.name, &a.params, input.get("params").unwrap_or(&Value::Null))?;
         if let Some(o) = input.as_object_mut() {
             o.insert("params".into(), checked);
         }

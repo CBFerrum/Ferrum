@@ -1021,9 +1021,10 @@ fn a_business_approval_asked_by_an_agent_completes_as_it() {
         assert!(r.request.is_none(), "not the agent's request: the business's approval: {r:?}");
         let lead = at_screen(g.k(), &lead).await;
         g.k().decide_approval(&lead, "GateNote", note, true, Some("fine")).await.expect("the lead approves");
+        assert_eq!(g.k().get(&g.owner, "GateNote", note, false).await.unwrap()["body"], json!("stamped"), "the approved action ran");
         let by: Option<Uuid> = g
             .scalar(&format!(
-                "select agent_id from audit_event where tenant_id = $1 and record_id = '{note}' and diff::text like '%stamped%' order by id desc limit 1"
+                "select agent_id from audit_event where tenant_id = $1 and record_id = '{note}' and action = 'action:stamp' order by id desc limit 1"
             ))
             .await;
         assert_eq!(by, Some(g.agent), "it completed as the agent that asked");
@@ -1452,7 +1453,17 @@ fn an_approved_reactions_money_moves_and_is_counted() {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert_eq!(g.docstatus(invoice).await, 1, "the reaction ran as the approved request (L5)");
+        let outbox: Vec<(String, bool, i32, Option<String>, bool)> = {
+            let mut tx = g.k().db.system_tx().await.unwrap();
+            let rows = sqlx::query_as("select topic, processed_at is not null, attempts, last_error, dead from outbox where tenant_id = $1 order by id")
+                .bind(g.ws.tenant)
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            rows
+        };
+        assert_eq!(g.docstatus(invoice).await, 1, "the reaction ran as the approved request (L5): {outbox:?}");
         assert_eq!(g.spent("EUR").await, 40.0, "its money counted (guard: queued-money-counted)");
         let on_its_day: bool = g.scalar("select bool_and(day = (now() at time zone 'Pacific/Kiritimati')::date) from agent_spend where tenant_id = $1").await;
         assert!(on_its_day, "on the workspace's day, as the gate counts it (guard: queued-day-is-the-workspaces)");

@@ -1383,7 +1383,7 @@ impl Kernel {
         let scope = crate::ctx::action_gate(ctx, &ent, def)?;
         // Required, undeclared and shape are refused here, before an approval parks anything (approval-params); every
         // later use (its guard, the request, its effects, the app's handler) gets the checked value only (API-0 part B).
-        let checked = given_params(action, &def.params, params)?;
+        let checked = checked_params(action, &def.params, params)?;
         let params = &checked;
         let doc = self.load_marked(tx, ctx, &ent, id, !def.read_only).await?.ok_or_else(|| Error::NotFound(ent.def.label.clone()))?;
         if !scope.admits(tx, ctx.tenant, &doc).await? {
@@ -2968,6 +2968,17 @@ pub(crate) async fn raised_linked(tx: &mut Tx, ctx: &Ctx, ent: &EffEntity, doc: 
 /// null for nothing), refused when a required one is missing or empty or one it does not ask for is sent: the server
 /// says so, not only the form (BD-19).
 pub(crate) fn given_params(action: &str, declared: &[ferrum_meta::ActionParam], params: &Value) -> Result<Value> {
+    let Value::Object(mut given) = checked_params(action, declared, params)? else { return Err(Error::internal("checked params are an object")) };
+    // One it asks for and was not given reads as null, so an expression may ask about it.
+    for p in declared {
+        given.entry(p.name.clone()).or_insert(Value::Null);
+    }
+    Ok(Value::Object(given))
+}
+
+/// [`given_params`]' checks alone: what was given, as given. An action's expressions keep `has(params.x)` false for a
+/// parameter not sent (API-0 part B checks every door without changing what an action's effects read).
+pub(crate) fn checked_params(action: &str, declared: &[ferrum_meta::ActionParam], params: &Value) -> Result<Value> {
     let given = match params {
         Value::Null => Map::new(),
         Value::Object(m) => m.clone(),
@@ -2982,11 +2993,6 @@ pub(crate) fn given_params(action: &str, declared: &[ferrum_meta::ActionParam], 
         return Err(Error::Validation(errors));
     }
     shaped(declared, params)?;
-    // One it asks for and was not given reads as null, so an expression may ask about it.
-    let mut given = given;
-    for p in declared {
-        given.entry(p.name.clone()).or_insert(Value::Null);
-    }
     Ok(Value::Object(given))
 }
 

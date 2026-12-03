@@ -139,7 +139,7 @@ impl Kernel {
         let def = action_def(ctx, entity, action);
         // Refused before the key is claimed, and the action given only what it declares (API-0 part B).
         let params = match def {
-            Some(d) => crate::doc::given_params(action, &d.params, &params)?,
+            Some(d) => crate::doc::checked_params(action, &d.params, &params)?,
             None => params,
         };
         with_retry(|| async {
