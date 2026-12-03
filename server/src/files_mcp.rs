@@ -112,6 +112,10 @@ impl ToolProvider for FileTools {
                     (None, None) => None,
                     _ => return Some(Err(Error::field("record_id", "entity and record_id go together"))),
                 };
+                // An agent attaches a file by update_record, through the gate (review M7), never here.
+                if ctx.agent.is_some() && attach_to.is_some() {
+                    return Some(Err(Error::field("entity", "an agent uploads the file, then attaches it with update_record")));
+                }
                 let up = NewUpload {
                     file_name: text("file_name").unwrap_or_default(),
                     content_type: text("content_type").unwrap_or_default(),

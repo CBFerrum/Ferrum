@@ -275,3 +275,40 @@ fn an_infected_file_gets_no_link() {
         }
     });
 }
+
+/// Review M7: an agent attaches a file only through the gate (update_record), and completes only its own uploads, not
+/// its owner's.
+#[test]
+fn an_agent_attaches_files_only_through_the_gate() {
+    run(async {
+        let (admin, clerk) = workspace("files-agent").await;
+        let k = kernel().await;
+        k.update_tenant_settings(&admin, json!({"agents": {"enabled": true}}).as_object().unwrap()).await.expect("agents on");
+        let made =
+            k.create_agent(&admin, &json!({"name": "Filer", "owner": clerk.user, "grants": {"entities": {"*": ["read", "write", "create"]}}})).await.unwrap();
+        let agent: Uuid = made["id"].as_str().unwrap().parse().unwrap();
+        let actx = k.agent_ctx(&clerk, agent).await.expect("its context");
+        let folder = record(&clerk, "FtFolder").await;
+        let trace = ferrum_kernel::Trace { agent: Arc::new(OnceLock::from(agent)), ..Default::default() };
+        let attach = json!({"file_name": "a.txt", "size": 5, "entity": "FtFolder", "record_id": folder});
+        let r = trace.clone().scope(unsigned().call(k, &actx, "start_upload", &attach)).await.unwrap();
+        assert!(matches!(&r, Err(Error::Validation(v)) if v[0].field == "entity"), "attaching is update_record's (guard: agent-no-attach): {r:?}");
+        // Its owner's upload is not its to complete.
+        let upload = Uuid::now_v7();
+        let mut tx = k.db.tenant_tx(clerk.tenant).await.unwrap();
+        sqlx::query(
+            "insert into file_upload (tenant_id, id, file_name, content_type, size_bytes, storage_key, created_by, expires_at, parts) \
+             values ($1, $2, 'a.txt', 'text/plain', 5, $3, $4, now() + interval '1 hour', false)",
+        )
+        .bind(clerk.tenant)
+        .bind(upload)
+        .bind(format!("tenants/{}/{upload}", clerk.tenant))
+        .bind(clerk.user)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let done = trace.scope(ferrum_server::objects::complete(k, &unsigned().objects, &actx, upload)).await;
+        assert!(matches!(&done, Err(Error::NotFound(_))), "not its own upload (guard: agent-own-upload): {done:?}");
+    });
+}

@@ -550,11 +550,13 @@ pub async fn complete(k: &Kernel, objects: &Objects, ctx: &Ctx, id: Uuid) -> Res
     #[allow(clippy::type_complexity)]
     let row: Option<(Option<String>, Option<Uuid>, String, String, i64, String, bool, bool, i64)> = sqlx::query_as(
         "select entity, record_id, file_name, content_type, size_bytes, storage_key, expires_at < now(), parts, received_bytes from file_upload \
-         where tenant_id = $1 and id = $2 and created_by = $3",
+         where tenant_id = $1 and id = $2 and created_by = $3 and agent_id is not distinct from $4",
     )
     .bind(ctx.tenant)
     .bind(id)
     .bind(ctx.user)
+    // Its own uploads only: an agent's own, never its owner's or another agent's (review M7).
+    .bind(ctx.agent.as_ref().map(|a| a.id))
     .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;
