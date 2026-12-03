@@ -277,3 +277,22 @@ fn as_of_follows_backfills_and_merge_moves() {
         assert_eq!(b["deal"], json!(dup.to_string()), "a merge's link move is on the trail: {b:?}");
     });
 }
+
+#[test]
+fn as_of_follows_a_declared_merge_link_move() {
+    go(|| async {
+        let w = world().await;
+        on(&w).await;
+        let keep = w.deal(&w.admin, "keep", json!({})).await;
+        let dup = w.deal(&w.admin, "dup", json!({})).await;
+        let p = s9w::id_of(&w.k.insert(&w.admin, "S9Person", obj(json!({"full_name": "P"}))).await.unwrap());
+        let mut tx = w.k.db.system_tenant_tx(w.tenant).await.unwrap();
+        sqlx::query("update e_s9_person set held_deal = $1 where id = $2").bind(dup).bind(p).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let t = tick().await;
+        w.k.merge_records(&w.admin, "S9Deal", keep, dup, "same deal").await.unwrap();
+        assert_eq!(w.k.view(&w.admin, "S9Person", p, false).await.unwrap()["held_deal"], json!(keep.to_string()), "the declared link moved");
+        let b = w.k.get_as_of(&w.admin, "S9Person", p, t).await.unwrap();
+        assert_eq!(b["held_deal"], json!(dup.to_string()), "the move is on the trail: {b:?}");
+    });
+}

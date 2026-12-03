@@ -245,7 +245,23 @@ impl Kernel {
         }
         for link in schema.merge_links.iter().filter(|l| l.to == entity) {
             let sql = format!("update {t} set {c} = $1 where tenant_id = $2 and {c} = $3", t = q(&link.table), c = q(&link.column));
-            let moved = sqlx::query(AssertSqlSafe(sql)).bind(keep).bind(ctx.tenant).bind(duplicate).execute(&mut *tx).await?.rows_affected();
+            // A declared link in a `history` entity's own table: each moved row is a `derived` event, as above (S9 R20).
+            let history = schema.entities.values().find(|e| e.def.history && e.table == link.table).cloned();
+            let moved = if let Some(e) = history {
+                let rows: Vec<(Uuid, i32)> = sqlx::query_as(AssertSqlSafe(format!("{sql} returning id, version")))
+                    .bind(keep)
+                    .bind(ctx.tenant)
+                    .bind(duplicate)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                for (row, version) in &rows {
+                    let diff = serde_json::Map::from_iter([(link.column.clone(), json!([&dup_text, &keep_text]))]);
+                    audit::record(&mut tx, ctx, &e.def.name, *row, "derived", Some(*version), Value::Object(diff)).await?;
+                }
+                rows.len() as u64
+            } else {
+                sqlx::query(AssertSqlSafe(sql)).bind(keep).bind(ctx.tenant).bind(duplicate).execute(&mut *tx).await?.rows_affected()
+            };
             links += moved;
             if parties {
                 reach_moved += moved;
