@@ -1001,7 +1001,8 @@ pub struct ActionDef {
     /// writing an audit entry, in a read-only transaction when run on its own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
-    /// Bound to no record (A11 2.3.1): input `{params}`, permission `read` (then `read_only`) or `create`.
+    /// Bound to no record (A11 2.3.1): input `{params}`, permission `read` (then `read_only`), `create`, or `write` (N5a:
+    /// given by name to people who cannot create records; anyone else needs entity-wide `write`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub collection: bool,
     /// What the action asks for before it runs (the UI shows a dialog; the API takes them as the

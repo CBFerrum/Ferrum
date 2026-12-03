@@ -195,6 +195,10 @@ customer context). It may hold only `read` and named `actions`; it counts for en
 transition roles, never where a role is asked for by name (tasks, connections, capability grants, recipients, conflict
 rules). Studio's `Dashboard Viewer` is one: an app shipping dashboards needs give nobody a role to read them.
 
+**A collection action that writes (N5a).** A collection action (`collection: true`) may ask `permission: write`: a
+role whose rule names it (`{entity: Device, actions: [fleet_command]}`) runs it with no `create` or `write` on the
+entity; anyone else needs entity-wide `write`. The rule takes no `where`, `via`, `if_owner` or `shared`.
+
 ## Files an app keeps for its own work
 
 What an app keeps for its own work in the platform's file store (built artifacts, databases' backups, a customer's

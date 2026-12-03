@@ -2024,4 +2024,23 @@ mod tests {
             assert!(e.contains("boards: role Board Viewer on Board: a role every member holds grants read and named actions only"), "{rule}: {e}");
         }
     }
+
+    #[test]
+    fn a_collection_action_may_ask_write() {
+        let with = |permission: &str| {
+            Catalog::from_packages(vec![
+                pkg("{package: core, version: '1'}", CORE),
+                pkg(
+                    "{package: fleet, version: '0.1.0', depends: [core]}",
+                    &format!(
+                        "[{{name: Device, label: Device, kind: master, fields: [{{name: name, type: data}}], \
+                         actions: [{{name: fleet_command, label: Send Command, collection: true, permission: {permission}}}]}}]"
+                    ),
+                ),
+            ])
+        };
+        with("write").expect("a collection action may ask write");
+        let e = with("delete").unwrap_err().to_string();
+        assert!(e.contains("a collection action's permission is create or write, or read with read_only"), "{e}");
+    }
 }

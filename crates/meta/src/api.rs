@@ -248,8 +248,8 @@ fn action(all: &Loaded, package: &str, e: &EntityDef, a: &ActionDef, granted: &B
         if !a.docstatus.is_empty() || a.condition.is_some() || !a.effects.is_empty() {
             return Err("a collection action takes no docstatus, condition or effects: there is no record".into());
         }
-        if !(a.permission == "create" || a.permission == "read" && a.read_only) {
-            return Err("a collection action's permission is create, or read with read_only".into());
+        if !(a.permission == "create" || a.permission == "write" || a.permission == "read" && a.read_only) {
+            return Err("a collection action's permission is create or write, or read with read_only".into());
         }
     }
     let Some(c) = &a.contract else { return Ok(()) };
