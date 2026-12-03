@@ -224,7 +224,20 @@ impl Kernel {
                 let mut ev = json!({"id": id, "topic": topic, "entity": entity, "record_id": record_id, "at": at.to_rfc3339()});
                 // A record event carries none of the record's values; a package event its declared keys only.
                 if let Some(Some(schema)) = topics.get(&topic) {
-                    ev["payload"] = Value::Object(declared(schema, &payload));
+                    let keys = declared(schema, &payload);
+                    // A key naming a field of the event's entity the reader may not read (its field rights, an agent's
+                    // data policy) is left out (review M8).
+                    let keys = match ev["entity"].as_str().and_then(|e| ctx.schema.entity(e)) {
+                        Some(ent) => {
+                            let fields: std::collections::BTreeSet<&str> = ent.def.fields.iter().map(|f| f.name.as_str()).collect();
+                            let (theirs, other): (Map<String, Value>, Map<String, Value>) = keys.into_iter().partition(|(k, _)| fields.contains(k.as_str()));
+                            let mut kept = self.mask(ctx, ent, theirs);
+                            kept.extend(other);
+                            kept
+                        }
+                        None => keys,
+                    };
+                    ev["payload"] = Value::Object(keys);
                 }
                 ev
             })

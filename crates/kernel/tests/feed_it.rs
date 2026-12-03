@@ -24,10 +24,10 @@ events:
   - name: shipped
     label: Shipped
     entity: FeedNote
-    payload: {type: object, properties: {code: {type: string}}}
+    payload: {type: object, properties: {code: {type: string}, pin: {type: string}}}
 "#;
 
-const NOTE: &str = "name: FeedNote\nlabel: Note\nkind: master\nfields:\n  - {name: body, label: Body, type: data}\n";
+const NOTE: &str = "name: FeedNote\nlabel: Note\nkind: master\nfields:\n  - {name: body, label: Body, type: data}\n  - {name: pin, label: PIN, type: data, perm_group: vault}\n";
 
 fn package() -> Package {
     let files = BTreeMap::from([("package.yaml".to_string(), PACKAGE.to_string()), ("entities/feed_note.yaml".to_string(), NOTE.to_string())]);
@@ -201,5 +201,21 @@ fn wait_returns_early_when_an_event_arrives() {
         let quiet = Instant::now();
         let empty = kit.k.poll(&ws.admin, &next(&page), None, Some(1_000)).await.unwrap();
         assert!(topics(&empty).is_empty() && quiet.elapsed() >= Duration::from_millis(900), "nothing: it waits out its wait");
+    });
+}
+
+/// Review M8: a package event's declared key that names a field the reader may not read is left out.
+#[test]
+fn package_event_payload_keys_pass_field_rights() {
+    run(async {
+        let (kit, ws) = workspace("feed-fields").await;
+        let writer = ws.user("writer@feed-fields.test", &["Writer"]).await;
+        let id = note(kit, &writer, "parcel").await;
+        let (theirs, admins) = (kit.k.feed_head(&writer, &[]).await.unwrap(), kit.k.feed_head(&ws.admin, &[]).await.unwrap());
+        shipped(kit, ws.tenant, id, json!({"code": "SHIP-2", "pin": "4411"})).await;
+        let of = |page: Value| page["events"].as_array().unwrap().iter().find(|e| e["topic"] == "feedtest.shipped").expect("the event")["payload"].clone();
+        let seen = of(kit.k.poll(&writer, &theirs, None, Some(10_000)).await.unwrap());
+        assert_eq!(seen, json!({"code": "SHIP-2"}), "the PIN's group is not hers (guard: payload-field-rights)");
+        assert_eq!(of(kit.k.poll(&ws.admin, &admins, None, Some(10_000)).await.unwrap())["pin"], json!("4411"), "an administrator's");
     });
 }
