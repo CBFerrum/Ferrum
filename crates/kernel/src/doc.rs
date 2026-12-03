@@ -1842,6 +1842,13 @@ impl Kernel {
         if let (Some(a), Some(o), Some(n)) = (audit_action.strip_prefix("workflow:"), old, new) {
             payload["transition"] = json!({"action": a, "from": o.get("workflow_state"), "to": n.get("workflow_state"), "by": payload["actor"]});
         }
+        // Which people's webhooks may hear of a deletion: decided here, while it is the record it was (S14-1).
+        if let ("deleted", Some(o)) = (event, old) {
+            let readers = crate::webhooks::readers_of_deleted(self, tx, ctx.tenant, ent, o).await?;
+            if !readers.is_empty() {
+                payload[crate::webhooks::READERS] = json!(readers);
+            }
+        }
         if let Some(d) = new.or(old) {
             let v = Value::Object(d.clone());
             let size = |v: &Value| serde_json::to_vec(v).map(|b| b.len()).unwrap_or(usize::MAX);

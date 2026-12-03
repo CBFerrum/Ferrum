@@ -1003,21 +1003,34 @@ impl Kernel {
         // is sent (deliver_webhooks_now).
         let record = ev.entity.is_some() && ev.record_id.is_some();
         let thin = crate::webhooks::thin(&ev.payload, chrono::Utc::now());
+        // A deletion goes to a person's webhook only if its owner could read the record as it was deleted (doc.rs emit).
+        let deleted = ev.payload.get("event").and_then(Value::as_str) == Some("deleted");
+        let readers: Vec<Uuid> = ev.payload.get(crate::webhooks::READERS).and_then(|r| serde_json::from_value(r.clone()).ok()).unwrap_or_default();
+        let payload = match ev.payload.clone() {
+            Value::Object(mut o) => {
+                o.remove(crate::webhooks::READERS);
+                Value::Object(o)
+            }
+            other => other,
+        };
         let queued = sqlx::query(
             "insert into webhook_delivery (tenant_id, id, webhook_id, outbox_id, topic, payload) \
              select w.tenant_id, gen_random_uuid(), w.id, $2, $3, \
                case when w.owner is not null then $6 when w.app is null then $4 else $4 - 'doc' - 'was' end from webhook w \
              where w.tenant_id = $1 and w.is_active and ($3 = any(w.topics) or ('*' = any(w.topics) and $3 not like 'audit.%') or $5 = any(w.topics)) \
                and ((w.app is null and w.owner is null) or $3 not like 'audit.%') and (w.owner is null or $7) \
+               and (w.owner is null or not $8 or w.id = any($9)) \
              on conflict (tenant_id, webhook_id, outbox_id) do nothing",
         )
         .bind(ev.tenant_id)
         .bind(ev.id)
         .bind(&ev.topic)
-        .bind(&ev.payload)
+        .bind(&payload)
         .bind(entity_wildcard)
         .bind(&thin)
         .bind(record)
+        .bind(deleted)
+        .bind(&readers)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -1271,18 +1284,25 @@ impl Kernel {
         Ok(due.len())
     }
 
-    /// A person's webhook's delivery as it goes (S14-1): its event and the record read as `owner` now, under the sender's
-    /// turn. `Err`: it is not sent, and why: the owner can no longer sign in (dead), or may not read the record (skipped).
-    /// The record of a `deleted` event is not read: it carries which record alone.
+    /// A person's webhook's delivery as it goes (S14-1): built from nothing but which record and what happened to it
+    /// ([`crate::webhooks::THIN`] and `at`) and the record read as `owner` now, under the sender's turn; never what the
+    /// row holds besides (a row an older build queued may hold the whole record and `was`), and never `was`. `Err`: it is
+    /// not sent, and why: the owner can no longer sign in (dead), or may not read the record or its entity (skipped). A
+    /// `deleted` event's delivery exists only if its owner could read the record as it was deleted (decided in the
+    /// deleter's transaction, crate::webhooks::readers_of_deleted); it goes only if they still may read the entity.
     async fn read_as_owner(&self, tenant: Uuid, delivery: Uuid, owner: Uuid, payload: &Value) -> Result<std::result::Result<Value, Sent>> {
         let ctx = match self.load_ctx(tenant, owner, None, format!("webhook:{delivery}")).await {
             Ok(ctx) => ctx,
             Err(Error::Unauthorized(_) | Error::Forbidden(_) | Error::NotFound(_)) => return Ok(Err(Sent::Settled("dead", crate::webhooks::OWNER_GONE))),
             Err(e) => return Err(e),
         };
-        let mut body = payload.clone();
+        let mut body = crate::webhooks::thin(payload, payload.get("at").and_then(|a| serde_json::from_value(a.clone()).ok()).unwrap_or_else(chrono::Utc::now));
+        let readable = |entity: &str| ctx.perms.access(entity, crate::ctx::Action::Read) != crate::ctx::Access::None;
         if payload["event"] == "deleted" {
-            return Ok(Ok(body));
+            return Ok(match payload["entity"].as_str() {
+                Some(entity) if readable(entity) => Ok(body),
+                _ => Err(Sent::Settled("skipped", crate::webhooks::NOT_READABLE)),
+            });
         }
         let (Some(entity), Some(id)) = (payload["entity"].as_str(), payload["id"].as_str().and_then(|s| s.parse::<Uuid>().ok())) else {
             return Ok(Err(Sent::Settled("skipped", crate::webhooks::NOT_READABLE)));

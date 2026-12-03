@@ -65,8 +65,8 @@ pub fn person_may_subscribe(ctx: &Ctx, topic: &str) -> bool {
 
 /// A person's own credential: never an agent's, the system's, or an outside person's (portal, guest).
 fn person(ctx: &Ctx) -> Result<()> {
-    if ctx.agent.is_some() || ctx.is_system || ctx.outside || ctx.user.is_nil() {
-        return Err(Error::Forbidden("webhooks are a member's own: an agent, a job or an outside person has none".into()));
+    if ctx.agent.is_some() || ctx.is_system || ctx.outside || ctx.user.is_nil() || ctx.email.ends_with(crate::support::SUPPORT_DOMAIN) {
+        return Err(Error::Forbidden("webhooks are a member's own: an agent, a job, support or an outside person has none".into()));
     }
     Ok(())
 }
@@ -293,6 +293,31 @@ impl Kernel {
             .collect())
     }
 }
+
+/// The people's webhooks that may hear that `old`, a record of `ent`, was deleted (S14-1, review M4): those whose owner
+/// may read it as it is deleted, row scope included, decided in the deleter's transaction while it is still the record it
+/// was. Those whose owner cannot sign in, or may not read it, get no delivery at all.
+pub(crate) async fn readers_of_deleted(k: &Kernel, tx: &mut crate::db::Tx, tenant: Uuid, ent: &ferrum_meta::EffEntity, old: &crate::Doc) -> Result<Vec<Uuid>> {
+    let topics = vec![format!("{}.deleted", ent.def.name), format!("{}.*", ent.def.name)];
+    let hooks: Vec<(Uuid, Uuid)> =
+        sqlx::query_as("select id, owner from webhook where tenant_id = $1 and owner is not null and is_active and topics && $2::text[]")
+            .bind(tenant)
+            .bind(&topics)
+            .fetch_all(&mut **tx)
+            .await?;
+    let mut out = Vec::new();
+    for (id, owner) in hooks {
+        let Ok(ctx) = k.load_ctx(tenant, owner, None, format!("webhook:{id}")).await else { continue };
+        let Ok(scope) = crate::ctx::row_scope(&ctx, ent, Action::Read) else { continue };
+        if scope.admits(tx, tenant, old).await? {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+/// The event's key that names the people's webhooks a `deleted` event may go to.
+pub(crate) const READERS: &str = "webhook_readers";
 
 /// What an owned webhook's delivery row keeps of a record event: [`THIN`] and when it happened, never `doc` or `was`.
 pub(crate) fn thin(payload: &Value, at: chrono::DateTime<chrono::Utc>) -> Value {

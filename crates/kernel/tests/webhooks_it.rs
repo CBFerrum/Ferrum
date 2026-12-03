@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
-const PACKAGE: &str = "package: hookpkg\nversion: 0.1.0\ndepends: [core]\nroles:\n  - name: Writer\n    permissions:\n      - {entity: Note, read: true, write: true, create: true, delete: true}\n  - name: PayReader\n    permissions:\n      - {entity: Note, read: true, read_groups: [pay]}\nevents:\n  - {name: note_flagged, label: Note flagged, entity: Note}\n";
+const PACKAGE: &str = "package: hookpkg\nversion: 0.1.0\ndepends: [core]\nroles:\n  - name: Writer\n    permissions:\n      - {entity: Note, read: true, write: true, create: true, delete: true}\n  - name: PayReader\n    permissions:\n      - {entity: Note, read: true, read_groups: [pay]}\n  - name: OwnReader\n    permissions:\n      - {entity: Note, read: true, create: true, if_owner: true}\nevents:\n  - {name: note_flagged, label: Note flagged, entity: Note}\n";
 const ENTITIES: &str = r#"
 - name: Note
   label: Note
@@ -282,6 +282,29 @@ async fn scenario() {
     assert_eq!(sig, &ferrum_kernel::outbox::signature(&secret, ts, &raw).unwrap(), "signed with the secret shown once");
     assert_eq!(deliveries(&k, hook).await[0].1, "delivered");
 
+    // A row an older build queued holds the whole record and what the change replaced: it goes out as the owner reads the
+    // record now, and without `was` (S14-review M3).
+    {
+        let mut tx = k.db.system_tx().await.unwrap();
+        let fat = json!({"entity": "Note", "id": note_id, "event": "updated", "actor": admin.user, "request_id": "old",
+            "doc": {"title": "Stale", "pay": "100"}, "was": {"pay": "50"}});
+        sqlx::query("insert into webhook_delivery (tenant_id, id, webhook_id, outbox_id, topic, payload) values ($1, $2, $3, -1, 'Note.updated', $4)")
+            .bind(tenant)
+            .bind(Uuid::now_v7())
+            .bind(hook)
+            .bind(&fat)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    send(&k).await;
+    let body = heard.lock().unwrap().last().cloned().unwrap().1;
+    assert!(
+        body.get("was").is_none() && body["doc"]["title"] == json!("One") && body["doc"].get("pay").is_none(),
+        "an older build's row goes out as the owner reads the record now, without was: {body}"
+    );
+
     // Read when it goes, not when it was queued: a right given in between is a right it has.
     k.update(&admin, "Note", note_id, obj(json!({"title": "Two"})), None).await.unwrap();
     drain(&k).await;
@@ -314,12 +337,12 @@ async fn scenario() {
 
     // ───────────── deliveries and replay: one's own only ─────────────
     let listed = k.person_webhook_deliveries(&ann, hook, None, 50).await.unwrap();
-    assert_eq!(listed.len(), 4, "created, updated twice and once more: {listed:?}");
+    assert_eq!(listed.len(), 5, "created, the older build's row, updated three times: {listed:?}");
     assert!(listed.iter().all(|d| d.get("payload").is_none()), "never a payload");
     assert_eq!(k.person_webhook_deliveries(&ann, hook, Some("skipped"), 50).await.unwrap().len(), 1);
     assert!(k.person_webhook_deliveries(&ann, hook, Some("lost"), 50).await.is_err());
     assert!(matches!(k.person_webhook_deliveries(&bob, hook, None, 50).await, Err(Error::NotFound(_))), "bob does not see ann's");
-    assert_eq!(k.person_webhook_deliveries(&admin, hook, None, 50).await.unwrap().len(), 4, "an administrator does");
+    assert_eq!(k.person_webhook_deliveries(&admin, hook, None, 50).await.unwrap().len(), 5, "an administrator does");
     assert!(matches!(k.replay_person_delivery(&bob, hook, skipped.0).await, Err(Error::NotFound(_))), "nor replays them");
     assert!(matches!(k.replay_person_delivery(&ann, Uuid::now_v7(), skipped.0).await, Err(Error::NotFound(_))));
     k.replay_person_delivery(&ann, hook, skipped.0).await.unwrap();
@@ -375,6 +398,35 @@ async fn scenario() {
     let body = heard.lock().unwrap().last().cloned().unwrap().1;
     assert_eq!((body["event"].clone(), body["id"].clone()), (json!("deleted"), json!(note_id)));
     assert!(body.get("doc").is_none() && body.get("was").is_none(), "{body}");
+
+    // A deletion she could not see is never heard of: decided as it is deleted, by her row scope then (S14-review M4).
+    k.set_user_roles(&admin, ann_id, &["OwnReader".to_string()]).await.unwrap();
+    let ann = again(ann_id).await;
+    let theirs: Uuid = k.insert(&admin, "Note", obj(json!({"title": "Not hers"}))).await.unwrap()["id"].as_str().unwrap().parse().unwrap();
+    let hers: Uuid = k.insert(&ann, "Note", obj(json!({"title": "Hers"}))).await.unwrap()["id"].as_str().unwrap().parse().unwrap();
+    let before = deliveries(&k, gone_hook).await.len();
+    k.delete(&admin, "Note", theirs, None).await.unwrap();
+    k.delete(&admin, "Note", hers, None).await.unwrap();
+    drain(&k).await;
+    let rows = deliveries(&k, gone_hook).await;
+    assert_eq!(rows.len(), before + 1, "a deletion of a record she could not read is not queued for her: {rows:?}");
+    assert_eq!(rows[0].3["id"], json!(hers));
+    send(&k).await;
+    assert_eq!(deliveries(&k, gone_hook).await[0].1, "delivered");
+    // Queued while she could read it, sent after she may not read the entity at all: skipped.
+    let again_hers: Uuid = k.insert(&ann, "Note", obj(json!({"title": "Hers again"}))).await.unwrap()["id"].as_str().unwrap().parse().unwrap();
+    k.delete(&admin, "Note", again_hers, None).await.unwrap();
+    drain(&k).await;
+    k.set_user_roles(&admin, ann_id, &[]).await.unwrap();
+    send(&k).await;
+    let last = deliveries(&k, gone_hook).await[0].clone();
+    assert_eq!(
+        (last.1.as_str(), last.2.as_deref()),
+        ("skipped", Some("its owner may not read this record now")),
+        "a deletion goes only to an owner who may still read the entity"
+    );
+    k.set_user_roles(&admin, ann_id, &["Writer".to_string()]).await.unwrap();
+    let ann = again(ann_id).await;
 
     // ───────────── deleting: one's own, or an administrator ─────────────
     assert!(matches!(k.delete_person_webhook(&bob, gone_hook).await, Err(Error::NotFound(_))), "not bob's");
