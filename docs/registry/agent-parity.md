@@ -49,8 +49,8 @@ listed and never fails, outside the number;
 
 Routes in debt allowed: 148
 Actions without a contract allowed: 594
-Unclassified operations allowed: (unset: the first --write after AG-4 lands takes today's debt; from then it only falls)
-Doors outside the kernel allowed: (unset: the first --write after AG-4 lands takes today's debt; from then it only falls)
+Unclassified operations allowed: 1120
+Doors outside the kernel allowed: 310
 
 ## Routes
 

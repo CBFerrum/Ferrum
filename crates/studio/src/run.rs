@@ -19,12 +19,31 @@ use std::str::FromStr;
 use std::time::Instant;
 use uuid::Uuid;
 
+tokio::task_local! {
+    /// A shorter statement limit for what runs inside [`within`] (a dashboard's widget), in milliseconds.
+    static LIMIT_MS: u64;
+}
+
+/// Runs `f` with every query [`run`] makes inside it limited to `ms` per statement.
+pub async fn within<T>(ms: u64, f: impl std::future::Future<Output = T>) -> T {
+    LIMIT_MS.scope(ms, f).await
+}
+
+/// Whether this runs inside [`within`] (a widget asking another operation of Studio's: the bounds are already held).
+pub fn inside() -> bool {
+    LIMIT_MS.try_with(|_| ()).is_ok()
+}
+
 /// Compiles and runs a spec for `ctx`.
 pub async fn run(k: &Kernel, ctx: &Ctx, spec: &Spec) -> Result<Value> {
     let plan = compile(ctx, spec)?;
+    let limit = LIMIT_MS.try_with(|ms| *ms).ok();
     // Failing on a replica, it runs once more on the primary.
     k.db.reading(|| async {
-        let mut tx = ferrum_domain::reports::read_tx(k, ctx).await?;
+        let mut tx = match limit {
+            Some(ms) => k.db.read_tx(ctx.tenant, ms).await?,
+            None => ferrum_domain::reports::read_tx(k, ctx).await?,
+        };
         let out = execute(&mut tx, ctx, &plan).await;
         // Read-only: nothing to keep; a failed statement has already aborted it.
         let _ = tx.rollback().await;

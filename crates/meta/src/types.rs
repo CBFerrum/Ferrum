@@ -81,6 +81,11 @@ pub struct PackageManifest {
     /// app when it is installed, and refused to the app where none of its packages installed there declares them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uses: Vec<UseDef>,
+    /// Studio's items this package ships (reports, charts, number cards, dashboards, spaces): installed as standard
+    /// items (`is_standard`, `package`), kept equal to the manifest on every install, removed when no longer shipped.
+    /// A workspace copies one to change it; who sees one (sharing, roles, people) is the workspace's to set and is kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub studio: Vec<StudioItem>,
     /// Its own tables that record money (A2-A3 2.2): each one's amount column and where its currency is. An agent's call
     /// that moves money there outside an operation declaring it is refused (AG-6).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -90,6 +95,24 @@ pub struct PackageManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plain_tables: Vec<String>,
 }
+
+/// One of Studio's items, as a package ([`PackageManifest::studio`]) or a pack carries it: matched by entity and label.
+/// References inside it (a layout's `card`, `chart`, `report`, `dashboard`; a chart's `report`) name items by label.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StudioItem {
+    pub entity: String,
+    /// Its label: Studio's items are matched by entity and label.
+    pub name: String,
+    pub record: serde_json::Map<String, Value>,
+}
+
+/// Studio's item kinds, in the order an install writes them: a report names its space, a chart its report, a dashboard
+/// its charts and cards; a space's blocks, which name any of them, are written last.
+// ponytail: Studio's entities by name, since nothing below Studio depends on it; a new kind of Studio item is added here.
+pub const STUDIO_ENTITIES: [&str; 5] = ["Space", "Report", "DashboardChart", "NumberCard", "Dashboard"];
+/// Where a dashboard's layout or a space's blocks (and their link items) name another Studio item, and its entity.
+pub const STUDIO_REFS: [(&str, &str); 4] = [("chart", "DashboardChart"), ("card", "NumberCard"), ("report", "Report"), ("dashboard", "Dashboard")];
 
 /// An operation of another package that a package's app calls ([`PackageManifest::uses`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
