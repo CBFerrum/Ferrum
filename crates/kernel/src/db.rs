@@ -524,7 +524,9 @@ impl Db {
                     sqlx::query(AssertSqlSafe(format!("drop index concurrently if exists \"{name}\""))).execute(&mut *conn).await?;
                 }
             }
-            ours.run(&mut *conn).await.map_err(|e| Error::Internal(format!("kernel migration failed: {e}")))
+            // `run_direct` on the one connection: `run(&mut conn)` makes every future that migrates (boot's) fail
+            // "Send is not general enough" (sqlx's Acquire bound).
+            ours.run_direct(None, &mut *conn, false).await.map_err(|e| Error::Internal(format!("kernel migration failed: {e}")))
         }
         .await;
         // Ours, and sqlx's own, which it leaves held on a connection whose migration it refused.
