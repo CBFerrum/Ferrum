@@ -146,7 +146,10 @@ fn internal_topics_are_never_listed() {
         shipped(kit, ws.tenant, id, json!({"code": "C"})).await;
         let page = kit.k.poll(&ws.admin, &cursor, None, Some(10_000)).await.unwrap();
         let seen: Vec<String> = topics(&page).into_iter().map(|(t, _)| t).collect();
-        assert_eq!(seen, vec!["feedtest.shipped".to_string()], "the platform's own topics are never read");
+        // The head is conservative (below the oldest open transaction): with the suite's other tests running, the note's
+        // own `created` may come after it too. The platform's own topics never do.
+        assert!(seen.contains(&"feedtest.shipped".to_string()), "{seen:?}");
+        assert!(seen.iter().all(|t| !t.starts_with("ferrum.") && !t.starts_with("audit.")), "the platform's own topics are never read: {seen:?}");
         refused(kit.k.feed_head(&ws.admin, &["ferrum.message.received".into()]).await, "invalid", "is not an event you may follow");
         let listed = kit.k.events(&ws.admin);
         assert!(listed.iter().all(|e| !e["topic"].as_str().unwrap().starts_with("ferrum.") && !e["topic"].as_str().unwrap().starts_with("audit.")));

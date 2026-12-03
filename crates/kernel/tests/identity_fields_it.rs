@@ -39,7 +39,7 @@ const ENTITIES: &str = r#"
     - {name: person, type: link, to: User, identity: {verified: true, address: email}}
 - name: Order
   label: Order
-  kind: transaction
+  kind: document
   submittable: true
   title_field: title
   fields:

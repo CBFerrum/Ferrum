@@ -107,7 +107,8 @@ async fn workspace(k: &Kernel, slug: &str) -> Uuid {
         admin_password: PASSWORD.into(),
         admin_name: None,
         packages: vec![],
-        settings: None,
+        // A companion connects as an agent: agents are off in a workspace until it turns them on (AG-9).
+        settings: Some(serde_json::json!({"agents": {"enabled": true}})),
     })
     .await
     .unwrap()

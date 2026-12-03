@@ -790,7 +790,9 @@ impl Kernel {
     async fn event_stop(&self, ev: &Event, agent: Uuid, frozen: &str) -> Result<crate::agent::Stop> {
         let schema = self.registry.schema(ev.tenant_id).await?;
         let mut tx = self.db.tenant_tx(ev.tenant_id).await?;
-        let consumers = crate::agent::KernelConsumers::load(self, &mut tx, &schema, ev.tenant_id, Some(vec![ev.topic.clone()])).await?;
+        // Every topic: what reacts to this event may change other records, whose own consumers count too (a topic not read
+        // counts as the worst, so loading this one alone ended approved reactions as external).
+        let consumers = crate::agent::KernelConsumers::load(self, &mut tx, &schema, ev.tenant_id, None).await?;
         let declared = consumers.event_classes(&ev.topic, ev.entity.as_deref());
         let stop = crate::agent::stop_rule(&mut tx, ev.tenant_id, agent, frozen, &declared).await?;
         tx.commit().await?;
