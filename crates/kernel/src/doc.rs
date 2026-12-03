@@ -215,14 +215,6 @@ impl Kernel {
         let mut tx = self.db.tenant_tx_with_timeout(ctx.tenant, timeout_ms).await?;
         let page = self.list_tx(ctx, &mut tx, entity, q, action).await?;
         tx.commit().await?;
-        // And at most its rows a minute, across replicas (review M6).
-        if let Some(a) = &ctx.agent {
-            let key = format!("agent-rows|{}|{}", ctx.tenant, a.id);
-            let rows = self.db.count_hits(&key, std::time::Duration::from_secs(60), page.rows.len() as i32).await?;
-            if rows > i64::from(a.limits.rows_per_minute) {
-                return Err(Error::TooManyRequests("this agent read more rows this minute than its limit allows".into()));
-            }
-        }
         Ok(page)
     }
 
@@ -359,6 +351,14 @@ impl Kernel {
         if let Some(fields) = &q.fields {
             for d in docs.iter_mut() {
                 d.retain(|k, _| k == "id" || k == "_titles" || k == "_counts" || fields.iter().any(|f| f == k));
+            }
+        }
+        // And at most its rows a minute, across replicas, on every path that lists for an agent (review M6).
+        if let Some(a) = &ctx.agent {
+            let key = format!("agent-rows|{}|{}", ctx.tenant, a.id);
+            let rows = self.db.count_hits(&key, std::time::Duration::from_secs(60), docs.len() as i32).await?;
+            if rows > i64::from(a.limits.rows_per_minute) {
+                return Err(Error::TooManyRequests("this agent read more rows this minute than its limit allows".into()));
             }
         }
         Ok(Page { rows: docs, next_cursor, total })

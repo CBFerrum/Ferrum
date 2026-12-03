@@ -1266,6 +1266,13 @@ fn an_agents_lists_keep_to_its_records_per_call_and_rows_per_minute() {
         let again = g.k().list(&g.actx, "GateNote", &q).await;
         assert!(matches!(again, Err(ferrum_kernel::Error::TooManyRequests(_))), "four rows in a minute of three (guard: list-rows-per-minute): {again:?}");
         assert_eq!(g.k().list(&g.owner, "GateNote", &q).await.unwrap().rows.len(), 3, "a person's as before");
+        // In a transaction of its own (a call's, a hook's): counted the same (re-read M6).
+        let (_, other) = g.another("Lister", json!({"limits": {"records_per_call": 2, "rows_per_minute": 3}})).await;
+        let mut tx = g.k().db.tenant_tx(g.ws.tenant).await.unwrap();
+        g.k().list_tx(&other, &mut tx, "GateNote", &q, ferrum_kernel::ctx::Action::Read).await.expect("two rows");
+        let again = g.k().list_tx(&other, &mut tx, "GateNote", &q, ferrum_kernel::ctx::Action::Read).await;
+        assert!(matches!(again, Err(ferrum_kernel::Error::TooManyRequests(_))), "counted in list_tx (guard: list-rows-per-minute): {again:?}");
+        tx.rollback().await.unwrap();
     });
 }
 
