@@ -224,6 +224,19 @@ impl Workspace {
         sign_in(&self.k, self.tenant, &self.slug, email).await
     }
 
+    /// Offers event `event_id` (an `outbox` id) of this workspace again, as if never delivered (N11): the one supported way
+    /// to re-deliver a sent event in a test; apps write no raw SQL on `outbox`.
+    pub async fn offer_again(&self, event_id: i64) {
+        let mut tx = self.k.db.system_tx().await.expect("a transaction");
+        sqlx::query("update outbox set processed_at = null, attempts = 0, last_error = null, available_at = now() where tenant_id = $1 and id = $2")
+            .bind(self.tenant)
+            .bind(event_id)
+            .execute(&mut *tx)
+            .await
+            .expect("offered again");
+        tx.commit().await.expect("commit");
+    }
+
     /// Dispatches events until none of this workspace's is left undelivered. The dispatcher takes any workspace's
     /// events, as a server's replicas do, so those of a scenario running beside this one may be handling some of this
     /// one's: those are waited for, not taken for done. Fails after [`DRAIN_LIMIT`], naming what is left.
@@ -237,7 +250,8 @@ impl Workspace {
             let claimed = self.k.dispatch_outbox_once().await.unwrap_or(0);
             let mut tx = self.k.db.tenant_tx(self.tenant).await.expect("a transaction");
             let left: Option<String> = sqlx::query_scalar(
-                "select string_agg(topic || coalesce(' (' || last_error || ')', ''), ', ' order by id) from outbox \
+                "select string_agg(topic || coalesce(' (' || last_error || ')', '') \
+                   || case when available_at > now() then ' leased until ' || available_at else '' end, ', ' order by id) from outbox \
                  where tenant_id = $1 and processed_at is null and not dead",
             )
             .bind(self.tenant)

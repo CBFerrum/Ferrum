@@ -649,7 +649,8 @@ impl Kernel {
                 // Stopped before any handler runs, and kept where administrators look, saying why.
                 tracing::warn!(event = ev.id, topic = %ev.topic, "event chain stopped: {why}");
                 let mut tx = self.db.system_tx().await?;
-                sqlx::query("update outbox set dead = true, last_error = $2 where id = $1 and available_at = $3")
+                // No stopped row keeps a lease in the future (N11).
+                sqlx::query("update outbox set dead = true, last_error = $2, available_at = now() where id = $1 and available_at = $3")
                     .bind(ev.id)
                     .bind(&why)
                     .bind(lease)
@@ -675,7 +676,8 @@ impl Kernel {
             let mut tx = self.db.system_tx().await?;
             match outcome {
                 Ok(()) => {
-                    sqlx::query("update outbox set processed_at = now(), last_error = null where id = $1 and available_at = $2")
+                    // A finished event keeps no lease in the future (N11): offered again, it is taken at once.
+                    sqlx::query("update outbox set processed_at = now(), available_at = now(), last_error = null where id = $1 and available_at = $2")
                         .bind(ev.id)
                         .bind(lease)
                         .execute(&mut *tx)
