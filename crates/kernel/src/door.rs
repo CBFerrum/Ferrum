@@ -185,7 +185,7 @@ impl Kernel {
         let value = format!(
             "pk_{}_{}",
             if live { "live" } else { "test" },
-            (0..24).map(|_| char::from(b"abcdefghijklmnopqrstuvwxyz0123456789"[rand::random::<usize>() % 36])).collect::<String>()
+            (0..24).map(|_| char::from(b"abcdefghijklmnopqrstuvwxyz0123456789"[rand::random_range(0..36usize)])).collect::<String>()
         );
         let id = Uuid::now_v7();
         let made = sqlx::query(
@@ -342,22 +342,24 @@ impl Kernel {
             return Err(Error::Forbidden("only administrators see publishable keys".into()));
         }
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
-        let rows: Vec<Value> =
-            sqlx::query_scalar(&format!("select {PK_JSON} from publishable_key k where k.tenant_id = $1 and k.revoked_at is null order by k.created_at"))
-                .bind(ctx.tenant)
-                .fetch_all(&mut *tx)
-                .await?;
+        let rows: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select {PK_JSON} from publishable_key k where k.tenant_id = $1 and k.revoked_at is null order by k.created_at"
+        )))
+        .bind(ctx.tenant)
+        .fetch_all(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(rows)
     }
 
     async fn publishable_key_json(&self, ctx: &Ctx, id: Uuid) -> Result<Value> {
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
-        let row: Option<Value> = sqlx::query_scalar(&format!("select {PK_JSON} from publishable_key k where k.tenant_id = $1 and k.id = $2"))
-            .bind(ctx.tenant)
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
+        let row: Option<Value> =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select {PK_JSON} from publishable_key k where k.tenant_id = $1 and k.id = $2")))
+                .bind(ctx.tenant)
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
         tx.commit().await?;
         row.ok_or_else(|| Error::NotFound("publishable key".into()))
     }
@@ -412,11 +414,12 @@ impl Kernel {
     /// Key `id` of `tenant` as stored, live or revoked.
     async fn publishable_key_row(&self, tenant: Uuid, id: Uuid) -> Result<Option<PublishableKey>> {
         let mut tx = self.db.tenant_tx(tenant).await?;
-        let row = sqlx::query_as::<_, PublishableKey>(&format!("{PK_SELECT} where k.tenant_id = $1 and k.id = $2 and k.revoked_at is null"))
-            .bind(tenant)
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
+        let row =
+            sqlx::query_as::<_, PublishableKey>(sqlx::AssertSqlSafe(format!("{PK_SELECT} where k.tenant_id = $1 and k.id = $2 and k.revoked_at is null")))
+                .bind(tenant)
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
         tx.commit().await?;
         Ok(row)
     }
@@ -428,10 +431,11 @@ impl Kernel {
             return Ok(None);
         }
         let mut tx = self.db.system_tx().await?;
-        let row = sqlx::query_as::<_, PublishableKey>(&format!("{PK_SELECT} where k.key = $1 and k.revoked_at is null and t.status = 'active'"))
-            .bind(value)
-            .fetch_optional(&mut *tx)
-            .await?;
+        let row =
+            sqlx::query_as::<_, PublishableKey>(sqlx::AssertSqlSafe(format!("{PK_SELECT} where k.key = $1 and k.revoked_at is null and t.status = 'active'")))
+                .bind(value)
+                .fetch_optional(&mut *tx)
+                .await?;
         tx.commit().await?;
         Ok(row)
     }
@@ -584,7 +588,7 @@ impl Kernel {
         let app = vault.given(self)?;
         let ent = self.entity(ctx, entity)?;
         // Guard (R5): an app hands out only its own packages' actions.
-        if self.hooks.package_owner(&ent.package) != Some(app.as_str()) {
+        if self.hooks.package_owner(&ent.package) != Some(app) {
             return Err(Error::Forbidden(format!("{app} hands out no handle on {entity}: it is not one of its packages' entities")));
         }
         if grants.is_empty() || grants.len() > 20 || grants.iter().any(|g| !ent.def.actions.iter().any(|a| &a.name == g)) {

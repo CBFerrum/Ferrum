@@ -687,10 +687,10 @@ impl crate::Kernel {
             }));
         }
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
-        let keys: Vec<serde_json::Value> = sqlx::query_scalar(&format!(
+        let keys: Vec<serde_json::Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "select {KEY_JSON} from api_key k join app_user u on u.tenant_id = k.tenant_id and u.id = k.user_id \
              where k.tenant_id = $1 and k.agent_id is null and k.revoked_at is null order by k.created_at desc limit 500"
-        ))
+        )))
         .bind(ctx.tenant)
         .fetch_all(&mut *tx)
         .await?;

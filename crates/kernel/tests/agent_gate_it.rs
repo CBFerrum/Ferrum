@@ -788,7 +788,7 @@ fn a_record_changed_by_set_values_fails_the_approval() {
         let id = g.invoice("Changed", "40.00").await;
         let req = pending(&g.call("gatetest.invoice.submit", json!({"id": id}), "changed-0001").await.unwrap());
         let system = Ctx::system(g.ws.tenant, g.owner.schema.clone());
-        g.k().set_values(&system, "Invoice", id, obj(json!({"title": "Changed behind the approver's back"}))).await.expect("changed");
+        set_values(g.k(), &system, "Invoice", id, obj(json!({"title": "Changed behind the approver's back"}))).await.expect("changed");
         failed_saying(&g.approve(req).await, "the record or its files changed");
         assert_eq!(g.docstatus(id).await, 0, "not submitted");
     });
@@ -828,7 +828,7 @@ fn a_target_moving_does_not_fail_the_approval() {
         let req = pending(&g.call("gatetest.ticket.update", json!({"id": id, "values": {"note": "printer replaced"}}), "target-0001").await.unwrap());
         // The service target's clock moves with no one acting, and its version and time with it.
         let system = Ctx::system(g.ws.tenant, g.owner.schema.clone());
-        g.k().set_values(&system, "Ticket", id, obj(json!({"due_at": "2030-01-01T00:00:00Z", "reply_state": "breached"}))).await.expect("the clock");
+        set_values(g.k(), &system, "Ticket", id, obj(json!({"due_at": "2030-01-01T00:00:00Z", "reply_state": "breached"}))).await.expect("the clock");
         assert_eq!(g.approve(req).await["status"], json!("done"), "what was shown is unchanged (C:T5)");
     });
 }
@@ -841,7 +841,7 @@ fn amount_schema_or_operation_changed_fails_it() {
         // The amount.
         let id = g.invoice("Amount", "40.00").await;
         let req = pending(&g.call("gatetest.invoice.submit", json!({"id": id}), "pinned-0001").await.unwrap());
-        g.k().set_values(&system, "Invoice", id, obj(json!({"total": "4000.00"}))).await.expect("a new amount");
+        set_values(g.k(), &system, "Invoice", id, obj(json!({"total": "4000.00"}))).await.expect("a new amount");
         failed_saying(&g.approve(req).await, "the amount changed from 40");
         // The workspace's configuration: a request that moves money is bound to the schema it was asked under.
         let id = g.invoice("Schema", "40.00").await;
@@ -1608,4 +1608,12 @@ fn an_owning_administrator_does_not_take_over_a_roles_work() {
         g.exec(&format!("update app_user set is_active = false where tenant_id = $1 and id = '{}'", approver.user)).await;
         refused(g.k().take_over_agent_request(&g.admin, req, "the approver left").await, "forbidden", "another administrator does");
     });
+}
+
+/// A write by the system, committed at once: a change made behind an approver's back.
+async fn set_values(k: &Kernel, ctx: &Ctx, entity: &str, id: Uuid, values: ferrum_kernel::Doc) -> Result<()> {
+    let mut tx = k.db.tenant_tx(ctx.tenant).await?;
+    k.set_values_tx(ctx, &mut tx, entity, id, values).await?;
+    tx.commit().await?;
+    Ok(())
 }

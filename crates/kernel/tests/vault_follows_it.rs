@@ -286,7 +286,7 @@ async fn sandboxed(a: &Installation, needles: &mut Vec<String>) {
     a.crm.set(&a.k, ws, "blank", value("Bl-6161-never-copied"), Rule::default()).await.unwrap();
     needles.extend(["Kp-5151-kept-in-sandbox".to_string(), "Bl-6161-never-copied".to_string()]);
     let until = chrono::Utc::now().date_naive() + chrono::Duration::days(10);
-    let copy = |resume| Copy { from: None, until, base_domain: None, not_sealed: vec![], resume, halt: None };
+    let copy = |resume| Copy { from: None, until, base_domain: None, not_sealed: vec![], resume, halt: None, without_personal: false };
     a.k.copy_workspace("acme", "acme-try", &copy(false), &quiet).await.unwrap();
     let s = Scope::Workspace(id_of(&a.k, "acme-try").await);
     assert_eq!(shown(a.crm.reveal(&a.k, s, "kept").await.unwrap()), "Kp-5151-kept-in-sandbox", "kept");

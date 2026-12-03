@@ -184,7 +184,7 @@ fn a_revoked_publishable_key_is_refused_at_the_next_request() {
         let r =
             w.k.customer_door(ferrum_kernel::api::DoorRequest {
                 tenant: w.tenant,
-                publishable_key: pk,
+                publishable_key: pk.clone(),
                 capability: "shop.item.list".into(),
                 input: json!({}),
                 idempotency_key: None,

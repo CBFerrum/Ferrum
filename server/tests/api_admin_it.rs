@@ -149,6 +149,7 @@ fn a_live_key_refuses_a_private_scheme_or_another_origins_redirect() {
 fn making_a_role_a_visitor_checks_every_rule() {
     run(|| async {
         let w = World::new().await;
+        let w = &w;
         let rule = |r: serde_json::Value| async move {
             let (status, _, body) = w.call(Method::PUT, "/api/admin/roles/Browsers/permissions", Cred::Cookie(&w.cookie), &[], Some(r)).await;
             (status, body)

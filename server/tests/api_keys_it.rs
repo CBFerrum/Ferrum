@@ -82,23 +82,22 @@ fn an_integrations_key_acts_with_its_role_and_outlives_its_maker() {
             as_maker.confirmed(Method::POST, &format!("/api/admin/integrations/{}/keys", made["id"].as_str().unwrap()), json!({"name": "sync"})).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         let key = body["key"].as_str().unwrap().to_string();
-        let reads = |w: &World| {
-            let key = key.clone();
-            async move { w.call(Method::GET, "/api/v1/Item", Cred::Bearer(&key), &[], None).await.0 }
-        };
-        assert_eq!(reads(&as_maker).await, StatusCode::OK, "its role reads items");
+        async fn reads(w: &World, key: &str) -> StatusCode {
+            w.call(Method::GET, "/api/v1/Item", Cred::Bearer(key), &[], None).await.0
+        }
+        assert_eq!(reads(&as_maker, &key).await, StatusCode::OK, "its role reads items");
         let (status, _, _) = as_maker.call(Method::POST, "/api/v1/Item", Cred::Bearer(&key), &[], Some(json!({"title": "Nut"}))).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "and makes none: its role is all it may do");
         // The maker leaves: the key is the integration's, not theirs (guard: the key's user is the service account).
         as_maker.k.set_user_active(&as_maker.admin, maker, false).await.unwrap();
-        assert_eq!(reads(&as_maker).await, StatusCode::OK, "it outlives its maker");
+        assert_eq!(reads(&as_maker, &key).await, StatusCode::OK, "it outlives its maker");
         // Ending the integration ends its keys, in one transaction.
         as_maker.cookie = as_maker.sign_in("admin@acme.test").await;
         let (status, _, _) = as_maker
             .call(Method::DELETE, &format!("/api/admin/integrations/{}", made["id"].as_str().unwrap()), Cred::Cookie(&as_maker.cookie), &[], None)
             .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        assert_eq!(reads(&as_maker).await, StatusCode::UNAUTHORIZED, "revoked with its integration");
+        assert_eq!(reads(&as_maker, &key).await, StatusCode::UNAUTHORIZED, "revoked with its integration");
     });
 }
 

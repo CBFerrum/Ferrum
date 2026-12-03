@@ -3,6 +3,7 @@
 //! stand-in for the model's API on a local port: a question answered with a read that runs at once;
 //! a change that waits for the person and runs when allowed; one refused, which does not run; the
 //! turn sent back as stored and earlier turns as their words; a workspace that turned it off, and a guest.
+#![recursion_limit = "256"]
 
 mod common;
 

@@ -15,7 +15,6 @@ use loco_rs::environment::Environment;
 use loco_rs::storage::Storage;
 use loco_rs::task::Tasks;
 use loco_rs::{Error, Result};
-use std::future::IntoFuture;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;

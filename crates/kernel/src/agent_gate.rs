@@ -372,7 +372,7 @@ async fn ask(k: &Kernel, ctx: &Ctx, tx: &mut Tx, q: Asked<'_>) -> Result<Receipt
             let Some(v) = values.remove(&f.name).filter(|v| !v.is_null()) else { continue };
             k.vault_open("a record with a secret field waiting for a person")?;
             let place = format!("values.{}", f.name);
-            k.keep(tx, &crate::vault::Place::approval(ctx.tenant, id, &place), &v.to_string()).await?;
+            k.keep(tx, &crate::vault::kept::Place::approval(ctx.tenant, id, &place), &v.to_string()).await?;
             sealed.push(place);
         }
     }
@@ -677,7 +677,7 @@ impl Kernel {
         };
         let mut input = r.input.clone();
         for name in &r.secret_params {
-            let plain = self.kept(tx, &crate::vault::Place::approval(ctx.tenant, r.id, name)).await?;
+            let plain = self.kept(tx, &crate::vault::kept::Place::approval(ctx.tenant, r.id, name)).await?;
             let value: Value = serde_json::from_str(&plain).map_err(Error::internal)?;
             match name.strip_prefix("values.") {
                 Some(field) => input["values"][field] = value,
@@ -1067,7 +1067,7 @@ async fn end(tx: &mut Tx, tenant: Uuid, id: Uuid, status: &str, person: Option<U
         .fetch_all(&mut **tx)
         .await?;
     for name in &sealed {
-        crate::vault::kept::forget(tx, &crate::vault::Place::approval(tenant, id, name)).await?;
+        crate::vault::kept::forget(tx, &crate::vault::kept::Place::approval(tenant, id, name)).await?;
     }
     sqlx::query(
         "update agent_request set status = $3, ended_at = now(), decided_by = coalesce($4, decided_by), on_behalf_of = $5, comment = coalesce($6, comment) \

@@ -213,7 +213,9 @@ async fn key_of(st: &AppState, door: &Door, value: &str, net: &str) -> ApiResult
     if !key_shaped(value) {
         return Err(not_found());
     }
-    if let Some((at, kept)) = door.keys.lock().unwrap_or_else(|e| e.into_inner()).get(value).cloned()
+    // The guard is dropped before any await (a held std guard makes every route's future not Send).
+    let cached = door.keys.lock().unwrap_or_else(|e| e.into_inner()).get(value).cloned();
+    if let Some((at, kept)) = cached
         && at.elapsed() < KEY_TTL
     {
         match kept {
