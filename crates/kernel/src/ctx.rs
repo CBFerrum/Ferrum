@@ -860,7 +860,7 @@ impl Ctx {
 
     /// Today's date where the workspace is — documents dated "today" use this, not UTC.
     pub fn today(&self) -> chrono::NaiveDate {
-        self.now_local().date_naive()
+        today_in(&self.schema.timezone)
     }
 
     /// The `user` of an expression evaluated ON A RECORD (a field's default or computation, a validation,
@@ -1597,6 +1597,12 @@ impl RowScope {
 }
 
 /// Now in an IANA time zone; unknown zones fall back to UTC.
+/// Today's date in time zone `tz` (a workspace's; UTC when unset or unknown): [`Ctx::today`], and the day an agent's
+/// queued work counts its money on, so one agent's day is one row (review N4).
+pub fn today_in(tz: &str) -> chrono::NaiveDate {
+    local_now(tz).date_naive()
+}
+
 pub fn local_now(tz: &str) -> chrono::DateTime<chrono::FixedOffset> {
     let utc = chrono::Utc::now();
     match tz.parse::<chrono_tz::Tz>() {

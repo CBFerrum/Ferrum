@@ -585,6 +585,20 @@ impl Kernel {
             if approve && now != Some(r.revision) {
                 return Err(refused("stale", 409, "the agent changed since this was asked: it asks again"));
             }
+            // Money whose amount is known only when it runs (a create and submit, money in a reaction) is held to the
+            // agent's ceilings once approved (L7): with none, it could never move, so the approval says so before it is
+            // made rather than answer done and fail later (review N2).
+            if approve && r.amount.is_none() && r.classes.iter().any(|c| c == "money") {
+                let limits: Option<Value> =
+                    sqlx::query_scalar("select limits -> 'money' from agent where tenant_id = $1 and id = $2").bind(ctx.tenant).bind(r.agent_id).fetch_optional(&mut *tx).await?.flatten();
+                if limits.as_ref().and_then(Value::as_object).is_none_or(|m| m.is_empty()) {
+                    return Err(refused(
+                        "conflict",
+                        409,
+                        "this agent has no money ceiling, and the amount of this request is known only when it runs: give the agent a ceiling in the currency it moves, then approve",
+                    ));
+                }
+            }
             if !approve {
                 end(&mut tx, ctx.tenant, id, "rejected", Some(person), on_behalf_of, comment).await?;
                 crate::audit::record_admin(&mut tx, ctx, "AgentRequest", id, "rejected", None, json!({"comment": comment})).await?;

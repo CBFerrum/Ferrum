@@ -768,6 +768,13 @@ pub(crate) enum Stop {
 /// a stamp or a queued row keeps it), that does `declared`: one read of the agent, its owner and the workspace's switch,
 /// in `tx`. Its run goes on allowing what it allowed and the agent's table allows now, never more. Work a person approved
 /// (a run naming a request) goes on through a revocation (C:U8): that is AG-7's, and until then no run names a request.
+/// The workspace's day now, as [`Ctx::today`] makes it for the gate (review N4).
+pub(crate) async fn workspace_today(tx: &mut Tx, tenant: Uuid) -> Result<chrono::NaiveDate> {
+    let tz: Option<String> =
+        sqlx::query_scalar("select settings ->> 'timezone' from tenant where id = $1").bind(tenant).fetch_optional(&mut **tx).await?.flatten();
+    Ok(crate::ctx::today_in(tz.as_deref().unwrap_or_default()))
+}
+
 pub(crate) async fn stop_rule(tx: &mut Tx, tenant: Uuid, agent: Uuid, frozen: &str, declared: &BTreeSet<Class>) -> Result<Stop> {
     let mut parts = frozen.split(';');
     let (run, classes, request) = (parts.next().and_then(|r| r.parse::<Uuid>().ok()), parts.next().unwrap_or_default(), parts.next().unwrap_or("-"));
@@ -814,8 +821,15 @@ pub(crate) async fn stop_rule(tx: &mut Tx, tenant: Uuid, agent: Uuid, frozen: &s
             return Ok(Stop::End(format!("it would be {}, which no person approved: the agent asks again", c.as_str())));
         }
         let restored = AgentRun::restored(run, agent, allow, Some(request));
-        // Its money counted against what was approved (review M3).
-        let _ = restored.money.set(RunMoney { tenant, day: Utc::now().date_naive(), ceilings: BTreeMap::new() });
+        // Its money counted against what was approved (review M3); one the request showed no amount for (money in a
+        // reaction) against the agent's ceilings now (L7), on the workspace's day as the gate counts it (N4).
+        let limits: Option<Value> =
+            sqlx::query_scalar("select limits from agent where tenant_id = $1 and id = $2").bind(tenant).bind(agent).fetch_optional(&mut **tx).await?;
+        let ceilings = match limits {
+            Some(v) => stored::<Limits>(&v, "limits")?.effective(&ws.caps).money,
+            None => BTreeMap::new(),
+        };
+        let _ = restored.money.set(RunMoney { tenant, day: workspace_today(tx, tenant).await?, ceilings });
         return Ok(Stop::Go(Arc::new(restored)));
     }
     let found: Option<Row> = sqlx::query_as(AssertSqlSafe(format!("select {COLUMNS} from agent a where a.tenant_id = $1 and a.id = $2")))
@@ -846,7 +860,7 @@ pub(crate) async fn stop_rule(tx: &mut Tx, tenant: Uuid, agent: Uuid, frozen: &s
     }
     let restored = AgentRun::restored(run, agent, allow, None);
     // Money its queued work moves counts against the agent's ceilings now (review M3).
-    let _ = restored.money.set(RunMoney { tenant, day: Utc::now().date_naive(), ceilings: a.limits()?.effective(&ws.caps).money });
+    let _ = restored.money.set(RunMoney { tenant, day: workspace_today(tx, tenant).await?, ceilings: a.limits()?.effective(&ws.caps).money });
     Ok(Stop::Go(Arc::new(restored)))
 }
 

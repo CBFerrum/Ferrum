@@ -1382,17 +1382,50 @@ fn a_currency_changed_in_an_app_table_counts_in_both() {
     });
 }
 
-/// L5: money in a reaction a person approved runs as the approved request, not refused after the approval.
+/// L5, N2, M3, N4: money in a reaction a person approved moves when the reaction runs as the approved request, counted
+/// against the agent's ceilings on the workspace's day (not UTC's); with no ceiling at all the approval itself refuses,
+/// naming it, and nothing is decided.
 #[test]
-fn an_approved_reaction_that_moves_money_runs() {
+fn an_approved_reactions_money_moves_and_is_counted() {
     run(async {
-        let g = gate("gate-approved-reaction", json!({}), eur("1000", "1000")).await;
+        let g = gate("gate-approved-reaction", json!({}), json!({})).await;
+        g.k().update_tenant_settings(&g.admin, &obj(json!({"timezone": "Pacific/Kiritimati"}))).await.expect("a day far from UTC's");
+        let invoice = g.invoice("Billed by a reaction", "40.00").await;
         let rule = json!({"name": "bill it", "entity": "GateNote", "event": "created",
             "actions": [{"type": "invoke", "capability": "gatetest.invoice.submit", "input": {"id": "doc.body"}}]});
         ferrum_kernel::automation::save(g.k(), &g.admin, &obj(rule)).await.expect("an automation that moves money");
-        let req = pending(&g.call("gatetest.gate_note.create", json!({"values": {"body": "x"}}), "approved-react").await.unwrap());
-        let out = g.approve(req).await;
-        assert_eq!(out["status"], json!("done"), "approved money in a reaction is queued as the request: {out}");
+        let first = g.invoice("Never billed", "40.00").await;
+        let req = pending(&g.call("gatetest.gate_note.create", json!({"values": {"body": first.to_string()}}), "approved-react").await.unwrap());
+        // No ceiling: refused at the approval, the request still waiting (guard: unknown-money-needs-a-ceiling).
+        let screen = at_screen(g.k(), &g.owner).await;
+        refused(g.k().decide_agent_request(&screen, req, true, &g.digest(req).await, None).await, "conflict", "no money ceiling");
+        assert_eq!(g.status(req).await, "pending");
+        let revision = g.k().agent(&g.admin, g.agent).await.unwrap()["revision"].clone();
+        g.k().update_agent(&g.admin, g.agent, &json!({"revision": revision, "limits": eur("1000", "1000")})).await.expect("a ceiling");
+        // The agent changed: its next request is approved.
+        let req = pending(
+            &agent_call(
+                g.k(),
+                &g.k().agent_ctx(&g.owner, g.agent).await.unwrap(),
+                "gatetest.gate_note.create",
+                json!({"values": {"body": invoice.to_string()}}),
+                "approved-react2",
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(g.approve(req).await["status"], json!("done"));
+        for _ in 0..40 {
+            g.k().dispatch_outbox_once().await.unwrap();
+            if g.docstatus(invoice).await == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(g.docstatus(invoice).await, 1, "the reaction ran as the approved request (L5)");
+        assert_eq!(g.spent("EUR").await, 40.0, "its money counted (guard: queued-money-counted)");
+        let on_its_day: bool = g.scalar("select bool_and(day = (now() at time zone 'Pacific/Kiritimati')::date) from agent_spend where tenant_id = $1").await;
+        assert!(on_its_day, "on the workspace's day, as the gate counts it (guard: queued-day-is-the-workspaces)");
     });
 }
 
