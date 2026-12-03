@@ -481,7 +481,7 @@ async fn token(State(app): State<AppContext>, Path(value): Path<String>, headers
                 _ => return Err(refused("unsupported_grant_type", 400, "authorization_code or refresh_token")),
             };
             let me = st.kernel.customer_ctx(f.key.tenant_id, session.user, None, "door".into(), None).await?;
-            Ok::<_, ApiError>(tokens(&st, &f.key, &session, &me.email, &me.full_name)?)
+            tokens(&st, &f.key, &session, &me.email, &me.full_name)
         }
         .await,
     )
@@ -569,7 +569,7 @@ async fn customer_token_route(State(app): State<AppContext>, Path(value): Path<S
             let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
             let session = st.kernel.open_customer_session(&f.key, user, ua, &f.ip).await?;
             let me = st.kernel.customer_ctx(f.key.tenant_id, user, None, "door".into(), None).await?;
-            Ok::<_, ApiError>(tokens(&st, &f.key, &session, &me.email, &me.full_name)?)
+            tokens(&st, &f.key, &session, &me.email, &me.full_name)
         }
         .await,
     )

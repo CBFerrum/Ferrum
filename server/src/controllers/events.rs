@@ -19,11 +19,11 @@ use serde_json::{Value, json};
 
 /// The feed's reader: staff or a program with a key. Anyone else is answered as an unknown route is (a bare 404), so the
 /// feed's existence tells them nothing; a narrowed key keeps the extractor's 403.
-fn reader(auth: Result<Auth, ApiError>) -> Result<Ctx, Response> {
+fn reader(auth: Result<Auth, ApiError>) -> Result<Ctx, Box<Response>> {
     match auth {
         Ok(Auth(ctx)) if !ctx.outside => Ok(ctx),
-        Ok(_) | Err(ApiError(Error::Unauthorized(_))) => Err(StatusCode::NOT_FOUND.into_response()),
-        Err(e) => Err(e.into_response()),
+        Ok(_) | Err(ApiError(Error::Unauthorized(_))) => Err(Box::new(StatusCode::NOT_FOUND.into_response())),
+        Err(e) => Err(Box::new(e.into_response())),
     }
 }
 
@@ -37,7 +37,7 @@ struct HeadQ {
 async fn head(auth: Result<Auth, ApiError>, State(app): State<AppContext>, Query(q): Query<HeadQ>) -> ApiResult<Response> {
     let ctx = match reader(auth) {
         Ok(ctx) => ctx,
-        Err(r) => return Ok(r),
+        Err(r) => return Ok(*r),
     };
     let topics: Vec<String> = q.topics.unwrap_or_default().split(',').map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).collect();
     let cursor = app_state(&app)?.kernel.feed_head(&ctx, &topics).await?;
@@ -56,7 +56,7 @@ struct PollQ {
 async fn poll(auth: Result<Auth, ApiError>, State(app): State<AppContext>, Query(q): Query<PollQ>) -> ApiResult<Response> {
     let ctx = match reader(auth) {
         Ok(ctx) => ctx,
-        Err(r) => return Ok(r),
+        Err(r) => return Ok(*r),
     };
     let k = &app_state(&app)?.kernel;
     let mut page = k.poll(&ctx, &q.cursor, q.limit, q.wait_ms).await?;

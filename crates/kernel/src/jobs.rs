@@ -638,29 +638,6 @@ impl Kernel {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn what_cannot_succeed_is_not_retried_and_internals_stay_in_the_log() {
-        assert!(gives_up(&Error::invalid("no")));
-        assert!(gives_up(&Error::Forbidden("no".into())));
-        assert!(!gives_up(&Error::Unavailable("later".into())));
-        assert!(!gives_up(&Error::Conflict("again".into())));
-        assert_eq!(shown(&Error::Db("relation secret_table".into())), "An internal error occurred");
-        assert_eq!(shown(&Error::invalid("no such field")), "no such field");
-    }
-
-    #[test]
-    fn retries_back_off_up_to_an_hour() {
-        assert_eq!(backoff(1), 10.0);
-        assert_eq!(backoff(2), 20.0);
-        assert_eq!(backoff(9), 2560.0);
-        assert_eq!(backoff(30), 3600.0);
-    }
-}
-
 impl Kernel {
     /// Job `id` as a task its caller follows (A4-A5-A10 A5.7, A2-A3 8): a person's own (`created_by`); for an agent only
     /// what its own calls queued for its owner (`agent_id` too), so a system job its call set going is not its to read.
@@ -700,5 +677,28 @@ impl Kernel {
             == 1;
         tx.commit().await?;
         Ok(asked)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_cannot_succeed_is_not_retried_and_internals_stay_in_the_log() {
+        assert!(gives_up(&Error::invalid("no")));
+        assert!(gives_up(&Error::Forbidden("no".into())));
+        assert!(!gives_up(&Error::Unavailable("later".into())));
+        assert!(!gives_up(&Error::Conflict("again".into())));
+        assert_eq!(shown(&Error::Db("relation secret_table".into())), "An internal error occurred");
+        assert_eq!(shown(&Error::invalid("no such field")), "no such field");
+    }
+
+    #[test]
+    fn retries_back_off_up_to_an_hour() {
+        assert_eq!(backoff(1), 10.0);
+        assert_eq!(backoff(2), 20.0);
+        assert_eq!(backoff(9), 2560.0);
+        assert_eq!(backoff(30), 3600.0);
     }
 }

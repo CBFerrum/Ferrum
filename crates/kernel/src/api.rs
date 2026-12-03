@@ -809,7 +809,7 @@ pub(crate) async fn check_input(
                     ("date", Value::String(s)) => chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok(),
                     ("datetime", Value::String(s)) => chrono::DateTime::parse_from_rfc3339(s).is_ok(),
                     ("select", Value::String(s)) => decl.options.contains(s),
-                    ("currency" | "decimal", Value::String(s)) => regex::Regex::new(r"^-?\d{1,15}(\.\d{1,6})?$").is_ok_and(|r| r.is_match(s)),
+                    ("currency" | "decimal", Value::String(s)) => amount_shaped(s),
                     ("link", Value::String(s)) => {
                         let (Some(to), Ok(id)) = (decl.to.as_deref(), s.parse::<Uuid>()) else { return Err(input_refused(&at, "a record's id")) };
                         // R7: a record the caller cannot read is not there.
@@ -863,7 +863,7 @@ pub(crate) async fn check_input(
                 if !api.search {
                     return Err(input_refused("/q", "this list is not searched"));
                 }
-                if !q.as_str().is_some_and(|q| q.chars().count() <= 100) {
+                if q.as_str().is_none_or(|q| q.chars().count() > 100) {
                     return Err(input_refused("/q", "at most 100 characters"));
                 }
             }
@@ -954,6 +954,12 @@ pub fn shape(schema: &serde_json::Value, v: &serde_json::Value) -> serde_json::V
         ("number", Value::Number(_)) => v.clone(),
         _ => Value::Null,
     }
+}
+
+/// A currency or decimal parameter as text: at most 15 digits before the point and 6 after.
+fn amount_shaped(s: &str) -> bool {
+    static SHAPE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^-?\d{1,15}(\.\d{1,6})?$").expect("the amount shape"));
+    SHAPE.is_match(s)
 }
 
 #[cfg(test)]

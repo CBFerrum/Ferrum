@@ -2438,10 +2438,6 @@ fn read_only(ent: &EffEntity, f: &FieldDef, stored: Option<&Value>, parent: Opti
     }
 }
 
-/// What a person is told when `read_only_if` turns their change away: the field's `read_only_message`, when the
-/// field is read-only only by its condition and the value sent differs from the one stored (both normalised, so a
-/// form sending the whole record back unchanged passes). `None`: the input is ignored, as before.
-
 /// Who writes an identity field (A11 2.3.1 rule 12, "Whose records a customer reaches"; APIQ-2): at create, the outside
 /// person it names (or the system acting for them); a member at a screen, who picks the person (their write rights are
 /// asked after this); and [`Kernel::bind_identity`], which writes it itself from a code its address answered. Every
@@ -2498,6 +2494,9 @@ fn identities_kept(ent: &EffEntity, schema: &ferrum_meta::Schema, before: &Whose
     if errors.is_empty() { Ok(()) } else { Err(Error::Validation(errors)) }
 }
 
+/// What a person is told when `read_only_if` turns their change away: the field's `read_only_message`, when the
+/// field is read-only only by its condition and the value sent differs from the one stored (both normalised, so a
+/// form sending the whole record back unchanged passes). `None`: the input is ignored, as before.
 fn refusal<'a>(f: &'a FieldDef, sent: &Value, stored: Option<&Value>) -> Option<&'a str> {
     let m = f.read_only_message.as_deref().filter(|_| !f.read_only && !matches!(f.ftype, FieldType::Table | FieldType::Secret))?;
     let stored = normalize(f, stored.unwrap_or(&Value::Null)).ok();

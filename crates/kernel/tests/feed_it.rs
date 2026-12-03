@@ -243,7 +243,7 @@ fn an_agents_poll_loses_no_events_to_its_limits() {
         let cursor = kit.k.feed_head(&actx, &["FeedNote.created".to_string()]).await.unwrap();
         let mut made = Vec::new();
         for n in 0..5 {
-            made.push(note(&kit, &ws.admin, &format!("note {n}")).await);
+            made.push(note(kit, &ws.admin, &format!("note {n}")).await);
         }
         let mut seen: Vec<Uuid> = Vec::new();
         let mut cursor = cursor;

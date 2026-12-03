@@ -720,7 +720,7 @@ async fn customer_authorize(
         return Ok(consent_page(StatusCode::OK, &body, &lang));
     };
     // A member: one click, a POST from this page.
-    if !ctx.outside && !(method == Method::POST && crate::shell::may_change(&method, &headers)) {
+    if !ctx.outside && (method != Method::POST || !crate::shell::may_change(&method, &headers)) {
         let lang = crate::shell_words::page_language(None);
         let body = format!(
             r#"<form method="post"><p>{}</p><button type="submit">{}</button></form>"#,

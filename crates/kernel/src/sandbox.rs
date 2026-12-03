@@ -813,29 +813,6 @@ fn text_opt(row: &Map<String, Value>, k: &str) -> Option<String> {
     row.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ids_are_rewritten_and_sealed_values_blanked() {
-        let (a, b, conn, fresh) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-        let ids = HashMap::from([(conn.to_string(), fresh.to_string())]);
-        let key = crate::secret::SecretKey::new([3; 32]);
-        let sealed = key.seal("label", "s3cret").unwrap();
-        let mut v = json!({"tenant_id": a, "storage_key": format!("tenants/{a}/x"), "conn_id": conn, "by": {conn.to_string(): [a]}, "note": "plain",
-                           "hash": "0123456789abcdef0123456789abcdef0123456789abcdef", "token": sealed});
-        assert_eq!(blank_sealed(&mut v), 1, "the sealed value alone: not a hex digest, not plain words");
-        rewrite(&mut v, &ids, (&a.to_string(), &b.to_string()));
-        assert_eq!(v["tenant_id"], json!(b));
-        assert_eq!(v["storage_key"], json!(format!("tenants/{b}/x")));
-        assert_eq!(v["conn_id"], json!(fresh));
-        assert_eq!(v["by"][fresh.to_string()], json!([b]), "keys too");
-        assert_eq!(v["token"], json!(""));
-        assert_eq!(v["note"], json!("plain"));
-    }
-}
-
 // ── Sandboxes an administrator asks for at a screen (A11 2.10 "Test mode is the sandbox"; API-7) ──
 
 /// The job that makes one.
@@ -987,5 +964,28 @@ impl Kernel {
             return Err(Error::NotFound(format!("sandbox {slug}")));
         }
         self.delete_sandbox(slug).await.map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_are_rewritten_and_sealed_values_blanked() {
+        let (a, b, conn, fresh) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let ids = HashMap::from([(conn.to_string(), fresh.to_string())]);
+        let key = crate::secret::SecretKey::new([3; 32]);
+        let sealed = key.seal("label", "s3cret").unwrap();
+        let mut v = json!({"tenant_id": a, "storage_key": format!("tenants/{a}/x"), "conn_id": conn, "by": {conn.to_string(): [a]}, "note": "plain",
+                           "hash": "0123456789abcdef0123456789abcdef0123456789abcdef", "token": sealed});
+        assert_eq!(blank_sealed(&mut v), 1, "the sealed value alone: not a hex digest, not plain words");
+        rewrite(&mut v, &ids, (&a.to_string(), &b.to_string()));
+        assert_eq!(v["tenant_id"], json!(b));
+        assert_eq!(v["storage_key"], json!(format!("tenants/{b}/x")));
+        assert_eq!(v["conn_id"], json!(fresh));
+        assert_eq!(v["by"][fresh.to_string()], json!([b]), "keys too");
+        assert_eq!(v["token"], json!(""));
+        assert_eq!(v["note"], json!("plain"));
     }
 }
