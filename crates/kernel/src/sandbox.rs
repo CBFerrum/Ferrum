@@ -394,8 +394,8 @@ impl Kernel {
         Ok(rows)
     }
 
-    /// Ends every sandbox of a workspace here past its last day (review N3): the daily upkeep deletes it, its copy and its
-    /// files ([`Kernel::delete_sandbox`]), so none outlives `sandbox_until` by more than a day. One that cannot be deleted
+    /// Ends every sandbox of a workspace here past its last day (review N3): the hourly maintenance deletes it, its copy and
+    /// its files ([`Kernel::delete_sandbox`]), so none outlives the end of `sandbox_until` by more than an hour. One that cannot be deleted
     /// now is tried again the next day; the others go on. A copy from another installation (no `sandbox_of`) is the
     /// operator's to delete, as before.
     pub async fn end_sandboxes(&self) -> Result<u64> {
