@@ -541,7 +541,7 @@ impl Kernel {
         expires_at: Option<chrono::DateTime<chrono::Utc>>,
         scope: Option<&str>,
     ) -> Result<(Uuid, String)> {
-        self.mint_key(ctx, user, name, expires_at, scope, &[]).await
+        self.mint_key(ctx, user, name, expires_at, scope, &[], &crate::api::Narrowing::default()).await
     }
 
     /// [`Kernel::create_api_key`] that works only from `networks` (none: from anywhere), by a person at a screen: no
@@ -555,12 +555,18 @@ impl Kernel {
         scope: Option<&str>,
         networks: &[String],
     ) -> Result<(Uuid, String)> {
+        Self::key_maker(ctx)?;
+        self.mint_key(ctx, user, name, expires_at, scope, networks, &crate::api::Narrowing::default()).await
+    }
+
+    /// Who may make a secret key: a person, never one outside the workspace.
+    fn key_maker(ctx: &Ctx) -> Result<()> {
         ctx.person_only("making an API key")?;
         // An outside person's programs use the customer door: no secret key is theirs (A11 2.2 R21, API-3a).
         if ctx.outside {
             return Err(Error::Forbidden("a customer's programs use the customer door: no API key is made for a person outside the workspace".into()));
         }
-        self.mint_key(ctx, user, name, expires_at, scope, networks).await
+        Ok(())
     }
 
     /// [`Kernel::create_api_key_on`] narrowed to `apps` and `operations` (A11 2.6.1; API-3b): a server's key for the
@@ -612,29 +618,9 @@ impl Kernel {
         if narrowing.per_day.is_some_and(|n| !(1..=100_000_000).contains(&n)) {
             return Err(Error::field("per_day", "1 to 100,000,000 calls a day"));
         }
-        let (id, key) = self.create_api_key_on(ctx, user, name, expires_at, None, networks).await?;
-        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
-        sqlx::query("update api_key set apps = $3, operations = $4, per_minute = $5, per_day = $6 where tenant_id = $1 and id = $2")
-            .bind(ctx.tenant)
-            .bind(id)
-            .bind(&narrowing.apps)
-            .bind(&narrowing.operations)
-            .bind(narrowing.per_minute)
-            .bind(narrowing.per_day)
-            .execute(&mut *tx)
-            .await?;
-        crate::audit::record_admin(
-            &mut tx,
-            ctx,
-            "ApiKey",
-            id,
-            "narrow",
-            None,
-            serde_json::json!({"user": user, "apps": narrowing.apps, "operations": narrowing.operations, "per_minute": narrowing.per_minute, "per_day": narrowing.per_day}),
-        )
-        .await?;
-        tx.commit().await?;
-        Ok((id, key))
+        // Made narrowed, in one transaction (review L5): no moment holds the key unnarrowed.
+        Self::key_maker(ctx)?;
+        self.mint_key(ctx, user, name, expires_at, None, networks, narrowing).await
     }
 
     /// Rotates key `id` without downtime (A11 2.6.1; API-3b): a new key with the same owner, narrowing, networks and
@@ -688,6 +674,7 @@ impl Kernel {
         expires_at: Option<chrono::DateTime<chrono::Utc>>,
         scope: Option<&str>,
         networks: &[String],
+        narrowing: &crate::api::Narrowing,
     ) -> Result<(Uuid, String)> {
         let networks = key_networks(networks)?;
         no_agent(ctx)?;
@@ -709,7 +696,8 @@ impl Kernel {
         let id = Uuid::now_v7();
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         sqlx::query(
-            "insert into api_key (tenant_id, id, user_id, name, prefix, secret_hash, expires_at, scope, networks) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            "insert into api_key (tenant_id, id, user_id, name, prefix, secret_hash, expires_at, scope, networks, apps, operations, per_minute, per_day) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
         )
         .bind(ctx.tenant)
         .bind(id)
@@ -720,10 +708,26 @@ impl Kernel {
         .bind(expires_at)
         .bind(scope)
         .bind(&networks)
+        .bind(&narrowing.apps)
+        .bind(&narrowing.operations)
+        .bind(narrowing.per_minute)
+        .bind(narrowing.per_day)
         .execute(&mut *tx)
         .await?;
         if let Some(n) = &networks {
             crate::audit::record_admin(&mut tx, ctx, "ApiKey", id, "create", None, serde_json::json!({"name": name, "user": user, "networks": n})).await?;
+        }
+        if narrowing.apps.is_some() || narrowing.operations.is_some() || narrowing.per_minute.is_some() || narrowing.per_day.is_some() {
+            crate::audit::record_admin(
+                &mut tx,
+                ctx,
+                "ApiKey",
+                id,
+                "narrow",
+                None,
+                serde_json::json!({"user": user, "apps": narrowing.apps, "operations": narrowing.operations, "per_minute": narrowing.per_minute, "per_day": narrowing.per_day}),
+            )
+            .await?;
         }
         tx.commit().await?;
         Ok((id, format!("fk_{prefix}_{secret}")))
