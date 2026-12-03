@@ -5,6 +5,7 @@
   label: Letter Head
   label_plural: Letter Heads
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: setup
   title_field: letter_head_name
   fields:
@@ -20,6 +21,7 @@
 - name: PrintSettings
   label: Print Settings
   kind: settings
+  agent: {money: false, decides: false, sends: false}
   module: setup
   description: "How the workspace's documents print: paper, margins, letter head, drafts and cancelled records, copies."
   fields:

@@ -744,6 +744,24 @@ no cookie is read or set on it.
   settings, titles instead of ids and a totals line; the workbook keeps numbers as numbers and
   dates as dates in a sheet named after the report. Exports need export permission on the
   report's entity.
+* Studio's dashboards as operations (design S8): `studio.dashboard.data` `{params: {dashboard, values?, fresh?}}` (values
+  a JSON object as text) → `{dashboard, filters, items: [{i, x, y, w, h, widget}]}`, every widget read with the caller's
+  rights and saying when (`as_of`); `studio.dashboard_chart.data` `{params: {chart, dashboard?, values?, fresh?}}` →
+  `{chart, data, drill_down}`; `studio.number_card.data` `{params: {card, dashboard?, values?, fresh?}}` → `{card, value,
+  previous?, delta?, target?, status?, sparkline?, drill_down}`; `studio.dashboard.duplicate` `{params: {dashboard,
+  label?, deep?}}` with an effect key → `{id}`, a private copy the caller owns (its charts and cards copied when
+  `deep`; a widget the caller's rights cannot save refuses the whole copy); `studio.report.run` is a query. These are
+  collection operations: the caller needs the right on the entity, then sharing decides (`not_found` for an item not
+  shared with them). The site endpoints call the same functions and serve any member the item is shared with.
+  Widget values are kept per person for the dashboard's refresh interval (30 s to 5 minutes; "fresh" reads again
+  when older than 10 s), never where reads are recorded or need a step-up; a widget reads for 20 s at most, and a
+  workspace reads 6 widgets at once per server (`busy` after 10 s waiting). A `capability` tile `{label, capability,
+  record?, params?, view: number|series|table, format?, target?, direction?, tolerance_percent?}` shows what a query
+  operation answers, invoked as the viewer: `number` expects `{value, unit?, as_of?, stale?, drill_down?}`, `series`
+  `{points: [{start, value, partial?}], unit?}`, `table` `{columns, rows}`; it is left out where the operation is not
+  installed or not the viewer's; `studio.dashboard.data` is never a tile's operation, and a tile never runs inside
+  another. Nothing read for the assistant or an agent comes from or goes into the cache. Charts add `matrix` (one measure over `x_field` columns and `group_field` rows) and
+  `table`. Items are also shared with people by address (`people`), and lists take `?package=`.
 
 ## Background jobs — `/api/jobs`
 

@@ -3,6 +3,8 @@ version: 0.2.0
 label: Operations
 description: Sites, devices and their identity, the command ledger and telemetry
 depends: [core]
+# Its own tables record no money: devices' identity, the command ledger, telemetry (A2-A3 2.2).
+plain_tables: [op_authority, op_command, op_command_event, op_connection, op_device_key, op_enrollment, op_equipment_event, op_fact, op_gateway, op_measurement, op_operator_pin, op_rollup_minute]
 
 modules:
   - name: ops

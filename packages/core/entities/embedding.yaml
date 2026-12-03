@@ -5,6 +5,7 @@
   label: Embedding
   label_plural: Embeddings
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: setup
   title_field: page
   description: "A public page, or every page under a path, that the sites named may show in a frame."

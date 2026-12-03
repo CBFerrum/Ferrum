@@ -175,12 +175,15 @@ async fn session_of(st: &crate::state::AppState, token: &str, address: &str, act
     if agent.is_some() && (app.is_some() || sid.is_some() || bound.is_some() || !claims.contains_key("client_id")) {
         return Err(ApiError(Error::Unauthorized("invalid session".into())));
     }
+    // A client's token names its agent or its app (AG-3): one naming neither was minted before agents, for its person's
+    // whole reach, and opens nothing now.
+    if agent.is_none() && app.is_none() && claims.contains_key("client_id") {
+        return Err(ApiError(Error::Unauthorized("this token was issued before AI assistants connected as agents: connect again".into())));
+    }
     let credential = if agent.is_some() {
         Credential::Agent
     } else if app.is_some() {
         Credential::AppToken
-    } else if claims.contains_key("client_id") {
-        Credential::OAuth
     } else if sid.is_some() {
         Credential::Cookie
     } else {

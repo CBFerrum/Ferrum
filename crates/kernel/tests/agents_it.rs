@@ -831,6 +831,20 @@ fn an_owner_never_clears_or_widens_an_administrators_networks_or_expiry() {
 }
 
 #[test]
+fn an_owner_gives_no_networks_where_an_administrator_gave_none() {
+    run(async {
+        let (kit, ws, admin) = workspace("narrow-nets").await;
+        let k = &kit.k;
+        let mia = at_screen(k, &ws.user("mia@narrow-nets.test", &["North Approver"]).await).await;
+        settings(k, &admin, json!({"members_may_create": false})).await;
+        let id = make(k, &admin, json!({"name": "Given", "owner": mia.user})).await;
+        // None is the staff networks, which networks of its own would replace (AG-3-review 6).
+        refused(k.update_agent(&mia, id, &json!({"revision": 1, "networks": ["0.0.0.0/0"]})).await, "forbidden", "an administrator chose this");
+        k.update_agent(&mia, id, &json!({"revision": 1, "networks": []})).await.expect("none stays none");
+    });
+}
+
+#[test]
 fn an_owner_never_raises_an_administrators_limits() {
     run(async {
         let (kit, mia, id, _) = given("narrow-limits").await;
@@ -852,6 +866,30 @@ fn a_persons_key_routes_never_touch_an_agents_keys() {
         refused(k.revoke_api_key(&asha, key).await, "not found", "API key");
         let untouched: i64 = scalar(k, "select count(*) from api_key where id = $1 and revoked_at is null and networks is null", key).await;
         assert_eq!(untouched, 1);
+    });
+}
+
+#[test]
+fn a_person_at_a_screen_alone_mints_changes_or_revokes_a_credential() {
+    run(async {
+        let (kit, ws, _admin) = workspace("screenkeys").await;
+        let k = &kit.k;
+        let asha = ws.user("asha@screenkeys.test", &["Clerk"]).await;
+        let (screen, key) = (at_screen(k, &asha).await, request(k, &asha, "10.1.2.3").await);
+        let (id, _) = k.create_api_key_on(&screen, asha.user, "laptop", None, None, &[]).await.unwrap();
+        let page = k.oauth_ensure_client("app:board:screenkeys", "Board", &[REDIRECT.into()]).await.unwrap();
+        // A2-A3 §2.9.2: neither her key nor a job's context mints, narrows or revokes a key, or approves an app's page.
+        for ctx in [&asha, &key] {
+            refused(k.create_api_key_on(ctx, asha.user, "script", None, None, &[]).await, "at screen", "by a person at a screen");
+            refused(k.set_api_key_networks(ctx, id, &["10.0.0.0/8".to_string()]).await, "at screen", "by a person at a screen");
+            refused(k.revoke_api_key(ctx, id).await, "at screen", "by a person at a screen");
+            refused(k.oauth_issue_code(ctx, &page.id, REDIRECT, CHALLENGE, "S256").await, "at screen", "by a person at a screen");
+        }
+        k.oauth_issue_code(&screen, &page.id, REDIRECT, CHALLENGE, "S256").await.expect("at her screen");
+        k.set_api_key_networks(&screen, id, &["10.0.0.0/8".to_string()]).await.unwrap();
+        k.revoke_api_key(&screen, id).await.unwrap();
+        // The kernel's own and an app's keys (support, a service, an LTI tool's) keep their form.
+        k.create_api_key(&asha, asha.user, "service", None, None).await.expect("an app's key");
     });
 }
 
@@ -1080,6 +1118,10 @@ fn a_revoked_agents_refresh_revokes_the_family() {
         // An expired agent is not offered again.
         let Offer::Open { agents, .. } = k.consent_offer(&asha, &client.id).await.unwrap() else { panic!("agents are open") };
         assert!(agents.is_empty(), "{agents:?}");
+        // Nor does it keep the client from a new one: it gives way, revoked (AG-3-review 4).
+        consent(k, &asha, &client.id, new("One again", Reach::Read)).await.unwrap();
+        let state: String = scalar(k, "select state from agent where id = $1", one).await;
+        assert_eq!(state, "revoked", "the expired one gave way");
         // Revoked before its code is redeemed: no token.
         let client = k.oauth_register(Some("Second".into()), vec![REDIRECT.into()]).await.unwrap();
         let code = consent(k, &asha, &client.id, new("Two", Reach::Read)).await.unwrap();
@@ -1147,5 +1189,65 @@ fn every_transaction_of_an_agents_request_names_it() {
             .await;
         assert_eq!(seen, (Some(id.to_string()), Some(id.to_string())), "the request's transactions and the work it spawns");
         assert_eq!(named(k).await, None, "nothing outside the request");
+    });
+}
+
+// ── AG-6, part a: the agent travels with its request ──
+
+/// `work` run as agent `agent`'s request: its `Trace` names the agent, as the server's door marks it.
+async fn in_agents_request<F: std::future::Future>(agent: Uuid, work: F) -> F::Output {
+    ferrum_kernel::Trace::default()
+        .scope(async move {
+            ferrum_kernel::Trace::mark_agent(agent);
+            work.await
+        })
+        .await
+}
+
+#[test]
+fn person_only_refuses_inside_an_agents_call_whatever_the_context() {
+    run(async {
+        let (kit, _ws, admin) = workspace("origin-screen").await;
+        let k = &kit.k;
+        let id = make(k, &admin, json!({"name": "Inside"})).await;
+        assert!(admin.person_only("deciding").is_ok(), "a person at a screen, outside any agent's request");
+        let system = Ctx::system(admin.tenant, admin.schema.clone());
+        let (person, sys) = in_agents_request(id, async { (admin.person_only("deciding"), system.person_only("deciding")) }).await;
+        refused(person, "at screen", "deciding");
+        refused(sys, "at screen", "deciding");
+        refused(in_agents_request(id, k.set_agent_state(&admin, id, "pause")).await, "at screen", "pausing");
+        assert_eq!(k.agent(&admin, id).await.unwrap()["state"], "active", "nothing paused it from inside");
+    });
+}
+
+#[test]
+fn audit_lines_name_the_agent_and_verify() {
+    run(async {
+        let (kit, _ws, admin) = workspace("origin-audit").await;
+        let k = kit.k.clone();
+        let id = make(&k, &admin, json!({"name": "Writes"})).await;
+        let quote = uid(&in_agents_request(id, k.insert(&admin, "Quote", obj(json!({"title": "Q1"})))).await.unwrap());
+        let named: Option<Uuid> = scalar(&k, "select agent_id from audit_event where record_id = $1 order by id limit 1", quote).await;
+        assert_eq!(named, Some(id), "the line names the agent whose request it was");
+        let mut tx = k.db.system_tx().await.unwrap();
+        assert_eq!(ferrum_kernel::audit::verify_record(&mut tx, admin.tenant, "Quote", quote).await.unwrap(), None, "its chain verifies with the agent in it");
+        let rewritten =
+            sqlx::query("update audit_event set agent_id = null, redacted = '[\"title\"]' where record_id = $1").bind(quote).execute(&mut *tx).await;
+        assert!(rewritten.is_err(), "a redaction never changes whose request a line was");
+    });
+}
+
+#[test]
+fn queued_work_names_its_agent() {
+    run(async {
+        let (kit, _ws, admin) = workspace("origin-queued").await;
+        let k = kit.k.clone();
+        let id = make(&k, &admin, json!({"name": "Queues"})).await;
+        let quote = uid(&in_agents_request(id, k.insert(&admin, "Quote", obj(json!({"title": "Q2"})))).await.unwrap());
+        let event: Option<Uuid> = scalar(&k, "select agent_id from outbox where record_id = $1 order by id limit 1", quote).await;
+        assert_eq!(event, Some(id), "an event its request queued names it, by the column's default");
+        let own = uid(&k.insert(&admin, "Quote", obj(json!({"title": "Q3"}))).await.unwrap());
+        let none: Option<Uuid> = scalar(&k, "select agent_id from outbox where record_id = $1 order by id limit 1", own).await;
+        assert_eq!(none, None, "a person's names none");
     });
 }

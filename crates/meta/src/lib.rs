@@ -55,6 +55,8 @@ pub const RESERVED_FIELDS: &[&str] = &[
     "amended_from",
     "workflow_state",
     "entity",
+    // The kernel's mark on a record an agent's call left waiting to be sent (A2-A3 2.2, AG-6).
+    "agent_stamp",
 ];
 
 static IDENT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^[a-z][a-z0-9_]{0,62}$").unwrap());

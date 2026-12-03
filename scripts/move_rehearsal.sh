@@ -404,7 +404,11 @@ TA=$(wlogin a moving.a.localhost)
 BEFORE=$(json 'd["id"]' <"$work/body")
 FILE=$(at a moving.a.localhost /api/files -H "authorization: Bearer $TA" -F "file=@$ROOT/README.md" | json 'd["url"]')
 FILE_SUM=$(shasum -a 256 <"$ROOT/README.md" | cut -d' ' -f1)
-KEY=$(at a moving.a.localhost /api/auth/api_keys -H "authorization: Bearer $TA" -H 'content-type: application/json' -d '{"name":"rehearsal"}' | json 'd["key"]')
+# A key is made from a page (the session cookie): an API token mints no credential (A2-A3 §2.9.2).
+page=$(signin)
+page="${page%?},\"session\":\"cookie\"}"
+at a moving.a.localhost /api/auth/login -c "$work/jar-a" -o /dev/null -H 'content-type: application/json' -H 'sec-fetch-site: same-origin' -d "$page"
+KEY=$(at a moving.a.localhost /api/auth/api_keys -b "$work/jar-a" -H 'sec-fetch-site: same-origin' -H 'content-type: application/json' -d '{"name":"rehearsal"}' | json 'd["key"]')
 [ "$(status a moving.a.localhost /api/admin/domains -H "authorization: Bearer $TA" -H 'content-type: application/json' -d '{"name":"sales"}')" = 201 ] \
   || fail "a name under the base: $(cat "$work/body")"
 # Pat, a member, makes their Ferrum account at a: the first sign-in at the accounts host (from its page) makes it from the

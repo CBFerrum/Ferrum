@@ -76,7 +76,38 @@ pub struct PackageManifest {
     /// app when it is installed, and refused to the app where none of its packages installed there declares them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uses: Vec<UseDef>,
+    /// Studio's items this package ships (reports, charts, number cards, dashboards, spaces): installed as standard
+    /// items (`is_standard`, `package`), kept equal to the manifest on every install, removed when no longer shipped.
+    /// A workspace copies one to change it; who sees one (sharing, roles, people) is the workspace's to set and is kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub studio: Vec<StudioItem>,
+    /// Its own tables that record money (A2-A3 2.2): each one's amount column and where its currency is. An agent's call
+    /// that moves money there outside an operation declaring it is refused (AG-6).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub money_tables: Vec<crate::agents::MoneyTable>,
+    /// Its own tables that record no money of their own (A2-A3 2.2). A table its SQL makes in neither list is a door the
+    /// parity script lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plain_tables: Vec<String>,
 }
+
+/// One of Studio's items, as a package ([`PackageManifest::studio`]) or a pack carries it: matched by entity and label.
+/// References inside it (a layout's `card`, `chart`, `report`, `dashboard`; a chart's `report`) name items by label.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StudioItem {
+    pub entity: String,
+    /// Its label: Studio's items are matched by entity and label.
+    pub name: String,
+    pub record: serde_json::Map<String, Value>,
+}
+
+/// Studio's item kinds, in the order an install writes them: a report names its space, a chart its report, a dashboard
+/// its charts and cards; a space's blocks, which name any of them, are written last.
+// ponytail: Studio's entities by name, since nothing below Studio depends on it; a new kind of Studio item is added here.
+pub const STUDIO_ENTITIES: [&str; 5] = ["Space", "Report", "DashboardChart", "NumberCard", "Dashboard"];
+/// Where a dashboard's layout or a space's blocks (and their link items) name another Studio item, and its entity.
+pub const STUDIO_REFS: [(&str, &str); 4] = [("chart", "DashboardChart"), ("card", "NumberCard"), ("report", "Report"), ("dashboard", "Dashboard")];
 
 /// An operation of another package that a package's app calls ([`PackageManifest::uses`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -548,6 +579,10 @@ pub struct ActionContract {
     pub deprecated_since: Option<chrono::NaiveDate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sunset: Option<chrono::NaiveDate>,
+    /// What an agent's call of it is (A2-A3 2.2, 2.3): the money it moves, whether it destroys, whether it is a decision
+    /// only a person makes. Without it an agent's call of the action is unclassified and waits for a person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<crate::agents::ActionAgent>,
 }
 
 /// Result fields given once ([`ActionContract::answer_once`]).
@@ -831,6 +866,10 @@ pub struct EntityDef {
     /// leads, tasks or tickets then see and edit them like their creators.
     #[serde(default)]
     pub owner_fields: Vec<String>,
+    /// What agents' calls of its record operations are (A2-A3 2.2, 2.3): money, decisions, the states its records wait in
+    /// to be sent, the operations that send. Without a complete block they are unclassified and wait for a person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<crate::agents::EntityAgent>,
 }
 
 impl EntityDef {
@@ -1866,6 +1905,10 @@ pub struct WorkflowTransition {
     /// until the policy is satisfied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<ApprovalPolicy>,
+    /// `false`: taking it is no decision only a person makes though it names roles or keeps its creator out (A2-A3 2.3).
+    /// A package's to say, never a workspace's overlay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decides: Option<bool>,
 }
 
 /// An approval policy on a transition (docs/api.md, "Approvals"): steps in order, a step marked `with_next` opening
