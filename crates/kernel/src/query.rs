@@ -303,6 +303,19 @@ pub fn push_filter_for(qb: &mut QueryBuilder<Postgres>, ctx: &Ctx, ent: &EffEnti
 
 /// Whether the caller may read `name` on `ent`; system keys carry nothing protected.
 pub fn readable(ctx: &Ctx, ent: &EffEntity, name: &str) -> bool {
+    // An outside person filters, sorts, searches and groups only by what the entity's `api` blocks show them (review
+    // M5), at a portal screen as at the door, but for a pair still listed for portal screens (API-3a's interim rule).
+    // ponytail: an app's entity with no `api` block is cut by `mask` alone here (this check has no kernel to ask whose
+    // package it is); give `readable` the kernel if such an entity is seen filtered from outside.
+    if ctx.outside
+        && !ctx.is_system
+        && let Some(shown) = ferrum_meta::api::outside_fields(&ent.def)
+        && !shown.contains(name)
+        && !SYSTEM_KEYS.contains(&name)
+        && !crate::api::portal_undeclared(ctx, &ent.def.name, "read")
+    {
+        return false;
+    }
     SYSTEM_KEYS.contains(&name)
         || ent.field(name).is_some_and(|f| ctx.perms.can_read_field(&ent.def.name, f) && ctx.egress.as_ref().is_none_or(|e| e.allows_field(f)))
 }

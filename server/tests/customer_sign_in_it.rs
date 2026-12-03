@@ -512,3 +512,34 @@ fn a_code_alone_opens_no_session_where_two_factor_is_required() {
         assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "two-factor required: {body}");
     });
 }
+
+/// Review M5: off the door too (a portal screen's `/api/v1` list), an outside person filters and sorts only by the fields
+/// the entity's `api` blocks show.
+#[test]
+#[serial]
+fn an_outside_person_filters_only_by_shown_fields_at_a_portal_screen() {
+    run(|| async {
+        let w = World::new().await;
+        let pk = hosted(&w).await;
+        let ann = w.portal_person("ann@acme.test").await;
+        let (token, _) = w.customer(&pk, ann).await;
+        let (status, r) = w
+            .invoke(
+                &pk,
+                "shop.cart.start",
+                json!({"params": {"note": "mine"}}),
+                &[("authorization", &format!("Bearer {token}")), ("idempotency-key", "ann-m5-0001")],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{r}");
+        let me = w.k.customer_ctx(w.tenant, ann, None, "it".into(), None).await.unwrap();
+        let me = ferrum_kernel::Ctx { made: ferrum_kernel::Made::Screen, ..me };
+        let by = |field: &str| ferrum_kernel::ListQuery {
+            filters: vec![ferrum_kernel::Filter { field: field.into(), op: ferrum_kernel::Op::Eq, value: json!("x") }],
+            ..Default::default()
+        };
+        assert!(w.k.list(&me, "Cart", &by("note")).await.is_ok(), "a shown field");
+        // Guard: the `api` cut in `query::readable`: `email` is the cart's, not shown.
+        assert!(w.k.list(&me, "Cart", &by("email")).await.is_err(), "an unshown field filtered from outside");
+    });
+}
