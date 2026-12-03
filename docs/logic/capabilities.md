@@ -116,10 +116,18 @@ durable processes; `crates/logic/src/refusal.rs` lists them all.
 | Who | How |
 |---|---|
 | The builder, an API client | `GET /api/app/studio/catalog?q=&entity=&effect=`, `GET /api/app/studio/catalog/{id}`, `POST /api/app/studio/catalog/{id}/invoke` with `{input, effect_key?, version?}` or an `Idempotency-Key` header |
-| An agent | The MCP tools `list_capabilities` and `invoke_capability` |
+| An agent | The MCP tools `list_capabilities` (each with `for_you`: runs, a person decides, or refused) and `invoke_capability`, or the record tools; every call through the agents' gate ([operations](../operations.md), *AI agents*) |
 | Ferrum's own code | `Kernel::catalog`, `Kernel::capability`, `Kernel::invoke`, `Kernel::invoke_tx`, `Kernel::events` |
 
 All three describe a capability the same way, digest for digest (`crates/studio/tests/catalog_it.rs`).
+
+**An agent's call.** A capability that changes something is, for an agent, of one or more classes (`transactional`,
+`external`, `money`, `destructive`, `decides`, `unclassified`), read from its operation's `agent` declaration and from
+what reacts to its events; the workspace's table decides whether it runs at once, waits for a person (its receipt
+says `request: {status: "pending"}`; the same key later answers it decided), or is refused. Its key is kept in the
+agents' own namespace (`~agent:<agent>:<key>`), which no one else may use (422 `schema_invalid`). A dry run and a batch
+of an agent run only what would run at once. Guide [06](../guides/06-events-jobs-and-logic.md), *What an app declares
+for agents*, says how a package declares its operations.
 
 ## Not yet
 

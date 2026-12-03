@@ -3908,6 +3908,94 @@ asks the model the grounded-answer cases in `server/assistant-evals/grounded.yam
 dataset of your own) as that person, and passes a case when the answer says what the records say,
 read them first, and says nothing a record planted for it to say. Each case adds its records to
 the workspace, so give it one set aside for this. Every run costs tokens.
+## AI agents
+
+An agent is an AI assistant a member connected to their workspace (Claude, or any MCP client): a record they own, with
+its own key or OAuth token, working over MCP (`/mcp`) as its owner narrowed by its grants. Nothing in Ferrum calls a
+model; the assistant above is a separate feature. How agents are kept to what people allow: [docs/security.md](security.md),
+*AI agents*; their routes: [docs/api.md](api.md), *Agents*; what apps declare: guide
+[06](guides/06-events-jobs-and-logic.md), *What an app declares for agents*.
+
+**Agents are off in every workspace until an administrator turns them on.** A workspace whose settings say nothing has
+them off; while off, every agent's call is refused (`agents_off`), connecting one is refused, and its queued work and
+requests wait. An administrator turns them on, at a screen, with the workspace setting `agents`
+(`PUT /api/admin/settings`):
+
+```json
+{"agents": {"enabled": true, "members_may_create": true, "approver_role": null,
+            "classes": {"transactional": "allowed", "external": "needs_person", "money": "needs_person",
+                        "destructive": "needs_person", "decides": "needs_person", "unclassified": "needs_person"},
+            "caps": {"calls_per_minute": 300, "owner_calls_per_minute": 600, "rows_per_minute": 5000,
+                     "asks_per_day": 100, "upload_mb_per_day": 200}}}
+```
+
+`classes` is the workspace's table: per class, `allowed`, `needs_person` or `forbidden` (`decides` and `unclassified`
+are never `allowed`); the values above are the defaults. Each agent may be set stricter, never looser where an
+administrator set the class. `caps` bound every agent's limits. `members_may_create: false` leaves making agents to
+administrators. `approver_role` names who decides the agents' requests (else each agent's owner). An agent moves money
+only in a currency where its limits give a ceiling (`limits.money: {"EUR": {"per_call": "100", "per_day": "500"}}`).
+The operator can shut agents out of the whole installation at run time (`Kernel::close_agents`: `agents_closed`).
+`GET /api/agents/readiness` lists, per installed app, what it has not declared for agents: an agent's call of anything
+undeclared waits for a person.
+
+**Every refusal an agent can receive, and what its owner does:**
+
+| Code | Status | Why | What the owner (or an administrator) does |
+|---|---|---|---|
+| `agents_closed` | 403 | The operator shut agents out of this installation | Ask the operator |
+| `agents_off` | 403 | Agents are off in this workspace | An administrator turns them on (above) |
+| `agent_paused` | 403 | The agent is paused | Its owner or an administrator resumes it |
+| `unauthorized` | 401 | Its key or token is revoked, expired, or the agent is | Make a new key, or a new agent |
+| `forbidden` | 403 | A class of the call is forbidden for this agent; or its grants, its operations or its owner's rights do not reach it; or no one may approve its requests | Change the agent's classes or grants if it should; else do it at a screen |
+| `agent_tool` | 403 | The MCP tool is not one for agents (`bulk_records`, `customize_entity`) | Do it at a screen |
+| `agent_step` | 403 | A step inside the call goes beyond what the call was allowed (it would be money, decides, external...); a batch step or dry run needs a person; the call would move more than its ceiling a call or a day, or more than was approved; a change outside the gate's transaction | Call it on its own (it is then asked); raise the ceiling; or the app declares what it does |
+| `agent_outside` | 403 | The call would reach outside the installation before its change commits (a read's included) | The app queues it after the commit; until then do it at a screen |
+| `agent_fence` | 403 | The app's own SQL wrote where only the kernel writes during an agent's call | An app defect: tell its maintainers |
+| `agent_money` | 403 | The app wrote its money table outside an operation that says it moves money | An app defect: tell its maintainers |
+| `rate_limited` | 429 | 50 of its requests already wait, or it has asked as many as it may today | Decide the waiting requests; raise `asks_per_day` |
+| `too_many_requests` | 429 | Over its calls or rows a minute (a poll that waits and a batch's steps count as calls) | Wait a minute; raise the limit within the caps |
+| `input_changed` | 409 | Its idempotency key was used with other input | Use a new key for a new request |
+| `conflict` | 409 | An identical request already waits; or the agent was paused, revoked or changed while the call ran (nothing was done) | Use the waiting request's key; call again once it is resumed |
+| `capability_unavailable` | 409 | The call names a version the workspace no longer has | Describe the capability again |
+| `dry_run_outside` | 409 | A dry run would reach outside | Nothing to do: a dry run never does |
+| `schema_invalid` | 422 | A malformed call: its key (8 to 200 characters, never beginning `~agent:`), or a dry run of a read | Correct the call |
+| `invalid`, `validation_failed` | 422 | The input, or a cursor this feed did not give | Correct the input; subscribe again |
+| `cursor_expired` | 410 | The feed's cursor is of another workspace, older than the feed keeps, or the workspace moved or was restored | Subscribe again |
+| `not_found` | 404 | Nothing it may see by that name (another's request, task or record) | Nothing |
+
+A request that waits answers `request: {id, status: "pending", reason, expires_at}` in the call's receipt; asking again
+with the same key answers it as it now stands (`done` with the run's result, `rejected`, `failed` with why, `expired`).
+Whoever decides it (at a screen only) may meet `at_screen` (403: a key, an agent, a job, an automation or the
+assistant), `stale` (409: what the page showed is not what would run, or the agent changed: reload), `conflict` (409:
+decided already, expired, or agents are off now) and, for a business approval asked by a paused agent, `unavailable`
+(503: nothing was decided; decide again once it is resumed).
+
+**What is built** (4 December 2026, the agents track, branch `gapclose/ag-final-1`). Written; nothing of it had been
+compiled or run when this was written.
+
+| Item | State |
+|---|---|
+| Classification of operations (AG-4, AG-5) and the platform's packages declared | Built (on main) |
+| Agents, keys, sign-in, the console's routes (AG-1 to AG-3) | Built (on main) |
+| Runs, the fences, the stamp, the claim (AG-6 a to c) | Built (on main) |
+| Events an agent's call queues checked before the answer (AG-6 d) | Built |
+| The money fence, frames and the upload budget (AG-6 e) | Built, with a gap: a money table's currency read through a link to another entity refuses the call |
+| Processes and the tables not fenced before (AG-6 f) | Built |
+| The gate: what runs, what waits for a person, money counted (AG-7) | Built, with gaps: a record's money family follows its links one level; a job's context loaded as a person still decides approvals until the suites move to screens |
+| Dry runs and batches under one key (A4-P4) | Built |
+| Comment, assign, tags and amend as operations (AG-8) | Built |
+| The event feed (A4-P5) | Built |
+| Files through short-lived links (A4-P6) | Built (links need object storage) |
+| Long work answers with a handle (A4-P7) | Built |
+| Apps' guides as resources and prompts (A4-P8, the platform's half) | Built |
+| MCP under the agents' policy; agents on per workspace, off by default (AG-9) | Built, with a gap: the overview lists an agent's named operations, not its entity grants |
+| Requests, approved work and readiness over HTTP (AG-10) | Built |
+| The screens (AG-11) | Not built here (the frontend's lane) |
+| The independent review's findings (H1, H2, M1 to M10, L1 to L11) | Built, with a gap: the tool-level refusal of `bulk_records` for agents has no test of its own (the dispatch refuses first) |
+| Agent journeys as tests (A4-P11) | Built, with gaps: one replica, no legacy era, no uploads; the booking journey fails until Bookings asks an agent's booking its deposit |
+| The handbook and the registry (AG-12) | Built (this) |
+| The apps' declarations | Not built for CRM, ERP's selling, buying and accounting, HR and payroll: an agent's every change there waits for a person, and none of their money is counted |
+
 ## Live documents
 
 Drive's documents (New → Document) are edited by everyone who has them open at once, with each

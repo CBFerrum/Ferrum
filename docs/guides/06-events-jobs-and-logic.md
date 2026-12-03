@@ -395,6 +395,82 @@ route call `k.invoke(ctx, Invocation::new("<pkg>.<entity>.<action>", input).key(
 request's `Idempotency-Key` header or one the screen makes; or the screen calls the record route
 `POST /api/v1/{entity}/{id}/actions/{action}` itself and the route is deleted.
 
+## What an app declares for agents
+
+An agent (an AI assistant a member connected, working over MCP with its own key) calls the same operations a person
+does, through the gate, as its owner narrowed by its grants. What a call of each operation **is** decides what the gate
+does with it: the workspace sets, per class, allowed, needs a person, or forbidden. The classes: `transactional`
+(records change, nothing leaves), `external` (something leaves: mail, a call, a record sent later), `money`,
+`destructive` (delete, cancel, or declared), `decides` (a decision only a person makes), `unclassified`. By default only
+`transactional` runs without a person; `decides` and `unclassified` never run without one. The source of truth is
+`crates/meta/src/agents.rs` (the package load checks); the design is `A2-A3-agents.md` 2.2 to 2.4 of the gap-closing
+program.
+
+**Which operations need a declaration.** Every entity with record operations (any `kind` but `child` and `ledger`);
+every action a person or the catalog can reach (each action of the app's entities and each `add_action` of its
+overlays), except an action with `effects:` (classed by its effects), a `read_only: true` action, and a `hidden: true`
+action without a `contract`; every SQL table the package's `sql/*.sql` creates. Without a complete declaration an
+agent's call is `unclassified`: it always waits for a person.
+
+**The entity block**, beside `fields:`; all three of `money`, `decides`, `sends` are required:
+
+```yaml
+agent:
+  money: false            # or {amount: <field>, currency: <field>, on: [submit, cancel, transition.<Action>]}
+  decides: false          # or true (every change is a person's decision) or [field, field]
+  sends: false            # or {field: <f>, waiting: [..], sending: [..], done: [..], ended: [..]}
+  external: [submit]      # optional: record operations because of which something leaves the installation
+```
+
+- `money`: `true` is refused on an entity. `amount` is a field of type `int`, `decimal` or `currency` (never
+  `result.*` or `params.*`); `currency` is needed unless the amount is a `currency` field with its own `currency:`.
+  `on` defaults to `[submit, cancel]` on a submittable entity; otherwise name `transition.<action>`.
+- `decides`: listed fields must exist; a change that sets one of them is a person's decision.
+- `sends`: records that wait in a state for the app's code to send them (mail, posts, campaigns). `field` is a
+  `select` or `data` field or `workflow_state`; `waiting`, `done` and `ended` are non-empty; `sending` may be `[]` (a
+  sender that claims and finishes in one step: a stamped waiting record then moves only into a `done` value, or
+  `ended`, inside the stamp's run); no value is in two lists; the first `ended` value is what the kernel writes when it
+  ends a record. An entity with `sends` lists at least one operation in `external`.
+- `external`: only `create`, `update`, `delete`, `submit`, `cancel` (the last two for submittable entities) and
+  `transition.<action>`.
+- The field name `agent_stamp` is the platform's.
+
+**The action block**, inside the action's `contract:`; all three required, not on a `read_only` action:
+`agent: {money: false, destructive: false, decides: false}`. `money` is `false`, or `{amount: params.<p> | doc.<f>,
+currency: params.<p> | doc.<f>}` (an action moves its money when it runs), or `true` (it moves money through an
+operation it calls, its amount unknown: an agent always needs a person, and the inner operation counts it). An
+optional `external: true` says something leaves the installation later because of it.
+
+**Transitions and tables.** A workflow transition that names `roles`, `not_creator` or `not_creator_of` is a person's
+decision; when taking it is not one, say `decides: false` on the transition (a package only; an overlay cannot). In
+`package.yaml`: `money_tables: [{table: my_ledger, amount: debit, currency: currency}]` (`currency` a text column, or
+`{link: account_id, entity: Account}`), and `plain_tables: [my_batch, my_log]`. A row of a money table written during
+an agent's work outside an operation that says it moves money is refused (`agent_money`); what it moved is counted
+against the agent's ceilings, the larger of what the operation declared and what its tables recorded.
+
+**Reactions.** An `EventSink` answers `agent_classes(kernel, tenant, topic)`: `Some(SinkUse::Nothing)`, or
+`Some(SinkUse::Classes(..))` for what it does with that topic. Undeclared, a sink may do anything with its own app's
+records (counted `external` and `unclassified`) and nothing with another app's. A `JobHandler` answers
+`agent_classes()` (undeclared: `external` and `unclassified`). The gate reads these before the agent's call runs and
+asks a person when a reaction needs one; the event loop asks again when it delivers the event as the agent.
+
+**Records an agent leaves waiting.** Every path of the app that moves a record with `sends` out of its waiting state
+goes through `Kernel::restore_record(tenant, entity, id, work)`, which holds it while its agent is paused or agents are
+off, ends it when its agent is revoked, or runs `work` as the agent's queued work; every selection of waiting records
+asks `ferrum_agent_free(agent_stamp)` so a held record is skipped.
+
+**Testing an agent's call.** `ferrum_testkit::agent_call(k, &agent_ctx, capability, input, key)` makes the call as the
+gate makes an agent's request (`k.agent_ctx(&owner, agent)` gives the context; `k.create_agent` at the owner's
+`at_screen` context makes the agent); `agent_key` makes an agent and its key for MCP and HTTP tests; a pending
+request is decided with `k.decide_agent_request(&at_screen(k, &owner).await, id, true, &digest, None)`, the digest
+read from `k.agent_request`. `Kit::workspace` turns agents on unless the suite's settings name `agents`. Test, for each
+operation, what an agent's call does by default: runs at once, waits for a person (its receipt's `request.status` is
+`pending`), or is refused with which code.
+
+**Readiness.** `GET /api/agents/readiness` (administrators) lists, per installed package, what it has not declared
+for agents and what follows; `scripts/agent_parity.py --app .` fails on a new operation without its block, naming
+what to add.
+
 ## Checked by
 
 - `crates/kernel/src/outbox.rs`, `crates/kernel/src/jobs.rs`, `crates/kernel/src/saga.rs` and their tests: delivery,
