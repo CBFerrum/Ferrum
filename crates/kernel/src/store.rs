@@ -432,8 +432,21 @@ async fn upsert_children(tx: &mut Tx, cent: &EffEntity, table: &str, rows: Vec<V
     Ok(())
 }
 
-/// Replaces the rows of one child table of `parent` with `rows` (ids and idx set): engine-kept rows.
+/// Replaces the rows of one child table of `parent` with `rows` (ids and idx set): engine-kept rows. Inside an agent's
+/// request only through `Kernel::set_child_rows_tx`, which guards the parent (A2-A3 §2.7.4).
 pub async fn set_child_rows(tx: &mut Tx, table: &str, cent: &EffEntity, tenant: Uuid, parent: Uuid, rows: Vec<Value>) -> Result<()> {
+    no_agent_lines(cent)?;
+    write_child_rows(tx, table, cent, tenant, parent, rows).await
+}
+
+/// Lines written by a direct call of the store inside an agent's request: refused, as nothing here knows their parent to
+/// guard (A2-A3 §2.7.4); the kernel's own writers of lines guard the parent first.
+fn no_agent_lines(cent: &EffEntity) -> Result<()> {
+    crate::agent::guard_row(&format!("{} lines", cent.name()), || std::collections::BTreeSet::from([ferrum_meta::agents::Class::Unclassified]))
+}
+
+/// [`set_child_rows`] for a caller that has guarded the parent.
+pub(crate) async fn write_child_rows(tx: &mut Tx, table: &str, cent: &EffEntity, tenant: Uuid, parent: Uuid, rows: Vec<Value>) -> Result<()> {
     let keep: Vec<Uuid> = rows.iter().filter_map(|r| r.get("id").and_then(Value::as_str)).filter_map(|s| s.parse().ok()).collect();
     let sql = format!(
         "/* ferrum:write */ delete from {} c where c.tenant_id = $1 and c.parent_id = $2 and not (c.id = any($3)){}",
@@ -466,12 +479,18 @@ pub async fn set_values(tx: &mut Tx, ent: &EffEntity, tenant: Uuid, id: Uuid, va
     set_values_in(tx, &ent.table, ent, tenant, id, values).await
 }
 
-/// Like `set_values`, for a row of an explicit table (child tables live in per-parent tables).
+/// Like `set_values`, for a row of an explicit table (child tables live in per-parent tables). Inside an agent's request a
+/// line only through `Kernel::set_child_values_tx`, which guards its parent (A2-A3 §2.7.4).
 pub async fn set_values_in(tx: &mut Tx, table: &str, ent: &EffEntity, tenant: Uuid, id: Uuid, values: &Doc) -> Result<()> {
-    // A child row's change is its parent's update, guarded by the caller that knows the parent (doc.rs).
-    if table == ent.table {
-        crate::agent::guard_update(ent, values)?;
+    match table == ent.table {
+        true => crate::agent::guard_update(ent, values)?,
+        false => no_agent_lines(ent)?,
     }
+    write_values_in(tx, table, ent, tenant, id, values).await
+}
+
+/// [`set_values_in`] for a caller that has guarded the row's parent.
+pub(crate) async fn write_values_in(tx: &mut Tx, table: &str, ent: &EffEntity, tenant: Uuid, id: Uuid, values: &Doc) -> Result<()> {
     // A custom entity's unique keys are kept by saves (`keep_keys`); derived values never touch them.
     if ent.custom
         && let Some(k) = values.keys().find(|k| ent.unique_keys().iter().flatten().any(|f| f == *k))

@@ -248,6 +248,24 @@ fn a_change_beyond_its_runs_classes_is_refused_before_it_is_written() {
         })
         .await;
         refused(decided, "agent step", "Order update would be decides");
+        // Lines written by a direct call of the store inside the call: refused, nothing there guards their parent.
+        let (rows, values) = agent_run(agent, &plain, false, async {
+            let mut tx = k.db.tenant_tx(ws.tenant).await?;
+            if let Some(run) = claim_run() {
+                open_run(&mut tx, &run).await?;
+            }
+            let schema = k.registry.schema(ws.tenant).await?;
+            let info = schema.entity("Order").expect("Order").children["lines"].clone();
+            let line = schema.entity(&info.entity).expect("OrderLine");
+            let row = json!({"id": Uuid::now_v7(), "note": "stray"});
+            let rows = ferrum_kernel::store::set_child_rows(&mut tx, &info.table, line, ws.tenant, id, vec![row]).await;
+            let values = ferrum_kernel::store::set_values_in(&mut tx, &info.table, line, ws.tenant, Uuid::now_v7(), &obj(json!({"note": "stray"}))).await;
+            Ok::<_, ferrum_kernel::Error>((rows, values))
+        })
+        .await
+        .unwrap();
+        refused(rows, "agent step", "OrderLine lines would be unclassified");
+        refused(values, "agent step", "OrderLine lines would be unclassified");
         // The call itself: an action that decides, and a submit that moves money, each refused at its step unless allowed.
         let approve = Invocation::new("origintest.order.approve", json!({"id": id, "params": {}})).key("guard-2");
         refused(agent_run(agent, &plain, false, k.invoke(&clerk, approve)).await, "agent step", "would be decides");

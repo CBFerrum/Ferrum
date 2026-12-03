@@ -1311,7 +1311,7 @@ impl Kernel {
             let f = cent.field(&k).ok_or_else(|| Error::Internal(format!("set_child_values: unknown field {k}")))?;
             normalized.insert(k.clone(), normalize(f, &v).map_err(|m| Error::Internal(format!("set_child_values {k}: {m}")))?);
         }
-        store::set_values_in(tx, &info.table, &cent, ctx.tenant, row_id, &normalized).await?;
+        store::write_values_in(tx, &info.table, &cent, ctx.tenant, row_id, &normalized).await?;
         if !ent.def.targets.is_empty() {
             let parent_id: Option<Uuid> =
                 sqlx::query_scalar(AssertSqlSafe(format!("select parent_id from {} where tenant_id = $1 and id = $2", crate::ddl::q(&info.table))))
@@ -1351,7 +1351,7 @@ impl Kernel {
             row.insert("idx".into(), json!(i));
             out.push(Value::Object(row));
         }
-        store::set_child_rows(tx, &info.table, &cent, ctx.tenant, parent_id, out).await?;
+        store::write_child_rows(tx, &info.table, &cent, ctx.tenant, parent_id, out).await?;
         self.follow_targets(ctx, tx, &ent, parent_id).await
     }
 
