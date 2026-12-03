@@ -258,7 +258,7 @@ impl Objects {
 
     /// Whether an object is there. One whose deletion waits and that may be written again is not, so that whoever asks
     /// writes it again ([`Objects::write`]).
-    pub(crate) async fn exists(&self, key: &str) -> Result<bool> {
+    pub async fn exists(&self, key: &str) -> Result<bool> {
         Ok(self.size(key).await?.is_some() && !self.releases.pending(key).await?)
     }
 

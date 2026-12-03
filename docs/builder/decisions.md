@@ -2380,3 +2380,16 @@ the data of dashboards, charts and number cards shared with them; an item not sh
 **Why.** Sharing a dashboard with a person who holds no Studio role showed it but refused its figures at the gate;
 giving every person a role by hand is what a workspace forgets. Read and named actions only keep the default as narrow
 as what every member already sees.
+## BD-98. A package's new dependency reaches the workspaces that have the package
+
+**Decision.** At boot, after the catalog loads and the migrations ran, the build that migrates
+(`Kernel::close_installed_packages`, under `pg_try_advisory_xact_lock(hashtext('ferrum:closure'))`: one replica, the
+others return) installs, into each active workspace not held by a move, what the closure of its installed packages
+adds: `install_packages(tenant, installed)`, idempotent, nothing uninstalled, role edits kept; one audit line
+`Package:install` `{"package", "by": "dependency of <package>"}` per package added. A workspace whose packages name
+one this build does not have is skipped with a warning naming both, never an error at boot. (Number to confirm at
+landing: the next free BD.)
+
+**Why.** A dependency declared by a new version (Commerce on Payments, S1-payments P0b) must hold where the package
+already runs, or the package's code meets tables and roles that are not there; installing it is what a fresh install
+of the same version does, so the workspace ends where a new one would.

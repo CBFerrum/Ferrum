@@ -1825,6 +1825,21 @@ fn sweep_users<V>(users: &dashmap::DashMap<(Uuid, Uuid), (V, Instant)>, over: us
 }
 
 impl Kernel {
+    /// The active members holding `role` now (given, not expired; never a role held by default), with their
+    /// addresses lower-cased, ordered by address. Role-membership changes are already events: an app that caches
+    /// holders re-reads them on use.
+    pub async fn role_holders(&self, tx: &mut Tx, tenant: Uuid, role: &str) -> Result<Vec<(Uuid, String)>> {
+        Ok(sqlx::query_as(
+            "select u.id, lower(u.email::text) from user_role ur join app_user u on u.tenant_id = ur.tenant_id and u.id = ur.user_id \
+             where ur.tenant_id = $1 and ur.role = $2 and u.is_active and u.kind = 'member' \
+             and (ur.expires_at is null or ur.expires_at > now()) order by 2",
+        )
+        .bind(tenant)
+        .bind(role)
+        .fetch_all(&mut **tx)
+        .await?)
+    }
+
     /// Tells each workspace's administrators, once per role and entity, of a role whose field groups now show less
     /// than before (S9 R13): its group-only rows on an entity it reads nothing of grant nothing, and on one it reads only
     /// some records of they show only on those. Run with the hourly upkeep; how many notices went out.

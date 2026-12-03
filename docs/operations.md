@@ -766,6 +766,11 @@ the operators' install from one has not run on a cluster without internet.
   sync's lock the same five minutes. A release that adds an index to every entity makes the first start after it take
   a while on large tables. What cannot be built that way, an exclusion constraint added to an existing table, holds the
   table while it checks the rows.
+* **A package's new dependency is installed where the package is.** When a release's package depends on one it did
+  not (Commerce on Payments), the first server of that release to start (the one that migrates) installs it into every
+  active workspace that has the package and is not moving, as a fresh install would (roles, rules, seed data; edits
+  to roles kept), each audited `Package:install` "dependency of <package>" (BD-98). A workspace naming a package this
+  build does not have is skipped with a warning naming both; the start goes on.
 * **Approvals by administrators wait a week after the upgrade that brings them.** An approval step whose approvers are
   "the workspace's administrators" counts only people who have been administrators for seven days
   ([BD-83](builder/decisions.md#bd-83-who-is-acting-the-calling-app-how-each-context-was-made-approvals-at-screens)).
@@ -1859,10 +1864,13 @@ both. An upload the scanner refuses answers 422 `malware_found`. Files the platf
 generated documents are then rescanned as any backlog is; a workspace's export is not rescanned.
 
 Known limits of holding a file back: a copy already out of the server's hands stays readable where it went (a public
-file or a brand file a browser or CDN cached, sent `immutable` for a year; an export made before the hold; a direct link
-for at most its few minutes); `Kernel::keep_file_from` takes an app's word that derived bytes come from a clean file,
-and its scan and its copy read the path separately; an app's own kind of file can be held back but only released, not
-deleted, by an administrator (its app deletes it).
+file or a brand file a browser or CDN cached: they are sent `public, max-age=300`, so for at most five minutes; an
+export made before the hold; a direct link for at most its few minutes). The administrators' notice says so: copies
+exported or cached before the moment of the scan may still hold the file. A file an app derives from a stored one
+(`Kernel::keep_file_from` with the source file's id) takes that file's scan state, read by the platform; one it keeps
+from scratch is scanned and stored from one open file, and refused if its bytes changed in between. An administrator
+deletes an app's own kind of file the scanner holds back (`DELETE /api/files/{id}`, audited `File:delete` with
+`{"infected": true}`); one not held back stays its app's.
 
 ## File helpers (untrusted parsers)
 

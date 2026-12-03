@@ -122,6 +122,11 @@ pub struct UseDef {
     pub capability: String,
     /// The versions of it the app was built for, a semver range (`^0.6`): another installed version is not called.
     pub version: String,
+    /// The app works without it: the package need not depend on the provider, and a call where the provider is not
+    /// installed answers `capability_unavailable` ("{capability} is not installed here"), which the caller reads as
+    /// "absent". Where it is installed, everything is as a plain use.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
 }
 
 /// A package's approval policy on submitting or cancelling its documents, or on one of its entities' actions
@@ -680,7 +685,7 @@ pub struct HandoverDef {
 }
 
 /// Field types erasure can blank (text, contact details, dates and JSON such as form answers); a
-/// child table loses its rows.
+/// child table loses its rows; a secret field's stored secret is deleted (the record shows none set).
 pub const ERASABLE_TYPES: &[FieldType] = &[
     FieldType::Data,
     FieldType::Text,
@@ -696,6 +701,7 @@ pub const ERASABLE_TYPES: &[FieldType] = &[
     FieldType::Currency,
     FieldType::Percent,
     FieldType::Int,
+    FieldType::Secret,
 ];
 
 /// A fully loaded package: manifest + entity files + SQL + print templates.

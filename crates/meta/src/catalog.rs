@@ -317,7 +317,8 @@ impl Catalog {
                     return invalid(format!("{name}: uses {id}: a capability's id is {{package}}.{{entity}}.{{operation}}"));
                 }
                 let package = id.split('.').next().unwrap_or_default();
-                if !deps.iter().any(|d| d == package) {
+                // An optional use names an app that may be absent: it is no requirement, so no dependency is asked for.
+                if !u.optional && !deps.iter().any(|d| d == package) {
                     return invalid(format!("{name}: uses {id}, of {package}, which is not a package it depends on"));
                 }
                 if semver::VersionReq::parse(&u.version).is_err() {
@@ -468,7 +469,7 @@ impl Catalog {
                             || f.strip_prefix(table)
                                 .and_then(|r| r.strip_prefix('.'))
                                 .and_then(row_field)
-                                .is_some_and(|x| crate::types::ERASABLE_TYPES.contains(&x.ftype) && x.ftype != FieldType::Table)
+                                .is_some_and(|x| crate::types::ERASABLE_TYPES.contains(&x.ftype) && !matches!(x.ftype, FieldType::Table | FieldType::Secret))
                     };
                     if let Some(f) = pd.erase.iter().find(|f| !erasable(f)) {
                         return invalid(format!("{name}: personal data of {}: erase {f}: name {table} (its rows go) or {table}.<field> (blanked)", pd.entity));
@@ -496,7 +497,7 @@ impl Catalog {
                 }
                 for f in &pd.erase {
                     if field(f).is_none_or(|x| !crate::types::ERASABLE_TYPES.contains(&x.ftype)) {
-                        return invalid(format!("{name}: personal data of {}: {f} is not a text, contact, date, number, JSON or table field", pd.entity));
+                        return invalid(format!("{name}: personal data of {}: {f} is not a text, contact, date, number, JSON, table or secret field", pd.entity));
                     }
                 }
                 if pd.phone.as_deref().is_some_and(|f| field(f).is_none_or(|x| !matches!(x.ftype, FieldType::Phone | FieldType::Data))) {
@@ -1907,6 +1908,19 @@ mod tests {
     }
 
     #[test]
+    fn an_optional_use_needs_no_dependency() {
+        assert!(with_uses("core", "[{capability: holds.hold.place, version: '^0.1', optional: true}]").is_ok(), "the provider may be absent");
+        let plain = with_uses("core", "[{capability: holds.hold.place, version: '^0.1'}]").unwrap_err().to_string();
+        assert!(plain.contains("not a package it depends on"), "without optional, refused as before: {plain}");
+        let shape = with_uses("core", "[{capability: holds.place, version: '^0.1', optional: true}]").unwrap_err().to_string();
+        assert!(shape.contains("{package}.{entity}.{operation}"), "the id must still parse: {shape}");
+        let range = with_uses("core", "[{capability: holds.hold.place, version: latest, optional: true}]").unwrap_err().to_string();
+        assert!(range.contains("not a range"), "{range}");
+        let m: PackageManifest = serde_yaml::from_str("{package: shop, version: '1', uses: [{capability: holds.hold.place, version: '1'}]}").unwrap();
+        assert!(!serde_json::to_string(&m.uses).unwrap().contains("optional"), "left out when false");
+    }
+
+    #[test]
     fn an_action_a_package_adds_to_anothers_entity_is_its_own() {
         let holds = "[{name: Hold, label: Hold, kind: document, fields: [{name: qty, type: int}], actions: [{name: place, label: Place}]}]";
         let plus =
@@ -2104,7 +2118,7 @@ mod tests {
         };
         with("owner, lat, visits").expect("coordinates and counts may be erased");
         let e = with("seen").unwrap_err().to_string();
-        assert!(e.contains("seen is not a text, contact, date, number, JSON or table field"), "{e}");
+        assert!(e.contains("seen is not a text, contact, date, number, JSON, table or secret field"), "{e}");
     }
 
     #[test]

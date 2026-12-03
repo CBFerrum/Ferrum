@@ -230,6 +230,7 @@ impl Kernel {
             (sort_field, desc) = ("created_at".to_string(), true);
         }
         let keyset_ok = matches!(sort_field.as_str(), "created_at" | "updated_at");
+        let counted = child_counts_asked(ctx, &ent, &q.with_child_counts)?;
         if let Some(fields) = &q.fields {
             for f in fields {
                 if !SYSTEM_KEYS.contains(&f.as_str()) && ent.field(f).is_none() {
@@ -277,6 +278,31 @@ impl Kernel {
         if q.with_titles {
             self.add_titles(ctx, tx, &ent, &mut docs).await?;
         }
+        if !counted.is_empty() {
+            let ids: Vec<Uuid> = docs.iter().filter_map(|d| d.get("id")?.as_str()?.parse().ok()).collect();
+            let mut counts: HashMap<Uuid, Map<String, Value>> = HashMap::new();
+            for (field, child) in &counted {
+                let rows: Vec<(Uuid, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+                    "select c.parent_id, count(*) from {} c where c.tenant_id = $1 and c.parent_id = any($2){} group by c.parent_id",
+                    child.table,
+                    child.predicate("c")
+                )))
+                .bind(ctx.tenant)
+                .bind(&ids)
+                .fetch_all(&mut **tx)
+                .await?;
+                for id in &ids {
+                    let n = rows.iter().find(|r| r.0 == *id).map_or(0, |r| r.1);
+                    counts.entry(*id).or_default().insert(field.clone(), json!(n));
+                }
+            }
+            for d in docs.iter_mut() {
+                let id = d.get("id").and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok());
+                if let Some(c) = id.and_then(|id| counts.remove(&id)) {
+                    d.insert("_counts".into(), Value::Object(c));
+                }
+            }
+        }
         let read = crate::controls::Read::Many {
             how: if q.search.is_some() { "search" } else { "list" },
             filters: &q.filters,
@@ -290,7 +316,7 @@ impl Kernel {
         }
         if let Some(fields) = &q.fields {
             for d in docs.iter_mut() {
-                d.retain(|k, _| k == "id" || k == "_titles" || fields.iter().any(|f| f == k));
+                d.retain(|k, _| k == "id" || k == "_titles" || k == "_counts" || fields.iter().any(|f| f == k));
             }
         }
         Ok(Page { rows: docs, next_cursor, total })
@@ -692,6 +718,20 @@ impl Kernel {
                 .execute(&mut **tx)
                 .await?;
         }
+        // Its files go with it: the rows now, the bytes after the deletion lag once this commits. Files of a kind its app
+        // keeps for its own work (`<app>.<name>`), tied to the record, too. (A held record never reaches here.)
+        let kinds = self.hooks.package_owner(&ent.package).map(|app| format!("{app}."));
+        let keys: Vec<String> = sqlx::query_scalar(
+            "delete from file_object where tenant_id = $1 and record_id = $3 and (entity = $2 or ($4::text is not null and left(entity, length($4)) = $4)) \
+             returning storage_key",
+        )
+        .bind(ctx.tenant)
+        .bind(&ent.def.name)
+        .bind(id)
+        .bind(kinds)
+        .fetch_all(&mut **tx)
+        .await?;
+        crate::outbox::release_objects(tx, ctx.tenant, &keys).await?;
         self.emit(ctx, tx, &ent, id, "deleted", "delete", None, Some(&old), None).await
     }
 
@@ -2341,6 +2381,33 @@ fn check_state_needs(ent: &EffEntity, doc: &Doc, to: Option<(&ferrum_meta::Workf
 }
 
 /// A copy of a document suitable for creating a new record (amend/duplicate).
+/// The table fields a list counts rows of ([`ListQuery::with_child_counts`]), each with its table: at most
+/// [`query::MAX_CHILD_COUNTS`], each a table field of `ent` the caller reads whole: not hidden by a field group or a rule,
+/// and no rule hiding anything of its lines (a count of rows the caller may not see whole tells of them).
+fn child_counts_asked(ctx: &Ctx, ent: &EffEntity, names: &[String]) -> Result<Vec<(String, ferrum_meta::ChildInfo)>> {
+    if names.len() > query::MAX_CHILD_COUNTS {
+        return Err(Error::field("child_counts", format!("at most {} table fields are counted in one list", query::MAX_CHILD_COUNTS)));
+    }
+    let mut out: Vec<(String, ferrum_meta::ChildInfo)> = Vec::new();
+    for name in names {
+        let Some(child) = ent.field(name).filter(|f| f.ftype == FieldType::Table).and_then(|_| ent.children.get(name)) else {
+            return Err(Error::field(name, "not a table field of this record"));
+        };
+        let hidden_by_rule = ctx.perms.hidden(&ent.def.name).is_some_and(|h| h.contains(name))
+            || ctx.perms.entities.get(&ent.def.name).is_some_and(|e| !ctx.perms.admin && e.read_rules.iter().any(|r| r.hide.contains(name)));
+        let lines_hidden = !ctx.perms.admin
+            && (ctx.perms.write_hidden(&child.entity).is_some()
+                || ctx.perms.entities.get(&ent.def.name).is_some_and(|e| e.read_rules.iter().any(|r| r.line_hide.contains_key(&child.entity))));
+        if !query::readable(ctx, ent, name) || hidden_by_rule || lines_hidden {
+            return Err(Error::field(name, "you cannot read this field"));
+        }
+        if !out.iter().any(|(n, _)| n == name) {
+            out.push((name.clone(), child.clone()));
+        }
+    }
+    Ok(out)
+}
+
 pub fn copy_for_new(ent: &EffEntity, schema: &ferrum_meta::Schema, src: &Doc) -> Doc {
     let mut out = Doc::new();
     for f in &ent.def.fields {

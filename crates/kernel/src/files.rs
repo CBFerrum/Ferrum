@@ -41,6 +41,12 @@ pub trait FileStore: Send + Sync {
             Err(e) => Err(e),
         }
     }
+    /// A copy of object `from` at `to`. By default it reads it and puts it whole (ponytail: a store that copies on its
+    /// side should, as the server's does, so a large file never passes through the server).
+    async fn copy(&self, from: &str, to: &str) -> Result<()> {
+        let data = self.get(from).await?;
+        self.put(to, &data).await
+    }
     /// An object written a piece at a time (a part of a workspace's export), stored at `key` when it is closed. By
     /// default the pieces are collected and put whole (ponytail: a store that can write in parts should, as the
     /// server's does, so a large object is never held whole).
@@ -527,6 +533,85 @@ impl Kernel {
         .execute(&mut **tx)
         .await?;
         Ok(out)
+    }
+
+    /// Copies file `id`, which the caller can read, onto `attach_to` INSIDE `tx`: the row is written in the transaction
+    /// and the bytes are copied to a new object first; if the transaction rolls back, the new object is released by the
+    /// staged-copy sweep (S7 F6: an upload row naming it, which `tx` deletes when the copy is recorded). The copy takes
+    /// the source's scan state. The new file as [`Kernel::store_file`] answers it.
+    pub async fn copy_file_tx(&self, ctx: &Ctx, tx: &mut Tx, id: Uuid, attach_to: Option<(&str, Uuid)>) -> Result<Value> {
+        type Row = (String, String, String, Option<String>, Option<Uuid>, i64, Option<Uuid>, bool, String, Option<String>, String);
+        let row: Option<Row> = sqlx::query_as(
+            "select file_name, content_type, storage_key, entity, record_id, size_bytes, created_by, shared, scan_status, scan_finding, sha256 \
+             from file_object where tenant_id = $1 and id = $2",
+        )
+        .bind(ctx.tenant)
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let (name, ctype, src_key, entity, record, size, by, shared, status, finding, sha) = row.ok_or_else(|| Error::NotFound("file".into()))?;
+        // Read as the caller reads it (read_file's check), and held back as every read holds an infected file (S7-P1).
+        self.may_download_file(ctx, id, entity.as_deref(), record, by, shared).await?;
+        if status == "infected" {
+            return Err(crate::scan::quarantined(&name, finding.as_deref()));
+        }
+        match attach_to {
+            Some((e, r)) if ctx.outside => self.may_attach_tx(ctx, tx, e, r).await?,
+            Some((e, r)) => drop(self.get_tx(ctx, tx, e, r, false).await?),
+            None => {}
+        }
+        // The workspace's storage, counted as store_file counts it, in the caller's transaction.
+        let (limit, used): (Option<i64>, i64) = sqlx::query_as(
+            "select (select (quotas->>'storage_bytes')::bigint from tenant where id = $1), (select coalesce(sum(size_bytes), 0)::bigint from file_object where tenant_id = $1)",
+        )
+        .bind(ctx.tenant)
+        .fetch_one(&mut **tx)
+        .await?;
+        if limit.is_some_and(|l| used + size > l) {
+            return Err(Error::Conflict("this workspace has reached its storage limit".into()));
+        }
+        let new = Uuid::now_v7();
+        let key = object_key(ctx.tenant, new);
+        // Marked for the sweep first, in a transaction of its own: a copy whose row never commits is released with
+        // an expired upload's bytes.
+        let mut mark = self.db.tenant_tx(ctx.tenant).await?;
+        sqlx::query(
+            "insert into file_upload (tenant_id, id, entity, record_id, file_name, content_type, size_bytes, storage_key, created_by, expires_at) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, now() + interval '1 hour')",
+        )
+        .bind(ctx.tenant)
+        .bind(new)
+        .bind(attach_to.map(|a| a.0))
+        .bind(attach_to.map(|a| a.1))
+        .bind(&name)
+        .bind(&ctype)
+        // ponytail: an empty file's mark says one byte (the column refuses 0); it only marks the copy for the sweep.
+        .bind(size.max(1))
+        .bind(&key)
+        .bind(ctx.user)
+        .execute(&mut *mark)
+        .await?;
+        mark.commit().await?;
+        self.file_store()?.copy(&src_key, &key).await?;
+        sqlx::query(
+            "insert into file_object (tenant_id, id, entity, record_id, file_name, content_type, size_bytes, storage_key, sha256, created_by, scan_status, shared, \
+               scanned_at, scan_signatures) \
+             select $1, $2, $3, $4, file_name, content_type, size_bytes, $5, sha256, $6, scan_status, $7, scanned_at, scan_signatures \
+             from file_object where tenant_id = $1 and id = $8",
+        )
+        .bind(ctx.tenant)
+        .bind(new)
+        .bind(attach_to.map(|a| a.0))
+        .bind(attach_to.map(|a| a.1))
+        .bind(&key)
+        .bind((!ctx.user.is_nil()).then_some(ctx.user))
+        .bind(ctx.outside)
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+        // Recorded with the caller's commit: the sweep no longer finds it.
+        sqlx::query("delete from file_upload where tenant_id = $1 and id = $2").bind(ctx.tenant).bind(new).execute(&mut **tx).await?;
+        Ok(json!({"id": new, "url": format!("/files/{new}"), "file_name": name, "size": size, "sha256": sha}))
     }
 
     /// Copies a file the caller can read onto another record (a mail attachment kept on the record

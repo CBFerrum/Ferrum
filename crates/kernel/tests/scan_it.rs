@@ -43,6 +43,8 @@ impl FileStore for MemFiles {
 struct Stand {
     version: AtomicI32,
     scans: AtomicUsize,
+    /// A file it rewrites in place (same size, other bytes) while it scans: bytes swapped between scan and store.
+    swap: Mutex<Option<std::path::PathBuf>>,
 }
 
 async fn clamd() -> String {
@@ -88,6 +90,9 @@ async fn clamd_with(stand: Arc<Stand>) -> String {
                     seen.resize(start + size, 0);
                     conn.read_exact(&mut seen[start..]).await.unwrap();
                     assert!(seen.len() <= LIMIT, "sent past the limit it was told");
+                }
+                if let Some(path) = stand.swap.lock().unwrap().take() {
+                    std::fs::write(&path, vec![b'Z'; seen.len()]).unwrap();
                 }
                 let found = seen.windows(EICAR.len()).any(|w| w == EICAR);
                 let _ = conn.write_all(if found { b"stream: Win.Test.EICAR_HDB-1 FOUND\0" as &[u8] } else { b"stream: OK\0" }).await;
@@ -387,4 +392,173 @@ async fn rescans() {
             .unwrap();
     tx.commit().await.unwrap();
     assert_eq!((status.as_str(), attempts), ("queued", 0), "waits, costing no attempt: {error:?}");
+}
+
+// ───────────── S7 review L3, L5 and F4 ─────────────
+
+/// A kernel with a scanner (signatures at 100) and the shelf app's kind of file, a workspace, its administrator, and the
+/// store. The database is reset.
+async fn scanning(stand: Arc<Stand>, files: Arc<dyn FileStore>) -> (Arc<Kernel>, ferrum_kernel::Ctx, ferrum_kernel::files::FileKind) {
+    let url = std::env::var("FERRUM_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_test".into());
+    let db = Db::connect(DbConfig { url, max_connections: 10, ..Default::default() }).await.expect("connect");
+    sqlx::raw_sql("drop schema if exists public cascade; drop schema if exists vault cascade; create schema public;").execute(&db.pool).await.expect("reset");
+    stand.version.store(100, Ordering::SeqCst);
+    let mut hooks = HookRegistry::default();
+    let mut kind = None;
+    hooks.app("shelf", &[], |h| kind = Some(h.file_kind("backup")));
+    let settings = KernelSettings { clamd: Some(clamd_with(stand).await), clamd_max_bytes: LIMIT as u64, ..Default::default() };
+    let catalog = Catalog::load_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages")).expect("catalog");
+    let k = Kernel::boot(db, catalog, hooks, settings, None).await.expect("boot");
+    k.set_file_store(files);
+    let tenant = k
+        .create_tenant(NewTenant {
+            slug: "acme".into(),
+            name: "Acme".into(),
+            admin_email: "admin@acme.test".into(),
+            admin_password: "Correct-Horse-9".into(),
+            admin_name: None,
+            packages: vec!["core".into()],
+            settings: None,
+        })
+        .await
+        .expect("workspace");
+    let session = k.login("acme", "admin@acme.test", "Correct-Horse-9").await.unwrap();
+    let admin = k.load_ctx(tenant, session.user, None, "it".into()).await.unwrap();
+    (k, admin, kind.unwrap())
+}
+
+fn serially(f: impl std::future::Future<Output = ()> + Send + 'static) {
+    let _one = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap();
+    rt.block_on(async { tokio::spawn(f).await.unwrap() });
+}
+
+fn id_of(v: &serde_json::Value) -> Uuid {
+    v["id"].as_str().unwrap().parse().unwrap()
+}
+
+async fn scan_state(k: &Kernel, f: Uuid) -> (String, Option<chrono::DateTime<chrono::Utc>>, Option<i32>) {
+    let mut tx = k.db.system_tx().await.unwrap();
+    let s = sqlx::query_as("select scan_status, scanned_at, scan_signatures from file_object where id = $1").bind(f).fetch_one(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    s
+}
+
+fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("ferrum-scan-it-{}-{name}", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[test]
+fn a_derived_file_takes_its_sources_state() {
+    serially(async {
+        let stand = Arc::new(Stand::default());
+        let (k, admin, _) = scanning(stand.clone(), Arc::new(MemFiles::default())).await;
+        let source = id_of(&k.store_file(&admin, None, "photo.jpg", "image/jpeg", b"a photo").await.unwrap());
+        let mut tx = k.db.system_tx().await.unwrap();
+        sqlx::query("update file_object set scan_status = 'unscanned', scanned_at = null where id = $1").bind(source).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let before = stand.scans.load(Ordering::SeqCst);
+        let path = temp_file("thumb", b"a thumbnail");
+        let made = id_of(&k.keep_file_from(&admin, None, "thumb.jpg", "image/jpeg", &path, Some(source)).await.expect("kept"));
+        assert_eq!(scan_state(&k, made).await.0, "unscanned", "the source's state, not clean on the caller's word");
+        assert_eq!(stand.scans.load(Ordering::SeqCst), before, "derived bytes are not scanned again");
+        let mut tx = k.db.system_tx().await.unwrap();
+        sqlx::query("update file_object set scan_status = 'infected', scan_finding = 'Test.Sig' where id = $1").bind(source).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let refused = k.keep_file_from(&admin, None, "thumb.jpg", "image/jpeg", &path, Some(source)).await;
+        assert!(refused.as_ref().is_err_and(|e| e.code() == "quarantined"), "nothing is made from a file held back: {refused:?}");
+        assert!(matches!(k.keep_file_from(&admin, None, "x.jpg", "image/jpeg", &path, Some(Uuid::now_v7())).await, Err(Error::NotFound(_))));
+        let _ = std::fs::remove_file(path);
+    });
+}
+
+#[test]
+fn bytes_swapped_between_scan_and_store_are_refused() {
+    serially(async {
+        let stand = Arc::new(Stand::default());
+        let files = Arc::new(MemFiles::default());
+        let (k, admin, _) = scanning(stand.clone(), files.clone()).await;
+        let path = temp_file("swap", b"what the scanner saw");
+        *stand.swap.lock().unwrap() = Some(path.clone());
+        let refused = k.keep_file_from(&admin, None, "report.txt", "text/plain", &path, None).await;
+        assert!(matches!(&refused, Err(Error::Invalid(m)) if m == "the file changed while it was being stored"), "{refused:?}");
+        assert!(files.0.lock().unwrap().is_empty(), "the object begun is deleted");
+        let kept = k.keep_file_from(&admin, None, "report.txt", "text/plain", &path, None).await.expect("unchanged bytes are kept");
+        assert_eq!(scan_state(&k, id_of(&kept)).await.0, "clean");
+        let _ = std::fs::remove_file(path);
+    });
+}
+
+#[test]
+fn an_administrator_deletes_an_infected_app_file() {
+    serially(async {
+        let (k, admin, kind) = scanning(Arc::new(Stand::default()), Arc::new(MemFiles::default())).await;
+        let tenant = admin.tenant;
+        let held = id_of(&kind.keep(&k, tenant, Uuid::now_v7(), "backup.tar", "application/x-tar", b"a backup").await.unwrap());
+        let fine = id_of(&kind.keep(&k, tenant, Uuid::now_v7(), "other.tar", "application/x-tar", b"another").await.unwrap());
+        let mut tx = k.db.system_tx().await.unwrap();
+        sqlx::query("update file_object set scan_status = 'infected', scan_finding = 'Test.Sig' where id = $1").bind(held).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut member = admin.clone();
+        member.is_admin = false;
+        assert!(matches!(k.delete_file(&member, held).await, Err(Error::NotFound(_))), "not a member's");
+        assert!(matches!(k.delete_file(&admin, fine).await, Err(Error::NotFound(_))), "a kind's file that is not held back stays its app's");
+        k.delete_file(&admin, held).await.expect("an administrator deletes what is held back");
+        let mut tx = k.db.system_tx().await.unwrap();
+        let audited: serde_json::Value =
+            sqlx::query_scalar("select diff from audit_event where tenant_id = $1 and entity = 'File' and action = 'delete' and record_id = $2")
+                .bind(tenant)
+                .bind(held)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(audited["infected"], serde_json::json!(true));
+    });
+}
+
+/// A store whose reads fail as storage being down does.
+struct Down;
+
+#[async_trait::async_trait]
+impl FileStore for Down {
+    async fn put(&self, _: &str, _: &[u8]) -> ferrum_kernel::Result<()> {
+        Ok(())
+    }
+    async fn get(&self, _: &str) -> ferrum_kernel::Result<Vec<u8>> {
+        Err(Error::Unavailable("storage: connection refused".into()))
+    }
+    async fn delete(&self, _: &str) -> ferrum_kernel::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_storage_error_waits_and_marks_nothing() {
+    serially(async {
+        let (k, admin, _) = scanning(Arc::new(Stand::default()), Arc::new(Down)).await;
+        let f = id_of(&k.store_file(&admin, None, "old.txt", "text/plain", b"kept before").await.unwrap());
+        let mut tx = k.db.system_tx().await.unwrap();
+        sqlx::query("update file_object set scan_status = 'unscanned', scanned_at = null, scan_signatures = null where id = $1")
+            .bind(f)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        queue_rescan(&k, admin.tenant).await;
+        work(&k).await;
+        assert_eq!(scan_state(&k, f).await, ("unscanned".to_string(), None, None), "nothing marked: not tried, not passed");
+        let mut tx = k.db.system_tx().await.unwrap();
+        let (status, attempts): (String, i32) =
+            sqlx::query_as("select status, attempts from job where tenant_id = $1 and kind = $2 order by created_at desc limit 1")
+                .bind(admin.tenant)
+                .bind(ferrum_kernel::scan::RESCAN_KIND)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!((status.as_str(), attempts), ("queued", 0), "the run waits for storage, costing no attempt");
+    });
 }

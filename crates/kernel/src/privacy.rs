@@ -492,9 +492,12 @@ async fn erase_record(k: &Kernel, ctx: &Ctx, tx: &mut Tx, ent: &EffEntity, id: U
     let entity = &ent.def.name;
     let engine = Ctx::system(ctx.tenant, ctx.schema.clone());
     let mut values = Doc::new();
+    let mut secrets: Vec<crate::secret::SecretChange> = Vec::new();
     for f in fields {
         match ent.field(f) {
             Some(fd) if fd.ftype == FieldType::Table => k.set_child_rows_tx(&engine, tx, entity, f, id, vec![]).await?,
+            // A declared secret is deleted from the vault, and the record shows none set.
+            Some(fd) if fd.ftype == FieldType::Secret => secrets.push((f.clone(), None)),
             Some(fd) => {
                 values.insert(f.clone(), blank(fd, id));
             }
@@ -504,6 +507,7 @@ async fn erase_record(k: &Kernel, ctx: &Ctx, tx: &mut Tx, ent: &EffEntity, id: U
     if !values.is_empty() {
         k.set_values_tx(&engine, tx, entity, id, values).await?;
     }
+    k.write_secrets(&engine, tx, ent, id, &secrets).await?;
     let events = redact(tx, ctx, entity, id, fields, reason).await?;
     forget_copies(tx, ctx.tenant, entity, id).await?;
     // What runs keep of the record goes too, and stays gone when a runtime reports a run again (FLC-OPS-006).
@@ -547,6 +551,25 @@ impl Kernel {
         tx.commit().await?;
         Ok(())
     }
+}
+
+/// Blanks the receipts the person's account acted on or approved, of operations on entities that declare personal data:
+/// what such a result kept (an approver's address, a customer's name) goes; the key and the digest stay, so a repeat
+/// still answers once, with `{"erased": true}`. A record's own receipts are stripped by [`forget_copies`].
+async fn erase_receipts_of(tx: &mut Tx, ctx: &Ctx, account: Uuid) -> Result<u64> {
+    let entities: Vec<String> = ctx.schema.personal_data.iter().map(|d| d.entity.clone()).collect();
+    let snakes: Vec<String> = entities.iter().map(|e| ferrum_meta::snake(e)).collect();
+    Ok(sqlx::query(
+        "update logic_effect set result = '{\"erased\": true}'::jsonb \
+         where tenant_id = $1 and (actor = $2 or approved_by = $2) and (record_entity = any($3) or split_part(capability, '.', 2) = any($4))",
+    )
+    .bind(ctx.tenant)
+    .bind(account)
+    .bind(&entities)
+    .bind(&snakes)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
 }
 
 /// Anonymizes and deactivates a login account, with everything that hangs off it. What the person
@@ -903,6 +926,7 @@ impl Kernel {
         let account = account.map(|a| a.0);
         if let Some(id) = account {
             erase_account(&mut tx, ctx, id, reason).await?;
+            erase_receipts_of(&mut tx, ctx, id).await?;
         }
         forget_tool_results(&mut tx, ctx.tenant, &journalled(&journal)).await?;
         // What apps keep of them in tables of their own goes with it.

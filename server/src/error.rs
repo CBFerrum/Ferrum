@@ -78,6 +78,11 @@ impl ApiError {
             Error::Refused { code: "conflict", pointer: Some(other), .. } if other.starts_with('{') => {
                 json!({"error": "conflict", "message": e.to_string(), "other": serde_json::from_str::<serde_json::Value>(other).unwrap_or_default()})
             }
+            // A page of an older interface (S13 P1): which app, the version the page has and the one it needs.
+            Error::Refused { code: "ui_outdated", pointer: Some(p), .. } => {
+                let v: serde_json::Value = serde_json::from_str(p).unwrap_or_default();
+                json!({"error": "ui_outdated", "code": "ui_outdated", "message": e.to_string(), "app": v["app"], "have": v["have"], "need": v["need"]})
+            }
             Error::Refused { pointer: Some(pointer), .. } => json!({"error": e.code(), "message": e.to_string(), "pointer": pointer}),
             _ => json!({"error": e.code(), "message": e.to_string()}),
         };

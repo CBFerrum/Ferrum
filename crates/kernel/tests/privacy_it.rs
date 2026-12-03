@@ -7,7 +7,7 @@ use ferrum_kernel::capability::Invocation;
 use ferrum_kernel::files::FileStore;
 use ferrum_kernel::privacy::{JOURNAL_PREFIX, Person, PersonalHeld};
 use ferrum_kernel::tenant::NewTenant;
-use ferrum_kernel::{Db, DbConfig, Doc, Error, HookRegistry, Kernel, KernelSettings, Tx};
+use ferrum_kernel::{Ctx, Db, DbConfig, Doc, Error, HookRegistry, Kernel, KernelSettings, Tx};
 use ferrum_meta::Catalog;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -161,10 +161,122 @@ fn ids(v: &Value) -> Vec<String> {
     v.as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect()
 }
 
+/// Each test empties the one database, so they take turns.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn a_request_reaches_what_a_person_left() {
+    let _one = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap();
     rt.block_on(async { tokio::spawn(scenario()).await.unwrap() });
+}
+
+// ───────────── erasure-more: declared secrets, and what a receipt keeps of the erased person ─────────────
+
+/// A till: its holder's address and PIN are personal data; approving it answers with the approver's address, as a POS
+/// approval's receipt keeps it.
+const TILLS: &str = "package: tills\nversion: 0.1.0\ndepends: [core]\npersonal_data:\n  - {entity: Till, match: email, erase: [holder, pin]}\n\
+roles:\n  - name: Manager\n    permissions:\n      - {entity: Till, read: true, write: true, create: true}\n";
+const TILL: &str = "- name: Till\n  label: Till\n  kind: master\n  fields:\n    - {name: holder, type: data}\n    - {name: email, type: email}\n    - {name: pin, type: secret}\n\
+  actions:\n    - {name: approve, label: Approve, permission: write, contract: {completion: The till is approved}}\n";
+
+struct Tills;
+
+#[async_trait::async_trait]
+impl ferrum_kernel::DocHook for Tills {
+    async fn action(&self, hc: &mut ferrum_kernel::HookCtx<'_>, name: &str, _doc: &Doc, _params: &Value) -> ferrum_kernel::Result<Option<Value>> {
+        let by: Option<String> = sqlx::query_scalar("select email::text from app_user where id = $1").bind(hc.ctx.user).fetch_optional(&mut **hc.tx).await?;
+        Ok((name == "approve").then(|| json!({"approved_by": by})))
+    }
+}
+
+fn tills() -> Result<Vec<ferrum_meta::Package>, ferrum_meta::MetaError> {
+    let files: std::collections::BTreeMap<String, String> =
+        [("package.yaml", TILLS), ("entities/till.yaml", TILL)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    Ok(vec![ferrum_meta::catalog::load_package_files(&files)?])
+}
+
+fn tills_register(h: &mut ferrum_kernel::HookRegistry) {
+    h.register("Till", std::sync::Arc::new(Tills));
+}
+
+/// A workspace with tills, an approver and another manager, and a till held by the approver.
+async fn tills_world() -> (ferrum_testkit::Kit, ferrum_testkit::Workspace, Ctx, Ctx, Uuid) {
+    let app = ferrum_testkit::App { id: "tills", packages: tills, register: tills_register, reports: Vec::new };
+    let kit = ferrum_testkit::Kit::boot(&ferrum_testkit::database("FERRUM_TEST_DATABASE_URL"), &[app]).await;
+    let ws = kit.workspace("acme", &["tills"], Value::Null).await;
+    let approver = ws.user("ann@acme.test", &["Manager"]).await;
+    let other = ws.user("bob@acme.test", &["Manager"]).await;
+    let till = kit.k.insert(&ws.admin, "Till", obj(json!({"holder": "Ann", "email": "ann@acme.test", "pin": "4321"}))).await.unwrap();
+    let till: Uuid = till["id"].as_str().unwrap().parse().unwrap();
+    (kit, ws, approver, other, till)
+}
+
+fn approve(till: Uuid, key: &str) -> ferrum_kernel::capability::Invocation {
+    ferrum_kernel::capability::Invocation::new("tills.till.approve", json!({"id": till})).key(key)
+}
+
+async fn receipt(k: &Kernel, tenant: Uuid, key: &str) -> Value {
+    let mut tx = k.db.system_tx().await.unwrap();
+    let r: Value = sqlx::query_scalar("select result from logic_effect where tenant_id = $1 and effect_key = $2")
+        .bind(tenant)
+        .bind(key)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    r
+}
+
+#[test]
+fn an_erasure_deletes_a_declared_secret_field() {
+    let _one = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    ferrum_testkit::run(async {
+        let (kit, ws, _, _, till) = tills_world().await;
+        let k = &kit.k;
+        assert_eq!(k.get(&ws.admin, "Till", till, false).await.unwrap()["pin"], json!(true), "a PIN is set");
+        k.erase_personal_data(&ws.admin, "ann@acme.test", "Article 17 request").await.expect("erased");
+        assert_eq!(k.get(&ws.admin, "Till", till, false).await.unwrap()["pin"], Value::Null, "the record shows none set");
+        let mut tx = k.db.system_tx().await.unwrap();
+        let rows: i64 = sqlx::query_scalar("select count(*) from record_secret where tenant_id = $1 and record_id = $2")
+            .bind(ws.tenant)
+            .bind(till)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(rows, 0, "the stored secret is deleted");
+    });
+}
+
+#[test]
+fn a_receipt_of_the_erased_person_keeps_no_result() {
+    let _one = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    ferrum_testkit::run(async {
+        let (kit, ws, approver, _, till) = tills_world().await;
+        let k = &kit.k;
+        let done = k.invoke(&approver, approve(till, "approve-1")).await.expect("approved");
+        assert_eq!(done.result["approved_by"], json!("ann@acme.test"), "the receipt keeps the approver's address");
+        k.erase_personal_data(&ws.admin, "ann@acme.test", "Article 17 request").await.expect("erased");
+        assert_eq!(receipt(k, ws.tenant, "approve-1").await, json!({"erased": true}), "the address is gone from the receipt");
+        // The key and digest stay: a repeat under it still answers once, with the blank result.
+        let again = k.invoke(&ws.admin, approve(till, "approve-1")).await.expect("a repeat");
+        assert!(again.repeated, "{again:?}");
+        assert_eq!(again.result, json!({"erased": true}));
+    });
+}
+
+#[test]
+fn receipts_of_other_people_are_untouched() {
+    let _one = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    ferrum_testkit::run(async {
+        let (kit, ws, approver, other, till) = tills_world().await;
+        let k = &kit.k;
+        k.invoke(&approver, approve(till, "approve-ann")).await.unwrap();
+        k.invoke(&other, approve(till, "approve-bob")).await.unwrap();
+        k.erase_personal_data(&ws.admin, "ann@acme.test", "Article 17 request").await.unwrap();
+        assert_eq!(receipt(k, ws.tenant, "approve-bob").await, json!({"approved_by": "bob@acme.test"}), "another person's receipt keeps its result");
+    });
 }
 
 async fn scenario() {

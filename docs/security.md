@@ -430,6 +430,18 @@ operator is you ([platform/customer-controlled.md](platform/customer-controlled.
   notifications; a subscription another person's browser session registered last is theirs. The
   core worker opens only addresses on its own host, and has no fetch handler.
 
+## The native shell
+
+The iOS and Android shells sign in as RFC 8252 asks: in the system browser (passwords, passkeys, single sign-on and the
+accounts host all happen there), with PKCE, to the operator's first-party OAuth client (`app:{name}`, registered by
+the operator; never an app page's `app:{app}:{workspace}` client nor anyone's third-party client). They then trade the
+access token at `POST /api/auth/native/session` for an ordinary browser session cookie on the workspace's host: a
+device session like any other, recorded as a `native` sign-in, listed with its user agent and revocable. An API key,
+a support key acting as someone, an app token, an agent's token, a host in its leaving period get nothing; staff where
+the zone admits none are answered as a bad token; the login limiter slows repeats. Nothing is typed into the web view.
+Notifications to the shells go through a relay the operator runs and lists in `push_services`, added to the browsers'
+own push services; the platform names no relay.
+
 ## Review, 2026-10-30
 
 Scope: passwords, two-factor sign-in, single sign-on, API keys and OAuth; tenancy and permissions;

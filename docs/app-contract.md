@@ -96,6 +96,13 @@ transaction: a secret field written there first has them made on the vault's own
 on another connection before the caller commits never waits on it (an app's `ready()` that made its keys first on a
 connection of its own is not needed).
 
+## Connector and add-on manifests
+
+An app crate exports `pub const EXTRA_MANIFESTS: &[(&str, &str)]`: `(requires, manifest)` pairs, `manifest` an
+`app.yaml` text (`include_str!`), `requires` a comma list of the other apps' features that must be compiled in (`""`
+for none), as `("hr", HR_CONNECTOR_MANIFEST)` or `("", EDITORS_MANIFEST)`; `&[]` when it has none. The server lists
+every pair whose apps are present, each manifest once by its `id`. Existing `*_CONNECTOR_MANIFEST` constants stay.
+
 ## Using another app's operations
 
 **Offering one.** An app offers an operation to other apps as an action on one of its records, or on a record it
@@ -144,6 +151,12 @@ uses:
 The catalog refuses a use of a package it does not depend on, and a version that is not a range. The install screen
 lists the uses with the app's other permissions, and an upgrade that adds one asks again; disabling the app takes its
 packages, and with them its uses, away.
+
+**A use the app works without.** `optional: true` on a use (`{capability: forms.form.is_published, version: "^0.9",
+optional: true}`) needs no dependency: the package loads and installs where the provider is not installed. There a
+call answers `capability_unavailable` ("forms.form.is_published is not installed here"), writes nothing and leaves the
+caller's transaction usable: read it as "absent". Where the provider is installed, the call is as a plain use's. The
+id must still be `{package}.{entity}.{operation}` and the version a range.
 
 **Calling it**, in the caller's transaction, with the vault handle the app's registration took:
 

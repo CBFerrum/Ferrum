@@ -1021,8 +1021,9 @@ async fn brand_asset(st: &AppState, headers: &HeaderMap, rest: &str, q: &[(Strin
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert("cross-origin-resource-policy", HeaderValue::from_static("same-site"));
-    let cache = if query(q, "v") == Some(b.version.as_str()) { "public, max-age=31536000, immutable" } else { "public, max-age=300" };
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    // Minutes, never a year: a file the malware scanner holds back later must leave caches soon (S7 review L2).
+    let _ = query(q, "v");
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=300"));
     Ok(res)
 }
 

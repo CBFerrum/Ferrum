@@ -727,6 +727,55 @@ async fn logout_all(Auth(ctx): Auth, State(app): State<AppContext>) -> ApiResult
 /// the page sends the browser there, which signs the person out at the provider too and comes back
 /// to this host's sign-in page. Not where the zone admits no staff, where its addresses are not
 /// served.
+/// Whether an OAuth client is a first-party client the operator registered (`app:{name}`, the native shell's), not an
+/// app's own page (`app:{app}:{workspace}`, shape D) nor anyone's third-party client.
+fn first_party_client(client_id: &str) -> bool {
+    client_id.strip_prefix("app:").is_some_and(|name| !name.is_empty() && !name.contains(':'))
+}
+
+/// `POST /api/auth/native/session` (S13 P2): the native shell's OAuth access token of the first-party client becomes a
+/// browser session on the workspace's host: the session cookie is set (`{"home": "/", "session"}`), recorded as a
+/// sign-in `native`, listed with the person's sessions and revocable there. Refused (403): a cookie, an API key (a
+/// support key too), an app token, an agent's token, another client's token, a host in its leaving period; staff where
+/// the zone admits none are answered as a bad token; the login limiter slows repeats (429).
+async fn native_session(State(app): State<AppContext>, headers: HeaderMap) -> ApiResult<Response> {
+    let st = app_state(&app)?;
+    st.login_limiter.check_from(&headers, "native-session").await?;
+    let refused = || ApiError(Error::Forbidden("only the native app's own sign-in opens a browser session here".into()));
+    let token = crate::extract::bearer(&headers).ok_or_else(refused)?;
+    if token.starts_with("fk_") {
+        return Err(refused());
+    }
+    let bad = || ApiError(Error::Unauthorized("session expired or invalid; please sign in again".into()));
+    let data = st.sessions.validate(&token).await.ok_or_else(bad)?;
+    let claims = &data.claims;
+    let first_party = claims.get("client_id").and_then(Value::as_str).is_some_and(first_party_client);
+    let narrowed = ["agent", "app", "sid", "bsid", "mfa", "records"].iter().any(|k| claims.contains_key(*k));
+    if !first_party || narrowed || claims.get("setup_2fa").and_then(Value::as_bool).unwrap_or(false) {
+        return Err(refused());
+    }
+    if st.shell.leaving(&headers).await?.is_some() {
+        return Err(refused());
+    }
+    let user: Uuid = data.pid.parse().map_err(|_| bad())?;
+    let tenant: Uuid = claims.get("tenant").and_then(Value::as_str).and_then(|s| s.parse().ok()).ok_or_else(bad)?;
+    let token_version = claims.get("tv").and_then(Value::as_i64).unwrap_or(-1) as i32;
+    st.shell.check_host(&headers, tenant).await?;
+    // The token's person as of now: a token minted before a password change or a sign-out everywhere opens nothing.
+    st.kernel.load_ctx(tenant, user, Some(token_version), crate::extract::request_id(&headers)).await.map_err(|_| bad())?;
+    let Ok(entry) = crate::zone::sign_in(&st, &headers, tenant, user).await else { return Err(bad()) };
+    let s = Session { tenant, user, token_version };
+    let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let ttl = st.shell.session_ttl();
+    st.kernel.record_sign_in(tenant, user, "signed_in", "native", &crate::zone::arrival(&st, &headers).await).await?;
+    let sid = st.kernel.open_session_proved(&s, ttl, ua, &client_ip(&headers), None, entry.name(), None, &["oauth"]).await?;
+    let mut res = Json(json!({"home": "/", "session": sid})).into_response();
+    let h = res.headers_mut();
+    h.append(header::SET_COOKIE, crate::shell::set_cookie(st.shell.secure, &device_token(&st, &s, ttl.as_secs(), "sid", sid)?, ttl));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(res)
+}
+
 async fn logout(State(app): State<AppContext>, method: axum::http::Method, headers: HeaderMap) -> ApiResult<Response> {
     let st = app_state(&app)?;
     let mut next = None;
@@ -1444,6 +1493,7 @@ pub fn routes() -> Routes {
         .add("/2fa/recovery-codes", post(two_factor_recovery_codes))
         .add("/logout_all", post(logout_all))
         .add("/logout", post(logout))
+        .add("/native/session", post(native_session))
         .add("/token", post(page_token))
         .add("/sessions", get(sessions))
         .add("/sessions/{id}", delete(revoke_session))

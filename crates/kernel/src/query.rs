@@ -116,7 +116,13 @@ pub struct ListQuery {
     pub search: Option<String>,
     pub with_titles: bool,
     pub with_count: bool,
+    /// Table fields whose rows are counted per record (at most [`MAX_CHILD_COUNTS`]): each row gains
+    /// `_counts: {"<field>": n}`. A table field the caller cannot read is refused.
+    pub with_child_counts: Vec<String>,
 }
+
+/// How many table fields one list may count rows of.
+pub const MAX_CHILD_COUNTS: usize = 5;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Page {
