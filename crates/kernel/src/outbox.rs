@@ -590,7 +590,7 @@ impl Kernel {
                  and not exists (select 1 from platform_incarnation where held_since is not null) and not exists (select 1 from platform_move) \
                  and tenant_id <> all($5) order by random()) w \
                cross join lateral (select o.id from outbox o where o.tenant_id = w.tenant_id and o.processed_at is null and not o.dead \
-                 and o.available_at <= now() and o.build_date <= $4 \
+                 and o.available_at <= now() and (o.build_date is null or o.build_date <= $4) \
                  order by o.priority, o.id limit $2 for update skip locked) claimed \
                limit $3) \
              returning id, tenant_id, topic, entity, record_id, payload, attempts, correlation_id, traceparent, actor, legal_entity, source_version, schema_version, depth, available_at as lease, zone, priority) \

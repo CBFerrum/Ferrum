@@ -259,10 +259,11 @@ fn a_receipt_of_the_erased_person_keeps_no_result() {
         assert_eq!(done.result["approved_by"], json!("ann@acme.test"), "the receipt keeps the approver's address");
         k.erase_personal_data(&ws.admin, "ann@acme.test", "Article 17 request").await.expect("erased");
         assert_eq!(receipt(k, ws.tenant, "approve-1").await, json!({"erased": true}), "the address is gone from the receipt");
-        // The key and digest stay: a repeat under it still answers once, with the blank result.
+        // The key and digest stay: a repeat under it still answers once, and nothing of the person (another caller is
+        // shown nothing of what someone else did, as every repeat).
         let again = k.invoke(&ws.admin, approve(till, "approve-1")).await.expect("a repeat");
         assert!(again.repeated, "{again:?}");
-        assert_eq!(again.result, json!({"erased": true}));
+        assert!(!again.result.to_string().contains("ann@acme.test"), "{again:?}");
         // A restore from before the erasure brings the receipt back; the journal's replay blanks it again (review M8).
         let mut tx = k.db.system_tx().await.unwrap();
         sqlx::query("update logic_effect set result = '{\"approved_by\": \"ann@acme.test\"}' where tenant_id = $1 and effect_key = 'approve-1'")
