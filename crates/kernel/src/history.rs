@@ -93,14 +93,14 @@ async fn was(
         .collect())
 }
 
-/// Refused unless `ent` keeps history and `at` lies where its history is complete (R17): 422 otherwise, the same for
-/// every record; outside people 403.
+/// Refused unless `ent` keeps history (403, the same for every record) and `at` lies where its history is complete (422);
+/// outside people 403.
 async fn check(ctx: &Ctx, tx: &mut Tx, ent: &EffEntity, at: DateTime<Utc>) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>> {
     if ctx.outside {
         return Err(Error::Forbidden("a record's past is for the workspace's members".into()));
     }
     if !ent.def.history {
-        return Err(Error::invalid(format!("history is not kept for {}", ent.def.plural_label().to_lowercase())));
+        return Err(Error::Forbidden(format!("history is not kept for {}", ent.def.plural_label().to_lowercase())));
     }
     match complete_from(tx, ctx.tenant, &ent.def.name).await? {
         Some(from) if at >= from => {}
@@ -261,9 +261,9 @@ impl Kernel {
         crate::audit::record(tx, ctx, &ent.def.name, id, "derived", version, Value::Object(diff)).await
     }
 
-    /// Record `id` of `entity` as it was at `at` (`GET /api/v1/{entity}/{id}?as_of=`, `ferrum.record.as_of`): 422 for an
-    /// entity without history, a moment before its history is complete or inside what a restore undid, or a record made
-    /// after; 403 for outside people; 404 when the caller cannot see it now, or their rules and line (never a share) did
+    /// Record `id` of `entity` as it was at `at` (`GET /api/v1/{entity}/{id}?as_of=`, `ferrum.record.as_of`): 403 for an
+    /// entity without history and for outside people; 422 for a moment before its history is complete or inside what a
+    /// restore undid, or a record made after; 404 when the caller cannot see it now, or their rules and line (never a share) did
     /// not reach it as it then was. Masked as the caller reads it now; `_changed` names when each shown field last
     /// changed, `_as_of` the moment, `_lines: false` (lines are not kept).
     pub async fn get_as_of(&self, ctx: &Ctx, entity: &str, id: Uuid, at: DateTime<Utc>) -> Result<Doc> {

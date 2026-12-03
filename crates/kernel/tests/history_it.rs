@@ -170,7 +170,7 @@ fn as_of_is_refused_to_outside_people_and_entities_without_history() {
         assert!(matches!(w.k.get_as_of(&outside, "S9Deal", d, Utc::now()).await, Err(Error::Forbidden(_))));
         let team = w.k.insert(&w.admin, "S9Team", obj(json!({"name": "T"}))).await.unwrap();
         let e = w.k.get_as_of(&w.admin, "S9Team", s9w::id_of(&team), Utc::now()).await.unwrap_err();
-        assert!(matches!(&e, Error::Invalid(m) if m.contains("history is not kept")), "{e:?}");
+        assert!(matches!(&e, Error::Forbidden(m) if m.contains("history is not kept")), "403, as the packet says: {e:?}");
     });
 }
 
