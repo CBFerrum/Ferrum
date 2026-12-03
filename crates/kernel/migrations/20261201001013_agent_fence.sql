@@ -7,15 +7,30 @@
 -- when the transaction carries an agent and the table does not stand aside for a copy), with the entity's name, its
 -- decides fields and its money amount field from its `agent` block.
 create function ferrum_agent_fence() returns trigger language plpgsql as $$
--- tg_argv: entity, decides fields (comma list), money amount field ('' when none)
+-- tg_argv: entity, decides fields (comma list; `*`: every column, a decides-everything entity's or the lines of one that
+-- moves money or decides), money amount field ('' when none), the workflow's first state ('' when none)
 declare
-  kernel boolean := starts_with(current_query(), '/* ferrum:write */');
-  o jsonb := to_jsonb(old);
-  n jsonb := to_jsonb(new);
+  kernel boolean := coalesce(starts_with(current_query(), '/* ferrum:write */'), false);
+  o jsonb;
+  n jsonb;
   f text;
 begin
   if current_setting('ferrum.agent_tx', true) = 'queued' then
     if kernel then return coalesce(new, old); end if;
+    if tg_argv[1] = '*' then
+      raise exception using errcode = 'FA007',
+        message = format('%s: an agent''s queued work changes this only through the kernel', tg_argv[0]);
+    end if;
+    o := to_jsonb(old);
+    n := to_jsonb(new);
+    -- A record queued work's SQL makes starts where the kernel starts one: the first state, a draft, nothing decided,
+    -- no money (the cautious reading where the design's SQL says nothing).
+    if tg_op = 'INSERT' and (coalesce(n ->> 'workflow_state', '') not in ('', tg_argv[3])
+       or coalesce((n -> tg_argv[2]) not in ('null'::jsonb, '0'::jsonb), false)
+       or exists (select 1 from unnest(string_to_array(tg_argv[1], ',')) d where n ->> d is not null)) then
+      raise exception using errcode = 'FA007',
+        message = format('%s: an agent''s queued work makes a record only as the kernel starts one', tg_argv[0]);
+    end if;
     if tg_op = 'DELETE' and coalesce((o ->> 'docstatus')::int, 0) <> 0
        or tg_op = 'INSERT' and coalesce((n ->> 'docstatus')::int, 0) <> 0
        or tg_op = 'UPDATE' and (o -> 'docstatus', o -> 'workflow_state', o -> tg_argv[2])
@@ -43,6 +58,6 @@ begin
   return coalesce(new, old);
 end $$;
 create trigger ferrum_agent_fence before insert on job for each row -- window: safe, fires only on a transaction an agent's request carries, which an older build never marks
-  when (current_setting('ferrum.copy', true) is distinct from 'on' and current_setting('ferrum.agent', true) > '') execute function ferrum_agent_fence('job', '', '');
+  when (current_setting('ferrum.copy', true) is distinct from 'on' and current_setting('ferrum.agent', true) > '') execute function ferrum_agent_fence('job', '', '', '');
 create trigger ferrum_agent_fence before insert on outbox for each row -- window: safe, fires only on a transaction an agent's request carries, which an older build never marks
-  when (current_setting('ferrum.copy', true) is distinct from 'on' and current_setting('ferrum.agent', true) > '') execute function ferrum_agent_fence('outbox', '', '');
+  when (current_setting('ferrum.copy', true) is distinct from 'on' and current_setting('ferrum.agent', true) > '') execute function ferrum_agent_fence('outbox', '', '', '');

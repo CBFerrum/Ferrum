@@ -35,6 +35,7 @@ fields:
   - {name: approved_by, label: Approved by, type: data}
   - {name: currency, label: Currency, type: data}
   - {name: total, label: Total, type: currency, currency: currency}
+  - {name: lines, label: Lines, type: table, of: OrderLine}
 agent:
   money: {amount: total}
   decides: [approved_by]
@@ -50,8 +51,19 @@ actions:
       agent: {money: false, destructive: false, decides: true}
 "#;
 
+const LINE: &str = r#"name: OrderLine
+label: Order Line
+kind: child
+fields:
+  - {name: note, label: Note, type: data}
+"#;
+
 fn package() -> Package {
-    let files = BTreeMap::from([("package.yaml".to_string(), PACKAGE.to_string()), ("entities/order.yaml".to_string(), ENTITY.to_string())]);
+    let files = BTreeMap::from([
+        ("package.yaml".to_string(), PACKAGE.to_string()),
+        ("entities/order.yaml".to_string(), ENTITY.to_string()),
+        ("entities/order_line.yaml".to_string(), LINE.to_string()),
+    ]);
     ferrum_meta::catalog::load_package_files(&files).expect("package")
 }
 
@@ -65,7 +77,7 @@ async fn workspace(slug: &str) -> (&'static Kit, Workspace, Ctx) {
 }
 
 fn create(title: &str, key: &str) -> Invocation {
-    Invocation::new("origintest.order.create", json!({"values": {"title": title, "currency": "EUR", "total": "10.00"}})).key(key)
+    Invocation::new("origintest.order.create", json!({"values": {"title": title, "currency": "EUR", "total": "10.00", "lines": [{"note": "one"}]}})).key(key)
 }
 
 /// `sql` (binding the workspace and `id`) in a transaction of a run of `agent`: the call's own one, opened as the gate
@@ -165,6 +177,16 @@ fn queued_app_sql_decides_nothing_moves_no_money_and_keeps_docstatus_and_state()
                 "Order: an agent's queued work changes this only through the kernel",
             );
         }
+        // Nor makes a record but as the kernel starts one: no later state, nothing decided, no money (M1).
+        for (what, says) in [("workflow_state", "'Approved'"), ("approved_by", "'someone'"), ("total", "99")] {
+            let insert = format!("insert into e_order (tenant_id, id, {what}) values ($1, $2, {says})");
+            refused(in_run(k, ws.tenant, agent, true, &insert, Uuid::now_v7()).await, "agent fence", "only as the kernel starts one");
+        }
+        // The lines of a record that moves money or decides are its own: queued SQL changes none of them (M2).
+        let schema = k.registry.schema(ws.tenant).await.unwrap();
+        let lines = schema.entity("Order").unwrap().children["lines"].table.clone();
+        let line = format!("update {lines} set note = 'changed' where tenant_id = $1 and parent_id = $2");
+        refused(in_run(k, ws.tenant, agent, true, &line, id).await, "agent fence", "OrderLine: an agent's queued work changes this only through the kernel");
         let kernel = format!("/* ferrum:write */ {}", set("approved_by = 'someone', total = 99"));
         in_run(k, ws.tenant, agent, true, &kernel, id).await.expect("the kernel's writers change them, under their own checks");
     });
@@ -175,10 +197,12 @@ fn every_entity_and_child_table_has_the_fence_with_its_entitys_classification() 
     run(async {
         let (kit, ws, _clerk) = workspace("fence-tables").await;
         let schema = kit.k.registry.schema(ws.tenant).await.unwrap();
+        // Not fenced yet, by name, for AG-6's next pieces to empty: workspace (Studio) entities' and ledgers' tables.
+        let not_yet = |e: &ferrum_meta::EffEntity| e.custom || e.def.kind == ferrum_meta::EntityKind::Ledger;
         let tables: Vec<String> = schema
             .entities
             .values()
-            .filter(|e| !e.custom && e.def.kind != ferrum_meta::EntityKind::Ledger && !e.table.is_empty())
+            .filter(|e| !e.table.is_empty() && !not_yet(e))
             .flat_map(|e| std::iter::once(e.table.clone()).chain(e.children.values().map(|c| c.table.clone())))
             .collect();
         let mut tx = kit.k.db.system_tx().await.unwrap();
@@ -193,9 +217,12 @@ fn every_entity_and_child_table_has_the_fence_with_its_entitys_classification() 
         // Its entity's decides fields and money field, from the package's block: what no overlay changes.
         let order = fenced.get("e_order").expect("e_order has the fence");
         assert!(
-            order.contains("ferrum_agent_fence('Order', 'approved_by', 'total')") && order.contains("ferrum.copy") && order.contains("ferrum.agent"),
+            order.contains("ferrum_agent_fence('Order', 'approved_by', 'total', '')") && order.contains("ferrum.copy") && order.contains("ferrum.agent"),
             "{order}"
         );
+        let lines = &schema.entity("Order").unwrap().children["lines"].table;
+        let line = fenced.get(lines.as_str()).expect("the lines have the fence");
+        assert!(line.contains("ferrum_agent_fence('OrderLine', '*', '', '')"), "a line takes its parent's classes: {line}");
         let unfenced: Vec<&String> = tables.iter().filter(|t| !fenced.contains_key(t.as_str())).collect();
         assert!(unfenced.is_empty(), "tables of the workspace's entities without the fence: {unfenced:?}");
     });
