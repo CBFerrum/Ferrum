@@ -2345,3 +2345,16 @@ Decided 3 December 2026 (S14-2, `gapclose/design/S14-S15-S16.md` A2.2; the indep
   again can answer as that member. The change is on the administration trail; every answer's audit line names the
   connection. Admins link no account of their own to such a connection (connecting it is the workspace's sign-in).
 * `ferrum.approval.decide` (the design's) is not built here: nothing waiting on S14 needs it.
+## BD-96. The public guard: one challenge, once, with work, and hourly limits
+
+**Decision.** A public write (portal sign-up, a code request after five wrong codes, an app's request form) passes the
+platform's guard (`crates/kernel/src/guard.rs`): a challenge signed with the platform's key for `public-guard` in the
+workspace (its key version in the token, so a rotation only asks for a reload), answered from 3 seconds to 2 hours
+after it was given, spent once (`guard_spent`, written before any limit counts, so a replay never counts), with a proof
+of work of `bits` leading zero bits, a honeypot that is answered as success and does nothing, and per-scope hourly
+limits per network (an IPv6 /64 as one) and per address messaged, all set per workspace (`public_guard`). The vault
+closed refuses guarded writes (503). No third party: no captcha, nothing to see or hear.
+
+**Why.** Every public write needs the same protections, and one implementation is easier to keep right than one per
+app (design S4 §2.8). A wrong code must never lock its person out (A11 D10), so the way past the hour's block on an
+address is work a stranger must spend per request, not a lock.

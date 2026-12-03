@@ -368,11 +368,23 @@ condition or a refusal), the request ends `failed` with `failure` in the action'
 rejection or a recall runs nothing; a transition or a submit of the record does not end the request. Customize lists it
 as `approvals: {"action:implement": …}`.
 
+## The public guard
+
+What a write from someone outside must pass (`crates/kernel/src/guard.rs`, BD-96): `GET /api/auth/guard?tenant=<workspace>&scope=portal.sign_up|portal.code`
+gives `{token, bits}`; the page solves it with `/_shell/v1/guard.js` (`ferrumGuard.solve(token, bits) -> nonce`, in a
+Worker) and sends `guard: {token, nonce, website}` with its write (`website`, the honeypot, stays empty). A challenge
+passes once, from 3 seconds to 2 hours after it was given, only for its workspace and scope; then at most
+`per_network_hour` writes from a network (an IPv6 /64 counts as one) and `per_address_hour` to one address, per scope
+(the workspace setting `public_guard: {bits: 8..24, per_network_hour: 1..1000, per_address_hour: 1..100}`, defaults
+16, 30 and 5). A filled honeypot is answered as if done, and nothing is done. Sign-up needs it; the code request needs it
+only after five wrong codes for the address within the hour (else no code is mailed). Apps guard their own public
+writes with `Kernel::guard_challenge(tenant, scope)` and `Kernel::guard_check(tenant, scope, &Submission)`.
+
 ## Public sign-up
 
 Off unless an administrator turns it on for a portal role: `PUT /api/admin/roles/{role}/signup {domains?: [...], passes?:
 [...]}` (`null` turns it off; refused for a role that is not a portal role). Then someone with no account posts `POST
-/api/auth/code/sign-up {tenant, role, name, email, passes?}` and is mailed a code; the code sign-in (`POST
+/api/auth/code/sign-up {tenant, role, name, email, passes?, guard: {token, nonce, website?}}` and is mailed a code; the code sign-in (`POST
 /api/auth/code/sign-in`) confirms it, and only then are they a portal person of the workspace holding the role, signed
 in. The answer is `{"sent": true}` whether or not the address is someone's: a portal person is sent the usual sign-in
 code instead, anyone else nothing. `domains` (when given) are the e-mail domains it is for; `passes` the names of what a

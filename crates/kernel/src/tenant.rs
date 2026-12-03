@@ -394,6 +394,7 @@ impl Kernel {
             "timezone": settings.get("timezone").cloned().unwrap_or_else(|| serde_json::json!("UTC")),
             "language": settings.get("language").cloned().unwrap_or(Value::Null),
             "public_languages": settings.get("public_languages").cloned().unwrap_or(Value::Null),
+            "public_guard": settings.get("public_guard").cloned().unwrap_or(Value::Null),
             "fiscal_year_start_month": settings.get("fiscal_year_start_month").cloned().unwrap_or_else(|| serde_json::json!(1)),
             "require_two_factor": settings.get("require_two_factor").and_then(Value::as_bool).unwrap_or(false),
             "require_sso": settings.get("require_sso").and_then(Value::as_bool).unwrap_or(false),
@@ -458,6 +459,15 @@ impl Kernel {
                         return Err(Error::field("public_languages", "1 to 20 language tags (en, pt-BR), each once; the first is the default"));
                     }
                     clean.insert(k.clone(), serde_json::json!(list));
+                }
+                // The public guard's proof of work and hourly limits (crate::guard).
+                "public_guard" if v.is_null() => {
+                    clean.insert(k.clone(), Value::Null);
+                }
+                "public_guard" => {
+                    let g = crate::guard::Settings::parse(v)?;
+                    clean
+                        .insert(k.clone(), serde_json::json!({"bits": g.bits, "per_network_hour": g.per_network_hour, "per_address_hour": g.per_address_hour}));
                 }
                 "fiscal_year_start_month" => {
                     let m = v.as_u64().filter(|m| (1..=12).contains(m)).ok_or_else(|| Error::field("fiscal_year_start_month", "must be 1 to 12"))?;

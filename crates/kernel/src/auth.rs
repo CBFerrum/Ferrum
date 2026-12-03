@@ -356,6 +356,12 @@ impl Kernel {
     /// The answer says nothing about the address: nobody by that address, someone who is not a
     /// portal person, a disabled one or one sent too many codes lately all get no mail and `Ok`.
     pub async fn send_sign_in_code(&self, tenant_slug: &str, email: &str) -> Result<()> {
+        self.send_sign_in_code_guarded(tenant_slug, email, false).await
+    }
+
+    /// [`Kernel::send_sign_in_code`], where `solved` says the request passed the public guard (crate::guard, scope
+    /// `portal.code`): after five wrong codes for the address within the hour, only such a request is mailed a code.
+    pub async fn send_sign_in_code_guarded(&self, tenant_slug: &str, email: &str, solved: bool) -> Result<()> {
         if self.mailer.is_none() {
             return Err(Error::Unavailable("this server sends no email, so it cannot send sign-in codes".into()));
         }
@@ -386,9 +392,9 @@ impl Kernel {
                 .bind(user)
                 .fetch_one(&mut *tx)
                 .await?;
-        // After five wrong codes for this address within the hour, the next code needs a solved guard (A11 D10): until the
-        // platform's guard is here (S4-P5) none is mailed. Wrong codes never lock the person: a stranger who knows the
-        // address cannot keep its owner out, only from more mail for a while.
+        // After five wrong codes for this address within the hour, the next code needs a solved guard (A11 D10, S4-P5):
+        // none is mailed without one. Wrong codes never lock the person: a stranger who knows the address cannot keep its
+        // owner out, only from more mail unless they solve a page's challenge each time.
         let wrong: i64 = sqlx::query_scalar(
             "select coalesce(sum(attempts), 0)::bigint from sign_in_code where tenant_id = $1 and user_id = $2 and created_at > now() - interval '1 hour'",
         )
@@ -396,7 +402,7 @@ impl Kernel {
         .bind(user)
         .fetch_one(&mut *tx)
         .await?;
-        if lately >= CODES_PER_HOUR || wrong >= CODE_TRIES as i64 {
+        if lately >= CODES_PER_HOUR || (wrong >= CODE_TRIES as i64 && !solved) {
             tx.commit().await?;
             return Ok(());
         }
