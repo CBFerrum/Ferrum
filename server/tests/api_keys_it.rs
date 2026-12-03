@@ -101,3 +101,29 @@ fn an_integrations_key_acts_with_its_role_and_outlives_its_maker() {
         assert_eq!(reads(&as_maker).await, StatusCode::UNAUTHORIZED, "revoked with its integration");
     });
 }
+
+/// Review H3: the platform's own operations meet a key's narrowing and the audience like an app's.
+#[test]
+#[serial]
+fn a_narrowed_key_or_an_outside_person_reaches_no_platform_operation() {
+    run(|| async {
+        let w = World::new().await;
+        let notify = json!({"input": {"user": w.admin.user, "title": "Hello", "body": "from outside"}});
+        let path = "/api/capabilities/ferrum.notify/invoke";
+        // Guard: `ferrum.*` meets the narrowing in `admits`.
+        for narrowing in [json!({"operations": ["shop.item.list"]}), json!({"apps": ["shop"]})] {
+            let key = w.key(narrowing.clone()).await;
+            let (status, _, body) = w.call(Method::POST, path, Cred::Bearer(&key), &[("idempotency-key", "notify-12345678")], Some(notify.clone())).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "a key narrowed by {narrowing}: {body}");
+        }
+        // Guard: `ferrum.*` refused for an outside audience in `admits`.
+        w.portal_person("pat@acme.test").await;
+        let pat = w.sign_in("pat@acme.test").await;
+        let (status, _, body) = w.call(Method::POST, path, Cred::Cookie(&pat), &[("idempotency-key", "notify-87654321")], Some(notify.clone())).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "an outside person: {body}");
+        // A key that names it reaches it.
+        let key = w.key(json!({"operations": ["ferrum.notify"]})).await;
+        let (status, _, body) = w.call(Method::POST, path, Cred::Bearer(&key), &[("idempotency-key", "notify-abcdefgh")], Some(notify)).await;
+        assert_ne!(status, StatusCode::NOT_FOUND, "named, it is there: {body}");
+    });
+}

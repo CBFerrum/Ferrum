@@ -254,15 +254,23 @@ pub(crate) fn admits(k: &crate::Kernel, ctx: &Ctx, id: &str) -> crate::error::Re
     if ctx.made == crate::ctx::Made::System || ctx.is_system {
         return reach(k, ctx, id);
     }
-    if id.starts_with("ferrum.") {
-        return Ok(());
-    }
     let call = crate::db::Trace::call();
     let program = call.as_ref().filter(|c| c.program);
     let audience = audience(ctx);
     // A member at a screen, a job or an approval: nothing here asks about them.
     if program.is_none() && audience == Audience::Staff {
         return Ok(());
+    }
+    // The platform's own operations (mail, notify, message, a connection's call) by the same rules as an app's (review
+    // H3): never an outside caller's, and a narrowed key's only where its operations name them (its apps name none).
+    if id.starts_with("ferrum.") {
+        let narrowed_out = program.is_some_and(|c| {
+            c.apps.is_some()
+                || c.operations
+                    .as_ref()
+                    .is_some_and(|ops| !ops.iter().any(|p| p == id || p.strip_suffix(".*").is_some_and(|pre| id.starts_with(&format!("{pre}.")))))
+        });
+        return if audience != Audience::Staff || narrowed_out { Err(gone(id)) } else { Ok(()) };
     }
     let (pkg, snake, op) = parts(id);
     let ent = ctx.schema.entities.values().find(|e| ferrum_logic::capability::snake(&e.def.name) == snake);
