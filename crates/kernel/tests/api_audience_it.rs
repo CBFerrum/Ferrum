@@ -455,3 +455,48 @@ fn an_api_block_shows_the_records_own_keys_it_declares() {
         assert!(["number", "docstatus", "created_at", "workflow_state"].iter().all(|k| !read.contains_key(*k)), "undeclared own keys shown: {read:?}");
     });
 }
+
+/// Review M5's remainder and N9: at a portal screen an outside person filters and sorts only by what an app entity's
+/// `api` blocks show and by `id`; never by who made or changed a record; on an app entity with no `api` block by `id`
+/// alone; and a field not shown answers as one that does not exist.
+#[test]
+fn an_outside_person_filters_and_sorts_only_by_shown_fields_and_learns_no_names() {
+    run(async {
+        let w = World::new().await;
+        let ann = w.portal("ann@x.test").await;
+        let parcel = w.named("Parcel", "Ann's parcel", ann).await;
+        let memo = id_of(&w.k.insert(&w.admin, "Memo", obj(json!({"title": "Opening hours"}))).await.unwrap());
+        let me = w.held(ann, Held::Screen).await.unwrap();
+        let by = |field: &str, value: Value| ListQuery {
+            filters: vec![ferrum_kernel::Filter { field: field.into(), op: ferrum_kernel::Op::Eq, value }],
+            ..Default::default()
+        };
+        let sorted = |field: &str| ListQuery { sort: Some(format!("{field} asc")), ..Default::default() };
+        // What is shown, and the id, filter.
+        assert_eq!(w.k.list(&me, "Parcel", &by("title", json!("Ann's parcel"))).await.unwrap().rows.len(), 1);
+        assert_eq!(w.k.list(&me, "Parcel", &by("id", json!(parcel.to_string()))).await.unwrap().rows.len(), 1);
+        // Guard: `query::readable`'s outside cut; `outside_cut` makes a hidden field's refusal the unknown one's.
+        let unknown = w.k.list(&me, "Parcel", &by("no_such_field", json!("x"))).await.unwrap_err();
+        for hidden in ["note", "created_by", "updated_by", "_tag"] {
+            let e = w.k.list(&me, "Parcel", &by(hidden, json!("x"))).await.unwrap_err();
+            assert_eq!(
+                (e.code(), e.to_string().replace(hidden, "?")),
+                (unknown.code(), unknown.to_string().replace("no_such_field", "?")),
+                "{hidden} told apart from an unknown field: {e}"
+            );
+        }
+        let unknown = w.k.list(&me, "Parcel", &sorted("no_such_field")).await.unwrap_err();
+        let e = w.k.list(&me, "Parcel", &sorted("note")).await.unwrap_err();
+        assert_eq!(
+            (e.code(), e.to_string().replace("note", "?")),
+            (unknown.code(), unknown.to_string().replace("no_such_field", "?")),
+            "a sort told apart: {e}"
+        );
+        // Guard: an app entity with no `api` block takes no filter but `id` from outside.
+        assert!(w.k.list(&me, "Memo", &by("title", json!("Opening hours"))).await.is_err(), "an app entity with no api block filtered from outside");
+        assert_eq!(w.k.list(&me, "Memo", &by("id", json!(memo.to_string()))).await.unwrap().rows.len(), 1);
+        // A member filters as before.
+        assert_eq!(w.k.list(&w.admin, "Parcel", &by("note", json!("staff only"))).await.unwrap().rows.len(), 1);
+        assert_eq!(w.k.list(&w.admin, "Memo", &by("title", json!("Opening hours"))).await.unwrap().rows.len(), 1);
+    });
+}

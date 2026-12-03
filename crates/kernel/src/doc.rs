@@ -238,6 +238,10 @@ impl Kernel {
         if !query::readable(ctx, &ent, &sort_field) {
             // The order would reveal the field's values; a default sort the caller cannot see falls back.
             if q.sort.is_some() {
+                // To an outside person a field not shown is as one that does not exist (review N9).
+                if query::outside_cut(ctx, &ent) {
+                    return Err(Error::invalid(format!("cannot sort by '{sort_field}'")));
+                }
                 return Err(Error::Forbidden(format!("you cannot sort by '{sort_field}'")));
             }
             (sort_field, desc) = ("created_at".to_string(), true);

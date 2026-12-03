@@ -36,6 +36,10 @@ pub enum Level {
 pub struct ApiAccess {
     #[serde(default)]
     pub apps: BTreeMap<String, Level>,
+    /// The packages apps own (`HookRegistry::own`), filled by the kernel, never read from the setting: an app's entity
+    /// is cut to its `api` blocks for outside people wherever only the schema is at hand (review M5).
+    #[serde(skip)]
+    pub owned: BTreeSet<String>,
 }
 
 /// An entity's record reads for callers outside the workspace. Absent: staff only.

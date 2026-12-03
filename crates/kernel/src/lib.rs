@@ -544,7 +544,7 @@ impl Kernel {
             );
         }
         db.ask_moves();
-        let registry = Arc::new(Registry::new(&catalog, Arc::new(full), db.clone()));
+        let registry = Arc::new(Registry::new(&catalog, Arc::new(full), db.clone(), hooks.owned_packages()));
         let live = std::sync::RwLock::new(Arc::new(settings.clone()));
         let background = tokio::sync::Semaphore::new(db::background_connections(db.config.max_connections) as usize);
         let kernel = Arc::new_cyclic(|me| Kernel {

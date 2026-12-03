@@ -170,6 +170,8 @@ pub struct Registry {
     changes: DashMap<Uuid, u64>,
     /// How often everything was dropped, a notification having perhaps been missed.
     epoch: AtomicU64,
+    /// The packages apps own (`HookRegistry::own`), put on every schema built (`ApiAccess::owned`).
+    owned: std::collections::BTreeSet<String>,
     /// How often any workspace's settings were seen to change, or everything dropped: a replica's answers for hosts
     /// ([`crate::Kernel::route_host`]) are kept only while this stands.
     bumps: AtomicU64,
@@ -178,8 +180,9 @@ pub struct Registry {
 }
 
 impl Registry {
-    pub fn new(base: &Catalog, catalog: Arc<Catalog>, db: Db) -> Self {
+    pub fn new(base: &Catalog, catalog: Arc<Catalog>, db: Db, owned: std::collections::BTreeSet<String>) -> Self {
         Registry {
+            owned,
             base: base.packages().cloned().collect(),
             catalog: std::sync::RwLock::new(catalog),
             db,
@@ -322,6 +325,7 @@ impl Registry {
         schema.controls = controls;
         // The API switch (A11 2.3.2): an app the setting does not name, or one it cannot read, is at the default.
         schema.api = settings.get("api").and_then(|a| serde_json::from_value(a.clone()).ok()).unwrap_or_default();
+        schema.api.owned = self.owned.clone();
         if let Some(wrong) = wrong {
             schema
                 .warnings

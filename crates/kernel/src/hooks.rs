@@ -598,6 +598,11 @@ impl HookRegistry {
     }
 
     /// The app that owns `package`, when one claimed it ([`HookRegistry::own`]).
+    /// Every package an app owns.
+    pub fn owned_packages(&self) -> std::collections::BTreeSet<String> {
+        self.package_owners.keys().cloned().collect()
+    }
+
     pub fn package_owner(&self, package: &str) -> Option<&str> {
         self.package_owners.get(package).map(String::as_str)
     }
