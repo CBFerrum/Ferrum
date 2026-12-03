@@ -49,7 +49,33 @@ impl ToolProvider for Undeclared {
     }
 }
 
+/// A report of 300 notes' rows, summing every record (`scoped: false`).
+struct Many;
+
+#[async_trait::async_trait]
+impl ferrum_domain::reports::ReportSource for Many {
+    fn catalog(&self) -> Vec<Value> {
+        vec![json!({"name": "mcpagents_many", "label": "Many", "module": "mcpagents", "entity": "AgentNote", "scoped": false, "params": []})]
+    }
+    async fn run(&self, _: &Kernel, _: &Ctx, _: &str, _: &std::collections::HashMap<String, String>) -> Result<Value> {
+        Ok(json!({"columns": [], "rows": (0..300).map(|i| json!({"n": i})).collect::<Vec<_>>()}))
+    }
+}
+
 static KIT: OnceCell<Kit> = OnceCell::const_new();
+
+/// The agent's calls counted today.
+async fn calls_today(w: &World) -> i64 {
+    let mut tx = w.k().db.tenant_tx(w.ws.tenant).await.unwrap();
+    let n: Option<i32> = sqlx::query_scalar("select calls from agent_day where tenant_id = $1 and agent_id = $2 order by day desc limit 1")
+        .bind(w.ws.tenant)
+        .bind(w.agent)
+        .fetch_optional(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    n.map_or(0, i64::from)
+}
 
 struct World {
     kit: &'static Kit,
@@ -162,6 +188,33 @@ fn every_agent_tool_is_refused_or_receipted() {
             assert_eq!(r["result"]["isError"], json!(true), "{name}: {r}");
             assert!(r["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("not a tool for agents"), "{name}: {r}");
         }
+        // A report's rows: at most the agent's records per call (100 by default), saying it was cut; a person's whole.
+        ferrum_domain::reports::add_source(Arc::new(Many));
+        ferrum_domain::reports::set_owners(std::collections::HashMap::from([("mcpagents_many".to_string(), vec!["mcpagents".to_string()])]));
+        let report = json!({"name": "run_report", "arguments": {"name": "mcpagents_many"}});
+        let cut = w.as_agent("tools/call", report.clone(), &[]).await["result"]["structuredContent"].clone();
+        assert_eq!(
+            (cut["rows"].as_array().map(Vec::len), cut["truncated"].clone()),
+            (Some(100), json!(true)),
+            "an agent's report rows are cut to its records per call (guard: report-rows-cut): {cut}"
+        );
+        let whole = w.as_person(&w.owner, "tools/call", report, &[]).await["result"]["structuredContent"].clone();
+        assert_eq!(whole["rows"].as_array().map(Vec::len), Some(300), "a person's report is whole");
+        // A poll that waits counts `wait_ms / 2000` calls beyond its request; a batch its steps beyond the first (the
+        // request itself is counted where its key opens the agent, not here).
+        let cursor = w.as_agent("tools/call", json!({"name": "subscribe", "arguments": {}}), &[]).await["result"]["structuredContent"]["cursor"].clone();
+        let before = calls_today(&w).await;
+        w.as_agent("tools/call", json!({"name": "poll_events", "arguments": {"cursor": cursor, "wait_ms": 4000}}), &[]).await;
+        assert_eq!(calls_today(&w).await - before, 2, "a poll waiting 4 s is three calls (guard: poll-counts-calls)");
+        let step = |n: u32| json!({"capability": "mcpagents.agent_note.create", "input": {"values": {"body": format!("batched {n}")}}});
+        let before = calls_today(&w).await;
+        w.as_agent(
+            "tools/call",
+            json!({"name": "invoke_batch", "arguments": {"idempotency_key": "ag9-every-batch", "steps": [step(1), step(2), step(3)]}}),
+            &[],
+        )
+        .await;
+        assert_eq!(calls_today(&w).await - before, 2, "a batch of three steps is three calls (guard: batch-counts-calls)");
     });
 }
 
@@ -231,6 +284,13 @@ fn list_capabilities_says_what_waits_for_a_person() {
         let of = |id: &str| caps.iter().find(|c| c["id"] == json!(id)).map(|c| c["for_you"].clone()).unwrap_or(Value::Null);
         assert_eq!(of("mcpagents.agent_note.create"), json!("runs"), "{caps:?}");
         assert_eq!(of("mcpagents.agent_memo.create"), json!("a person decides"), "{caps:?}");
+        // The overview says who the agent is and what it may do; the instructions say that some changes wait.
+        let o = w.as_agent("tools/call", json!({"name": "ferrum_overview", "arguments": {}}), &[]).await["result"]["structuredContent"].clone();
+        assert_eq!(o["agent"]["id"], json!(w.agent), "{o}");
+        assert_eq!(o["agent"]["classes"]["unclassified"], json!("needs_person"), "{o}");
+        let init =
+            w.as_agent("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "it", "version": "1"}}), &[]).await;
+        assert!(init["result"]["instructions"].as_str().unwrap_or_default().contains("request.status = pending"), "{init}");
     });
 }
 
@@ -246,6 +306,8 @@ fn a_persons_tools_are_unchanged() {
         let r = w.as_person(&admin, "tools/call", json!({"name": "list_capabilities", "arguments": {"app": "mcpagents"}}), &[]).await;
         let caps = r["result"]["structuredContent"]["capabilities"].as_array().cloned().unwrap_or_default();
         assert!(!caps.is_empty() && caps.iter().all(|c| c.get("for_you").is_none()), "nothing of agents for a person: {caps:?}");
+        let o = w.as_person(&admin, "tools/call", json!({"name": "ferrum_overview", "arguments": {}}), &[]).await["result"]["structuredContent"].clone();
+        assert_eq!(o["agent"], Value::Null, "a person's overview names no agent: {o}");
     });
 }
 

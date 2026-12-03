@@ -1397,6 +1397,8 @@ impl Kernel {
         if steps.is_empty() || steps.len() > MAX_BATCH_STEPS {
             return Err(refused(Code::SchemaInvalid, format!("a batch takes 1 to {MAX_BATCH_STEPS} steps")));
         }
+        // An agent's batch is as many calls as it has steps (A2-A3 2.9.3): its request was the first.
+        self.count_agent_calls(ctx, (steps.len() - 1) as u32).await?;
         let scoped = scoped_key(ctx, key);
         let body: Vec<Value> = steps.iter().map(|(c, i)| json!({"capability": c, "input": ferrum_logic::capability::digestible(i)})).collect();
         let digest = ferrum_logic::canonical::digest("ferrum.batch/1", &Value::Array(body)).map_err(|e| Error::internal(format!("{e:?}")))?;

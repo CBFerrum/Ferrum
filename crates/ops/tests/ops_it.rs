@@ -467,15 +467,20 @@ async fn scenario() {
             &k,
             &dispatcher,
             "ops_propose",
-            &json!({"target": bot, "operation": "warehouse.move", "reason": "Aisle 4 is congested", "issuer": "person", "evidence_at": read}),
+            &json!({"target": bot, "operation": "warehouse.move", "reason": "Aisle 4 is congested", "issuer": "person", "evidence_at": read, "idempotency_key": "ops-propose-1"}),
         )
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(proposed_by_ai["state"], json!("Proposed"), "it cannot call itself a person");
+    assert_eq!(proposed_by_ai["result"]["state"], json!("Proposed"), "it cannot call itself a person");
     assert!(
         tools
-            .call(&k, &viewer, "ops_propose", &json!({"target": bot, "operation": "warehouse.move", "reason": "x", "evidence_at": read}))
+            .call(
+                &k,
+                &viewer,
+                "ops_propose",
+                &json!({"target": bot, "operation": "warehouse.move", "reason": "x", "evidence_at": read, "idempotency_key": "ops-propose-2"})
+            )
             .await
             .unwrap()
             .is_err(),
@@ -483,7 +488,12 @@ async fn scenario() {
     );
     assert!(
         tools
-            .call(&k, &dispatcher, "ops_propose", &json!({"target": bot, "operation": "arm.swing", "reason": "x", "evidence_at": read}))
+            .call(
+                &k,
+                &dispatcher,
+                "ops_propose",
+                &json!({"target": bot, "operation": "arm.swing", "reason": "x", "evidence_at": read, "idempotency_key": "ops-propose-3"})
+            )
             .await
             .unwrap()
             .is_err(),
@@ -492,22 +502,48 @@ async fn scenario() {
 
     // AT-AI-006: what a model makes up, or relies on after it stopped being true, goes no further.
     let refused = |r: Option<ferrum_kernel::Result<Value>>| r.unwrap().err().map(|e| e.to_string()).unwrap_or_default();
-    let invented =
-        tools.call(&k, &dispatcher, "ops_propose", &json!({"target": Uuid::now_v7(), "operation": "warehouse.move", "reason": "x", "evidence_at": read})).await;
+    let invented = tools
+        .call(
+            &k,
+            &dispatcher,
+            "ops_propose",
+            &json!({"target": Uuid::now_v7(), "operation": "warehouse.move", "reason": "x", "evidence_at": read, "idempotency_key": "ops-propose-4"}),
+        )
+        .await;
     assert!(matches!(invented, Some(Err(Error::NotFound(_)))), "a device that does not exist: {invented:?}");
-    let no_evidence = tools.call(&k, &dispatcher, "ops_propose", &json!({"target": bot, "operation": "warehouse.move", "reason": "x"})).await;
+    let no_evidence = tools
+        .call(&k, &dispatcher, "ops_propose", &json!({"target": bot, "operation": "warehouse.move", "reason": "x", "idempotency_key": "ops-propose-5"}))
+        .await;
     assert!(matches!(&no_evidence, Some(Err(Error::Validation(v))) if v[0].field == "evidence_at"), "{no_evidence:?}");
     let old = (chrono::Utc::now() - chrono::Duration::minutes(6)).to_rfc3339();
-    let stale =
-        refused(tools.call(&k, &dispatcher, "ops_propose", &json!({"target": bot, "operation": "warehouse.move", "reason": "x", "evidence_at": old})).await);
+    let stale = refused(
+        tools
+            .call(
+                &k,
+                &dispatcher,
+                "ops_propose",
+                &json!({"target": bot, "operation": "warehouse.move", "reason": "x", "evidence_at": old, "idempotency_key": "ops-propose-6"}),
+            )
+            .await,
+    );
     assert!(stale.contains("Read it again"), "{stale}");
     let mut tx = k.db.system_tx().await.unwrap();
     sqlx::query("update op_gateway set last_seen_at = now() - interval '10 minutes' where tenant_id = $1").bind(t.tenant).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
     let read = tools.call(&k, &dispatcher, "ops_overview", &json!({})).await.unwrap().unwrap()["server_time"].clone();
-    let silent =
-        refused(tools.call(&k, &dispatcher, "ops_propose", &json!({"target": bot, "operation": "warehouse.move", "reason": "x", "evidence_at": read})).await);
+    let silent = refused(
+        tools
+            .call(
+                &k,
+                &dispatcher,
+                "ops_propose",
+                &json!({"target": bot, "operation": "warehouse.move", "reason": "x", "evidence_at": read, "idempotency_key": "ops-propose-7"}),
+            )
+            .await,
+    );
     assert!(silent.contains("unknown"), "a site gone quiet is a site nobody can speak for: {silent}");
+    gw.sync(&t, gw.sync_request()).await;
+    ops_propose_needs_the_grant_and_the_class(&t, &dispatcher, bot).await;
     gw.sync(&t, gw.sync_request()).await;
 
     // ───── cancelling: what never left stops, the rest is a request ─────
@@ -1156,6 +1192,57 @@ async fn the_ledger_asks_who_is_asking(k: &Arc<Kernel>) {
 }
 
 /// A device that exists and is not active.
+/// `ctx`'s person at a screen, as the server makes one for the browser's session (what managing agents asks for).
+async fn at_screen(t: &T, ctx: &Ctx) -> Ctx {
+    use ferrum_kernel::zones::{Credential, Entry, Placed, Zones};
+    let entry = Arc::new(Entry { zones: Arc::new(Zones::default()), placed: Placed::Nowhere, address: "10.1.2.3".into(), credential: Credential::Cookie });
+    t.k.request_ctx_as(ctx.tenant, ctx.user, None, ctx.request_id.clone(), &entry, true).await.expect("at a screen")
+}
+
+/// AG-9: an agent proposes through `ops.device.propose_command` and the gate, as its grants and its classes say: a grant
+/// without Device, or operations not naming it, refuse it; a class that needs a person keeps a request and issues
+/// nothing; allowed, it proposes (never more than a proposal) with its receipt.
+async fn ops_propose_needs_the_grant_and_the_class(t: &T, dispatcher: &Ctx, bot: Uuid) {
+    use ferrum_mcp::ToolProvider;
+    let k = &t.k;
+    let admin = at_screen(t, &t.admin).await;
+    k.update_tenant_settings(&admin, &obj(json!({"agents": {"enabled": true}}))).await.expect("agents on here");
+    let admin = &admin;
+    let agent = |fields: Value| async move {
+        let mut all = json!({"name": format!("Proposer {}", &Uuid::now_v7().simple().to_string()[20..]), "owner": dispatcher.user});
+        for (key, v) in fields.as_object().cloned().unwrap_or_default() {
+            all[key] = v;
+        }
+        let made = k.create_agent(admin, &all).await.expect("an agent");
+        let id: Uuid = made["id"].as_str().unwrap().parse().unwrap();
+        (id, k.agent_ctx(dispatcher, id).await.expect("its context"))
+    };
+    let propose = |id: Uuid, actx: Ctx, key: &'static str| async move {
+        let read = ferrum_ops::mcp::OpsTools.call(k, dispatcher, "ops_overview", &json!({})).await.unwrap().unwrap()["server_time"].clone();
+        let args = json!({"target": bot, "operation": "warehouse.move", "reason": "Aisle 4 is congested", "evidence_at": read, "idempotency_key": key});
+        let trace = ferrum_kernel::Trace { agent: Arc::new(std::sync::OnceLock::from(id)), ..Default::default() };
+        trace.scope(async { ferrum_ops::mcp::OpsTools.call(k, &actx, "ops_propose", &args).await.expect("ops_propose is its tool") }).await
+    };
+    // No grant reaching Device: refused, nothing proposed.
+    let (id, actx) = agent(json!({"grants": {"entities": {"Site": ["read"]}}})).await;
+    assert!(propose(id, actx, "agent-propose-1").await.is_err(), "an agent whose grants do not reach Device proposes nothing");
+    // Operations named, but not this one: refused.
+    let (id, actx) = agent(json!({"grants": {"entities": {"*": ["read"]}, "operations": ["ops.site.*"]}})).await;
+    assert!(propose(id, actx, "agent-propose-2").await.is_err(), "an agent whose operations do not name propose_command proposes nothing");
+    // Its class needing a person: a request waits, and no command is issued.
+    let (id, actx) = agent(json!({"classes": {"transactional": "needs_person"}})).await;
+    let asked = propose(id, actx, "agent-propose-3").await.expect("asked");
+    assert_eq!((asked["request"]["status"].clone(), asked["result"].clone()), (json!("pending"), Value::Null), "a person decides first: {asked}");
+    // Granted and allowed: a proposal, never more, with the gate's receipt.
+    let (id, actx) = agent(json!({})).await;
+    let done = propose(id, actx, "agent-propose-4").await.expect("proposed");
+    assert_eq!(
+        (done["capability"].clone(), done["result"]["state"].clone(), done["request"].clone()),
+        (json!("ops.device.propose_command"), json!("Proposed"), Value::Null),
+        "an agent's proposal waits for a person or an envelope: {done}"
+    );
+}
+
 async fn idle_free(t: &T, site: Uuid) -> Uuid {
     id_of(
         &t.k.insert(&t.admin, "Device", obj(json!({"device_name": "Idle", "device_code": format!("IDLE-{}", Uuid::now_v7()), "kind": "Robot", "site": site})))

@@ -609,14 +609,20 @@ impl Db {
     /// Counts one request for `key` in the current fixed `window`, shared by every replica
     /// (`rate_window`), and returns the window's count so far.
     pub async fn count_hit(&self, key: &str, window: Duration) -> Result<i64> {
+        self.count_hits(key, window, 1).await
+    }
+
+    /// [`Db::count_hit`] counting `hits` at once (an agent's poll that waits, a batch's steps: A2-A3 2.9.3).
+    pub async fn count_hits(&self, key: &str, window: Duration, hits: i32) -> Result<i64> {
         let key: String = key.chars().take(300).collect();
         let n: i32 = sqlx::query_scalar(
             "insert into rate_window (key, window_start, ends_at, hits) \
-             values ($1, to_timestamp(floor(extract(epoch from now()) / $2) * $2), to_timestamp((floor(extract(epoch from now()) / $2) + 1) * $2), 1) \
-             on conflict (key, window_start) do update set hits = rate_window.hits + 1 returning hits",
+             values ($1, to_timestamp(floor(extract(epoch from now()) / $2) * $2), to_timestamp((floor(extract(epoch from now()) / $2) + 1) * $2), $3) \
+             on conflict (key, window_start) do update set hits = rate_window.hits + excluded.hits returning hits",
         )
         .bind(key)
         .bind(window.as_secs().max(1) as f64)
+        .bind(hits)
         .fetch_one(&self.pool)
         .await?;
         Ok(n.into())

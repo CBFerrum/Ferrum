@@ -1998,6 +1998,31 @@ impl Kernel {
         Ok(agent)
     }
 
+    /// Counts `more` calls of `ctx`'s agent beyond the one its request was counted as ([`Kernel::agent_ctx`]): a poll
+    /// that waits (`wait_ms / 2000`), a batch's steps but the first (A2-A3 2.9.3). Within the same minute's window and the
+    /// same day's `calls`; past the agent's calls a minute, 429 as its request would be. Nothing for anyone else.
+    pub async fn count_agent_calls(&self, ctx: &Ctx, more: u32) -> Result<()> {
+        let Some(a) = ctx.agent.as_ref().filter(|_| more > 0) else { return Ok(()) };
+        let more = i32::try_from(more).unwrap_or(i32::MAX);
+        let calls = self.db.count_hits(&format!("agent|{}|{}", ctx.tenant, a.id), Duration::from_secs(60), more).await?;
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        sqlx::query(
+            "insert into agent_day (tenant_id, agent_id, day, calls) values ($1, $2, $3, $4) \
+             on conflict (tenant_id, agent_id, day) do update set calls = agent_day.calls + excluded.calls",
+        )
+        .bind(ctx.tenant)
+        .bind(a.id)
+        .bind(ctx.today())
+        .bind(more)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if calls > i64::from(a.limits.calls_per_minute) {
+            return Err(Error::TooManyRequests("this agent made too many calls this minute (a poll that waits and a batch's steps count as calls)".into()));
+        }
+        Ok(())
+    }
+
     /// Agents' days past 400, in maintenance; a workspace held or moving keeps them.
     pub(crate) async fn purge_agent_days(&self) -> Result<u64> {
         self.db

@@ -764,7 +764,16 @@ async fn run_tool(k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Result<Val
                         .collect()
                 })
                 .unwrap_or_default();
-            Ok(ferrum_domain::reports::run(k, ctx, arg(args, "name")?, &params).await?)
+            let mut out = ferrum_domain::reports::run(k, ctx, arg(args, "name")?, &params).await?;
+            // An agent's rows at most its records per call (A2-A3 2.9.3), saying so.
+            if let Some(a) = &ctx.agent
+                && let Some(rows) = out.get_mut("rows").and_then(Value::as_array_mut)
+                && rows.len() > a.limits.records_per_call as usize
+            {
+                rows.truncate(a.limits.records_per_call as usize);
+                out["truncated"] = json!(true);
+            }
+            Ok(out)
         }
         "get_audit_trail" => Ok(k.audit_trail(ctx, arg(args, "entity")?, uuid_arg(args, "id")?).await?),
         "get_collaboration" => {
@@ -863,5 +872,7 @@ pub(crate) fn overview(ctx: &Ctx) -> Value {
         "modules": modules,
         "entities": entities,
         "reports": ferrum_domain::reports::catalog_for(ctx),
+        // An agent's own standing (A2-A3 2.10 4): what it is, what it may name, what each class needs, its limits.
+        "agent": ctx.agent.as_ref().map(|a| json!({"id": a.id, "name": a.name, "grants": {"operations": a.operations}, "classes": a.table, "limits": a.limits})),
     })
 }

@@ -136,7 +136,10 @@ impl Kernel {
     pub async fn poll(&self, ctx: &Ctx, cursor: &str, limit: Option<u32>, wait_ms: Option<u64>) -> Result<Value> {
         let mut c = self.open_cursor(ctx, cursor).await?;
         let limit = limit.unwrap_or(50).clamp(1, MAX_EVENTS);
-        let deadline = Instant::now() + Duration::from_millis(wait_ms.unwrap_or(0).min(MAX_WAIT_MS));
+        let wait_ms = wait_ms.unwrap_or(0).min(MAX_WAIT_MS);
+        // An agent's poll that waits is `1 + wait_ms / 2000` calls (A2-A3 2.9.3): its request was the one.
+        self.count_agent_calls(ctx, (wait_ms / 2000) as u32).await?;
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
         loop {
             let events = self.poll_once(ctx, &mut c, limit).await?;
             let left = deadline.saturating_duration_since(Instant::now());

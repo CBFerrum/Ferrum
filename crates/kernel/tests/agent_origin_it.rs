@@ -9,7 +9,7 @@ use ferrum_kernel::jobs::{Job, JobHandler, NewJob};
 use ferrum_kernel::{Ctx, HookRegistry, Kernel, KernelSettings, Result, Trace};
 use ferrum_meta::Package;
 use ferrum_meta::agents::Class;
-use ferrum_testkit::{App, Kit, Workspace, agent_run, at_screen, database, obj, refused, run, run_jobs, uid};
+use ferrum_testkit::{App, Kit, Workspace, agent_call, agent_run, at_screen, database, obj, refused, run, run_jobs, uid};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1088,5 +1088,138 @@ fn a_one_step_sender_moves_from_waiting_to_done_inside_its_run() {
         let sent = k.restore_record(ws.tenant, "Invite", id, || k.update(&clerk, "Invite", id, obj(json!({"status": "Sent"})), None)).await;
         assert!(matches!(sent, Ok(Restored::Done(_))), "a_one_step_sender_moves_from_waiting_to_done_inside_its_run: {sent:?}");
         assert_eq!(stamp(k).await, ("Sent".to_string(), Value::Null), "sent: the stamp is gone");
+    });
+}
+
+// ── The twins through the gate (AG-7 "done when"): the call paths above, as an agent's request makes them now ──
+
+/// An agent of `owner`'s the administrator made, granted every verb, its classes `classes` over the workspace's: its id
+/// and its context as its requests have it, for [`agent_call`] (the gate opens the run, no test's `agent_run`).
+async fn gated(kit: &Kit, ws: &Workspace, owner: &Ctx, classes: Value) -> (Uuid, Ctx) {
+    let admin = at_screen(&kit.k, &ws.admin).await;
+    let fields = json!({"name": format!("Gated {}", &Uuid::now_v7().simple().to_string()[20..]), "owner": owner.user, "classes": classes,
+        "grants": {"entities": {"*": ["read", "write", "create", "submit", "cancel", "delete"]}}});
+    let agent = uid(&kit.k.create_agent(&admin, &fields).await.expect("an agent"));
+    (agent, kit.k.agent_ctx(owner, agent).await.expect("its context"))
+}
+
+/// The request a receipt says waits for a person.
+fn pending(r: &ferrum_kernel::capability::Receipt) -> bool {
+    r.request.as_ref().is_some_and(|q| q["status"] == json!("pending"))
+}
+
+#[test]
+fn a_change_beyond_its_classes_waits_for_a_person_through_the_gate() {
+    run(async {
+        let (kit, ws, clerk) = workspace("twin-guard").await;
+        let k = &kit.k;
+        let (agent, actx) = gated(kit, &ws, &clerk, json!({})).await;
+        let made = agent_call(k, &actx, "origintest.order.create", json!({"values": {"title": "Gated", "currency": "EUR", "total": "10.00"}}), "twin-guard-1")
+            .await
+            .expect("a plain create runs at once");
+        assert_eq!((made.agent, made.request.clone()), (Some(agent), None), "run as the agent, nothing asked");
+        let id = uid(&made.result);
+        // Deciding and moving money wait for a person: nothing is written meanwhile.
+        let approve = agent_call(k, &actx, "origintest.order.approve", json!({"id": id, "params": {}}), "twin-guard-2").await.expect("asked");
+        let submit = agent_call(k, &actx, "origintest.order.submit", json!({"id": id}), "twin-guard-3").await.expect("asked");
+        assert!(pending(&approve) && pending(&submit), "{approve:?} {submit:?}");
+        let order = k.get(&clerk, "Order", id, false).await.unwrap();
+        assert_eq!((order["docstatus"].clone(), order["approved_by"].clone()), (json!(0), Value::Null), "still a draft, approved by no one");
+    });
+}
+
+#[test]
+fn a_record_left_waiting_through_the_gate_carries_its_agent() {
+    run(async {
+        let (kit, ws, clerk) = workspace("twin-stamp").await;
+        let k = &kit.k;
+        let (agent, actx) = gated(kit, &ws, &clerk, json!({"external": "allowed"})).await;
+        let made = agent_call(k, &actx, "origintest.notice.create", json!({"values": {"subject": "twin", "status": "Queued"}}), "twin-stamp-1")
+            .await
+            .expect("left waiting");
+        let (status, stamp) = stamped(k, ws.tenant, uid(&made.result)).await;
+        assert_eq!((status.as_str(), stamp["agent"].as_str()), ("Queued", Some(agent.to_string().as_str())), "{stamp}");
+        // Not allowed what leaves: the gate asks a person, and nothing waits to be sent.
+        let (_, plain) = gated(kit, &ws, &clerk, json!({})).await;
+        let asked = agent_call(k, &plain, "origintest.notice.create", json!({"values": {"subject": "asks", "status": "Queued"}}), "twin-stamp-2").await;
+        assert!(pending(&asked.expect("asked")), "external waits for a person");
+    });
+}
+
+#[test]
+fn a_sink_that_reaches_outside_waits_or_is_queued_through_the_gate() {
+    run(async {
+        let (kit, ws, clerk) = workspace_in("twin-sink", &["origintest", "sinktest"]).await;
+        let k = &kit.k;
+        let id = uid(&k.invoke(&clerk, create("Heard", "twin-sink-1")).await.unwrap().result);
+        let (_, plain) = gated(kit, &ws, &clerk, json!({})).await;
+        let input = |note: &str| json!({"id": id, "values": {"note": note}});
+        let asked = agent_call(k, &plain, "origintest.order.update", input("a"), "twin-sink-2").await.expect("asked");
+        assert!(pending(&asked), "its consumer reaches outside: a person decides first: {asked:?}");
+        let (_, outside) = gated(kit, &ws, &clerk, json!({"external": "allowed"})).await;
+        let done = agent_call(k, &outside, "origintest.order.update", input("b"), "twin-sink-3").await.expect("allowed external");
+        assert_eq!(done.queued, ["event:Order.updated"], "named in the receipt's queued");
+    });
+}
+
+#[test]
+fn a_hook_deciding_as_the_system_through_the_gate_is_refused() {
+    run(async {
+        let (kit, ws, clerk) = workspace("twin-hook").await;
+        let k = &kit.k;
+        let id = uid(&k.invoke(&clerk, create("Settled", "twin-hook-1")).await.unwrap().result);
+        let (_, actx) = gated(kit, &ws, &clerk, json!({})).await;
+        // `settle` says it decides nothing, so the gate runs it; its hook's approval as the system is refused in its frame.
+        refused(
+            agent_call(k, &actx, "origintest.order.settle", json!({"id": id, "params": {}}), "twin-hook-2").await,
+            "agent step",
+            "Order approve would be decides",
+        );
+        let order = k.get(&clerk, "Order", id, false).await.unwrap();
+        assert_eq!(order["approved_by"], Value::Null, "nothing of it was written");
+    });
+}
+
+#[test]
+fn money_tables_through_the_gate_are_written_only_inside_a_money_frame() {
+    run(async {
+        let (kit, ws, clerk) = workspace("twin-money").await;
+        let k = &kit.k;
+        let id = uid(&k.invoke(&clerk, create("Credited", "twin-money-1")).await.unwrap().result);
+        let (_, actx) = gated(kit, &ws, &clerk, json!({})).await;
+        // `credit` says it moves no money, so the gate runs it at once; its write of the money table is refused.
+        refused(
+            agent_call(k, &actx, "origintest.order.credit", json!({"id": id, "params": {}}), "twin-money-2").await,
+            "agent money",
+            "moves money only inside",
+        );
+    });
+}
+
+#[test]
+fn automations_on_an_agents_change_through_the_gate_run_as_it() {
+    run(async {
+        let (kit, ws, clerk) = workspace("twin-automation").await;
+        let k = &kit.k;
+        let id = uid(&k.invoke(&clerk, create("Automated", "twin-automation-1")).await.unwrap().result);
+        let rule = json!({"name": "mark it", "entity": "Order", "event": "updated", "condition": "doc.note == 'by the agent'",
+            "actions": [{"type": "set_fields", "values": {"note": "'automated'"}}]});
+        ferrum_kernel::automation::save(k, &ws.admin, &obj(rule)).await.expect("an automation on Order's updates");
+        let (agent, actx) = gated(kit, &ws, &clerk, json!({})).await;
+        let done = agent_call(k, &actx, "origintest.order.update", json!({"id": id, "values": {"note": "by the agent"}}), "twin-automation-2").await;
+        assert!(done.expect("the agent's update").request.is_none(), "run at once");
+        let (handled_it, _, error, _) = handled(k, ws.tenant, id, "Order.updated").await;
+        assert!(handled_it, "handled as the agent's queued work: {error}");
+        let mut tx = k.db.tenant_tx(ws.tenant).await.unwrap();
+        let by: Option<Uuid> = sqlx::query_scalar(
+            "select agent_id from audit_event where tenant_id = $1 and record_id = $2 and diff::text like '%automated%' order by id desc limit 1",
+        )
+        .bind(ws.tenant)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(by, Some(agent), "the automation's write names the agent");
     });
 }
