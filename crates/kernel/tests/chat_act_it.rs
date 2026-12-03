@@ -655,14 +655,13 @@ async fn scenario() {
     assert_eq!((seen, system.as_str()), (ours, ""), "an answer's operation runs in its workspace's own transaction, never a system one");
 
     // ───────────── a kernel that has not turned answers on: none saved, none made, none taken ─────────────
+    // On the same database, its vault open: only answers are off.
     let off = {
-        let url = std::env::var("FERRUM_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_test".into());
-        let db = Db::connect(DbConfig { url, max_connections: 4, ..Default::default() }).await.expect("connect");
         let core = ferrum_meta::catalog::load_package_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/core")).expect("core");
         let files: BTreeMap<String, String> =
             [("package.yaml", PACKAGE), ("entities/tasks.yaml", ENTITIES)].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         let catalog = Catalog::from_packages(vec![core, ferrum_meta::catalog::load_package_files(&files).expect("chatpkg")]).unwrap();
-        Kernel::boot(db, catalog, HookRegistry::default(), settings.clone(), None).await.expect("a kernel with answers off")
+        Kernel::boot(k.db.clone(), catalog, HookRegistry::default(), settings.clone(), None).await.expect("a kernel with answers off")
     };
     let refused = off
         .save_connection_def(
