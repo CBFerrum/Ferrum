@@ -334,7 +334,8 @@ fn keyed(key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
-/// One counter field moved by `by` on one record, as SQL: no new version, no audit entry, no event.
+/// One counter field moved by `by` on one record, as SQL: no new version, no audit entry, no event. History does not
+/// keep counters (S9 R20: `history::not_kept`), so this leaves a `history: true` record's trail complete.
 async fn bump(tx: &mut crate::db::Tx, ent: &EffEntity, tenant: Uuid, id: Uuid, field: &str, by: i64) -> Result<()> {
     let set = match ent.storage_of(field) {
         Some(ferrum_meta::Storage::Ext) => {

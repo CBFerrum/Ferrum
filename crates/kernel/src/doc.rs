@@ -2164,7 +2164,7 @@ fn refusal<'a>(f: &'a FieldDef, sent: &Value, stored: Option<&Value>) -> Option<
 }
 
 /// Whether `field` of `ent` is a counter a published list keeps (BD-42): what is sent for it is ignored, as for a total.
-fn counted(ctx: &Ctx, ent: &EffEntity, field: &str) -> bool {
+pub(crate) fn counted(ctx: &Ctx, ent: &EffEntity, field: &str) -> bool {
     ctx.schema.published_lists.iter().any(|l| l.entity == ent.def.name && l.list.counters().any(|c| c == field))
 }
 

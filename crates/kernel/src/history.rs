@@ -117,14 +117,28 @@ async fn check(ctx: &Ctx, tx: &mut Tx, ent: &EffEntity, at: DateTime<Utc>) -> Re
     Ok(undone)
 }
 
-/// `doc` (the record now) with the values `w` says it had then; lines are left out.
-fn then(ent: &EffEntity, mut doc: Doc, w: Option<&Was>) -> Doc {
-    for f in ent.def.fields.iter().filter(|f| f.ftype == FieldType::Table) {
+/// Whether `field` is outside what history keeps: a published list's view and vote counters (BD-42) move without a
+/// version, so their past is not kept and "as of" leaves them out (guide 04).
+fn not_kept(ctx: &Ctx, ent: &EffEntity, field: &str) -> bool {
+    crate::doc::counted(ctx, ent, field)
+}
+
+/// `diff` without the fields history does not keep.
+fn kept_diff(ctx: &Ctx, ent: &EffEntity, mut diff: Value) -> Value {
+    if let Value::Object(m) = &mut diff {
+        m.retain(|k, _| !not_kept(ctx, ent, k));
+    }
+    diff
+}
+
+/// `doc` (the record now) with the values `w` says it had then; lines and counters are left out.
+fn then(ctx: &Ctx, ent: &EffEntity, mut doc: Doc, w: Option<&Was>) -> Doc {
+    for f in ent.def.fields.iter().filter(|f| f.ftype == FieldType::Table || not_kept(ctx, ent, &f.name)) {
         doc.remove(&f.name);
     }
     if let Some(w) = w {
         for (k, v) in &w.values {
-            if ent.field(k).is_some_and(|f| f.ftype != FieldType::Table && f.ftype != FieldType::Secret) {
+            if ent.field(k).is_some_and(|f| f.ftype != FieldType::Table && f.ftype != FieldType::Secret) && !not_kept(ctx, ent, k) {
                 doc.insert(k.clone(), v.clone());
             }
         }
@@ -172,7 +186,8 @@ impl Kernel {
                 for id in &ids {
                     let Some(doc) = crate::store::load(&mut tx, &schema, ent, tenant, *id, false).await? else { continue };
                     let version = doc.get("version").and_then(Value::as_i64).map(|v| v as i32);
-                    crate::audit::record(&mut tx, &sys, &ent.def.name, *id, "baseline", version, crate::audit::diff(None, Some(&doc))).await?;
+                    crate::audit::record(&mut tx, &sys, &ent.def.name, *id, "baseline", version, kept_diff(&sys, ent, crate::audit::diff(None, Some(&doc))))
+                        .await?;
                 }
                 written += ids.len() as u64;
                 if (ids.len() as i64) < BASELINE_BATCH {
@@ -211,7 +226,7 @@ impl Kernel {
         if !ent.def.history {
             return Ok(());
         }
-        let diff = crate::audit::diff(Some(old), Some(new));
+        let diff = kept_diff(ctx, ent, crate::audit::diff(Some(old), Some(new)));
         if diff.as_object().is_none_or(Map::is_empty) {
             return Ok(());
         }
@@ -252,8 +267,11 @@ impl Kernel {
         if !ent.def.history {
             return Ok(());
         }
-        let diff: Map<String, Value> =
-            kept.iter().filter(|(k, v)| old.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), json!([old.get(k).cloned().unwrap_or(Value::Null), v]))).collect();
+        let diff: Map<String, Value> = kept
+            .iter()
+            .filter(|(k, v)| old.get(*k) != Some(*v) && !not_kept(ctx, ent, k))
+            .map(|(k, v)| (k.clone(), json!([old.get(k).cloned().unwrap_or(Value::Null), v])))
+            .collect();
         if diff.is_empty() {
             return Ok(());
         }
@@ -278,7 +296,7 @@ impl Kernel {
             let made = now.get("created_at").and_then(Value::as_str).and_then(|s| s.get(..10)).unwrap_or_default().to_string();
             return Err(Error::field("as_of", format!("this {} was made on {made}", ent.def.label.to_lowercase())));
         }
-        let doc = then(&ent, now.clone(), w.as_ref());
+        let doc = then(ctx, &ent, now.clone(), w.as_ref());
         // Rules or the line, as it then was (R17): never a share.
         let mut scope = view_scope(ctx, &ent, false)?;
         scope.resolve(&mut tx).await?;
@@ -326,7 +344,7 @@ impl Kernel {
             if w.as_ref().is_some_and(|w| w.made_after) {
                 continue;
             }
-            let doc = then(&ent, now, w.as_ref());
+            let doc = then(ctx, &ent, now, w.as_ref());
             if !then_scope.admits(tx, ctx.tenant, &doc).await? {
                 continue;
             }

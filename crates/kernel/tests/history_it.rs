@@ -296,3 +296,27 @@ fn as_of_follows_a_declared_merge_link_move() {
         assert_eq!(b["held_deal"], json!(dup.to_string()), "the move is on the trail: {b:?}");
     });
 }
+
+#[test]
+fn as_of_leaves_out_a_published_list_s_counters() {
+    go(|| async {
+        let w = world().await;
+        on(&w).await;
+        let (_, own) = w.person("own@s9.test", &["Plain"]).await;
+        let d = w.deal(&own, "d", json!({"amount": 1})).await;
+        let t = tick().await;
+        w.k.update(&own, "S9Deal", d, obj(json!({"amount": 2})), None).await.unwrap();
+        // A published list counting views into `amount`: a counter moves without a version, so its past is not kept.
+        let mut counting = own.clone();
+        let mut schema = (*counting.schema).clone();
+        schema.published_lists.push(ferrum_meta::PublishedList {
+            entity: "S9Deal".into(),
+            list: serde_json::from_value(json!({"name": "deals", "label": "Deals", "fields": ["title"], "count_views": "amount"})).unwrap(),
+        });
+        counting.schema = std::sync::Arc::new(schema);
+        let a = w.k.get_as_of(&counting, "S9Deal", d, t).await.unwrap();
+        assert!(a.get("amount").is_none() && a["_changed"].get("amount").is_none(), "a counter is not history: {a:?}");
+        assert_eq!(a["title"], json!("d"));
+        assert_eq!(w.k.get_as_of(&own, "S9Deal", d, t).await.unwrap()["amount"], json!(1), "an ordinary field is");
+    });
+}
