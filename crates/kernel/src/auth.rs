@@ -563,6 +563,90 @@ impl Kernel {
         self.mint_key(ctx, user, name, expires_at, scope, networks).await
     }
 
+    /// [`Kernel::create_api_key_on`] narrowed to `apps` and `operations` (A11 2.6.1; API-3b): a server's key for the
+    /// capability door alone, which never reaches more than its owner (it narrows their rights, adds none). `apps` are
+    /// installed apps' ids (at most 50), `operations` capability ids or `{prefix}.*` (at most 200), each shown on the key.
+    pub async fn create_api_key_narrowed(
+        &self,
+        ctx: &Ctx,
+        name: &str,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+        networks: &[String],
+        apps: Option<&[String]>,
+        operations: Option<&[String]>,
+    ) -> Result<(Uuid, String)> {
+        let installed = crate::api::levels(self, &ctx.schema);
+        if let Some(a) = apps {
+            if a.is_empty() || a.len() > 50 {
+                return Err(Error::field("apps", "1 to 50 apps"));
+            }
+            if let Some(x) = a.iter().find(|x| !installed.contains_key(x.as_str())) {
+                return Err(Error::field("apps", format!("{x} is not an app installed here")));
+            }
+        }
+        if let Some(o) = operations {
+            let shaped = regex::Regex::new(r"^[a-z0-9_]+(\.[a-z0-9_]+){0,2}(\.\*)?$").expect("pattern");
+            if o.is_empty() || o.len() > 200 || o.iter().any(|x| !shaped.is_match(x)) {
+                return Err(Error::field("operations", "1 to 200 operations, each an id or a prefix ending .*"));
+            }
+        }
+        let (id, key) = self.create_api_key_on(ctx, ctx.user, name, expires_at, None, networks).await?;
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        sqlx::query("update api_key set apps = $3, operations = $4 where tenant_id = $1 and id = $2")
+            .bind(ctx.tenant)
+            .bind(id)
+            .bind(apps)
+            .bind(operations)
+            .execute(&mut *tx)
+            .await?;
+        crate::audit::record_admin(&mut tx, ctx, "ApiKey", id, "narrow", None, serde_json::json!({"apps": apps, "operations": operations})).await?;
+        tx.commit().await?;
+        Ok((id, key))
+    }
+
+    /// Rotates key `id` without downtime (A11 2.6.1; API-3b): a new key with the same owner, narrowing, networks and
+    /// scope, `rotated_from` naming the old one, whose expiry becomes at most `overlap_hours` (1 to 168) from now; both
+    /// work until then. Its owner, or an administrator for an integration's key, at a screen; one transaction; audited.
+    pub async fn rotate_api_key(&self, ctx: &Ctx, id: Uuid, overlap_hours: i64) -> Result<(Uuid, String)> {
+        ctx.person_only("rotating an API key")?;
+        if !(1..=168).contains(&overlap_hours) {
+            return Err(Error::field("overlap_hours", "1 to 168 hours"));
+        }
+        let (prefix, secret) = new_key();
+        let new_id = Uuid::now_v7();
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let made = sqlx::query(
+            "insert into api_key (tenant_id, id, user_id, name, prefix, secret_hash, expires_at, scope, networks, apps, operations, per_minute, per_day, \
+               api_version, rotated_from) \
+             select tenant_id, $3, user_id, name, $4, $5, expires_at, scope, networks, apps, operations, per_minute, per_day, api_version, id \
+             from api_key k where tenant_id = $1 and id = $2 and revoked_at is null and agent_id is null and (expires_at is null or expires_at > now()) \
+               and (user_id = $6 or ($7 and exists (select 1 from app_user u where u.tenant_id = k.tenant_id and u.id = k.user_id and u.kind = 'service')))",
+        )
+        .bind(ctx.tenant)
+        .bind(id)
+        .bind(new_id)
+        .bind(&prefix)
+        .bind(sha256_hex(&secret))
+        .bind(ctx.user)
+        .bind(ctx.is_admin)
+        .execute(&mut *tx)
+        .await?;
+        if made.rows_affected() == 0 {
+            return Err(Error::NotFound("API key".into()));
+        }
+        sqlx::query(
+            "update api_key set expires_at = least(coalesce(expires_at, 'infinity'), now() + make_interval(hours => $3)) where tenant_id = $1 and id = $2",
+        )
+        .bind(ctx.tenant)
+        .bind(id)
+        .bind(overlap_hours as i32)
+        .execute(&mut *tx)
+        .await?;
+        crate::audit::record_admin(&mut tx, ctx, "ApiKey", new_id, "rotate", None, serde_json::json!({"from": id, "overlap_hours": overlap_hours})).await?;
+        tx.commit().await?;
+        Ok((new_id, format!("fk_{prefix}_{secret}")))
+    }
+
     async fn mint_key(
         &self,
         ctx: &Ctx,
@@ -647,18 +731,31 @@ impl Kernel {
         let (prefix, secret) = rest.split_once('_').ok_or_else(denied)?;
         let mut tx = self.db.system_tx().await?;
         #[allow(clippy::type_complexity)]
-        let row: Option<(Uuid, Uuid, String, bool, i32, Option<String>, Option<Vec<String>>, bool, Option<Uuid>)> = sqlx::query_as(
+        let row: Option<(
+            Uuid,
+            Uuid,
+            String,
+            bool,
+            i32,
+            Option<String>,
+            Option<Vec<String>>,
+            bool,
+            Option<Uuid>,
+            Uuid,
+            Option<Vec<String>>,
+            Option<Vec<String>>,
+        )> = sqlx::query_as(
             "select k.tenant_id, k.user_id, k.secret_hash, \
              (k.revoked_at is null and (k.expires_at is null or k.expires_at > now()) and u.is_active and t.status = 'active'), \
              u.token_version, k.scope, k.networks, \
-             (k.apps is not null or k.operations is not null), k.agent_id \
+             (k.apps is not null or k.operations is not null), k.agent_id, k.id, k.apps, k.operations \
              from api_key k join app_user u on u.tenant_id = k.tenant_id and u.id = k.user_id join tenant t on t.id = k.tenant_id \
              where k.prefix = $1",
         )
         .bind(prefix)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((tenant, user, hash, valid, tv, scope, networks, narrowed, agent)) = row else {
+        let Some((tenant, user, hash, valid, tv, scope, networks, narrowed, agent, key, apps, operations)) = row else {
             return Err(denied());
         };
         let computed = sha256_hex(secret);
@@ -682,6 +779,9 @@ impl Kernel {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        // The request is a program's: marked with the key and its narrowing, which `api::admits` reads (A11 2.6.1). An
+        // outside person holds no key (`request_ctx_held` refuses one), so the audience is staff.
+        crate::api::mark_call(crate::api::ApiCall::of_key(key, apps, operations));
         Ok((Session { tenant, user, token_version: tv }, scope, narrowed, agent))
     }
 
@@ -914,8 +1014,15 @@ impl Kernel {
             true => Ctx { perms: Arc::new(ctx.perms.without_floor(&ctx.schema)), ..ctx },
             false => ctx,
         };
-        if ctx.outside || held == Held::Program {
-            crate::api::mark_call(crate::api::ApiCall::new(crate::api::audience(&ctx), None));
+        let ctx = match held {
+            // A program reaches only the apps the switch leaves open to programs (A11 2.5): one mechanism, the limit.
+            Held::Program => crate::api::switched(self, ctx, crate::api::Level::Server),
+            _ => ctx,
+        };
+        match held {
+            Held::Program => crate::api::mark_call(crate::api::ApiCall::program(crate::api::audience(&ctx))),
+            _ if ctx.outside => crate::api::mark_call(crate::api::ApiCall::new(crate::api::audience(&ctx), None)),
+            _ => {}
         }
         Ok(ctx)
     }

@@ -96,6 +96,9 @@ impl Kernel {
         if !scope.admits(tx, ctx.tenant, &doc).await? {
             return Err(Error::NotFound(ent.def.label.clone()));
         }
+        if ctx.is_system && ent.def.called_for_outside.is_some() {
+            crate::api::reach_record(&ent, &doc)?;
+        }
         // A read of a marked entity is recorded here, in the same transaction, or not made (crate::controls).
         crate::controls::record_read(tx, ctx, &ent.def.name, crate::controls::Read::One(id)).await?;
         self.mask_record(ctx, tx, &ent, doc).await
@@ -575,7 +578,13 @@ impl Kernel {
             let n = numbering::assign(&self.db, ctx, tx, &ent, &doc).await?;
             doc.insert("number".into(), json!(n));
         }
+        // The app's work for an outside caller makes a floor record only for one the caller holds (A11 2.14.2).
+        if ctx.is_system && ent.def.called_for_outside.is_some() {
+            crate::api::reach_record(&ent, &doc)?;
+        }
         store::insert_row(tx, &ctx.schema, &ent, ctx.tenant, &doc).await?;
+        // What a marked request's work makes, its outside caller holds in it.
+        crate::api::hold_made(&ent.def.name, id);
         self.claim_files(ctx, tx, &ent, id, &doc, None).await?;
         self.write_secrets(ctx, tx, &ent, id, &secrets).await?;
         let stored = self.load_marked(tx, ctx, &ent, id, false).await?.ok_or_else(|| Error::internal("insert vanished"))?;
@@ -1051,6 +1060,10 @@ impl Kernel {
         let doc = self.load_marked(tx, ctx, &ent, id, !def.read_only).await?.ok_or_else(|| Error::NotFound(ent.def.label.clone()))?;
         if !scope.admits(tx, ctx.tenant, &doc).await? {
             return Err(Error::NotFound(ent.def.label.clone()));
+        }
+        // The app's work for an outside caller acts on a floor record only where the caller holds what it names (A11 2.14.2).
+        if ctx.is_system && ent.def.called_for_outside.is_some() {
+            crate::api::reach_record(&ent, &doc)?;
         }
         // The record an outside caller's own action reached is theirs in this request (A11 2.14.2 `held`).
         if let Some(call) = crate::db::Trace::call().filter(|_| ctx.outside && !ctx.is_system) {

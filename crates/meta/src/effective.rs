@@ -289,6 +289,8 @@ pub struct Schema {
     pub controls: Controls,
     /// The installed packages whose manifest declares `money_tables` (A2-A3 AG-4): the floor (A11 2.3.1 rule 1, API-1b).
     pub money_packages: BTreeSet<String>,
+    /// The workspace's `api` setting (A11 2.3.2): filled by the kernel when it loads the schema, as `controls` is.
+    pub api: crate::api::ApiAccess,
 }
 
 /// A workspace's access controls as its settings say (crates/kernel/src/controls.rs reads and checks them).
@@ -380,6 +382,7 @@ impl Default for Schema {
             audit_topics: vec![],
             controls: Controls::default(),
             money_packages: BTreeSet::new(),
+            api: Default::default(),
         }
     }
 }
@@ -1301,6 +1304,7 @@ pub fn build(catalog: &Catalog, installed: &[String], tenant: &[Overlay], versio
         audit_topics: vec![],
         controls: Controls::default(),
         money_packages,
+        api: Default::default(),
     };
     // What expressions read as `settings` is there (BD-17); otherwise it is said, and a customization saying it refused.
     let wrong: Vec<SchemaWarning> = schema

@@ -320,6 +320,8 @@ impl Registry {
         let declared = schema.entities.values().filter_map(|e| e.def.record_reads.map(|r| (e.def.name.clone(), r == ferrum_meta::RecordReads::All)));
         let (controls, wrong) = crate::controls::load(&settings, declared);
         schema.controls = controls;
+        // The API switch (A11 2.3.2): an app the setting does not name, or one it cannot read, is at the default.
+        schema.api = settings.get("api").and_then(|a| serde_json::from_value(a.clone()).ok()).unwrap_or_default();
         if let Some(wrong) = wrong {
             schema
                 .warnings

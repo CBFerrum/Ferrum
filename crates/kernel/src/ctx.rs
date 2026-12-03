@@ -228,6 +228,16 @@ impl Limit {
         self.report
     }
 
+    /// What both limits let through (a zone's and the API switch's, A11 2.5): their common entities and packages.
+    pub fn and(&self, other: &Limit) -> Limit {
+        Limit {
+            zone: format!("{}+{}", self.zone, other.zone),
+            entities: self.entities.intersection(&other.entities).cloned().collect(),
+            packages: self.packages.intersection(&other.packages).cloned().collect(),
+            report: self.report && other.report,
+        }
+    }
+
     pub fn sees(&self, entity: &str) -> bool {
         if self.entities.contains(entity) {
             return true;

@@ -18,6 +18,26 @@ pub enum Audience {
     Anyone,
 }
 
+/// How open an app is to programs (A11 2.3.2, 2.5): `off` (nothing but people at screens), `server` (secret keys, agents
+/// and every other program, with their rights; every app's default), `public` (customer apps too). Ordered: each opens
+/// what the one before does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    Off,
+    Server,
+    Public,
+}
+
+/// A workspace's `api` setting (A11 2.3.2): each app it names at its level; an app it does not name is at the default.
+/// Written only by `Kernel::set_api_level`; filled into [`crate::Schema`] by the kernel as it loads the schema.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiAccess {
+    #[serde(default)]
+    pub apps: BTreeMap<String, Level>,
+}
+
 /// An entity's record reads for callers outside the workspace. Absent: staff only.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

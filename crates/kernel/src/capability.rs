@@ -536,7 +536,8 @@ impl Kernel {
                 out.extend(entity_capabilities(self, ctx, ent));
             }
         }
-        let mut out: Vec<Capability> = out.into_iter().filter(|c| allowed(ctx, c)).filter_map(|c| c.sealed().ok()).collect();
+        let mut out: Vec<Capability> =
+            out.into_iter().filter(|c| allowed(ctx, c) && crate::api::admits(self, ctx, &c.id).is_ok()).filter_map(|c| c.sealed().ok()).collect();
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
     }
@@ -583,6 +584,9 @@ impl Kernel {
 
     /// One capability for a run acting as its solution's own account (`granted`, see [`allowed_as`]).
     pub(crate) fn capability_as(&self, ctx: &Ctx, id: &str, granted: bool) -> Result<Capability> {
+        // From the id alone, before anything is built (A11 2.14.2, R9): the switch, the key's narrowing, the audience,
+        // the floor and the sunset; the app's own work, by what the request reaches.
+        crate::api::admits(self, ctx, id)?;
         let candidates = if id.starts_with("ferrum.") {
             platform_capabilities()
         } else {
@@ -727,7 +731,12 @@ impl Kernel {
         sqlx::query("savepoint app_call").execute(&mut **tx).await?;
         // A query answers as the caller (the person, a records key, an agent): it never reads past their reach. What
         // changes something runs as the system for the person, as approved at install.
-        let runner = if cap.effect.changes() { &system } else { ctx };
+        // An outside caller's query runs as the system too (A11 2.14.2, API-3b): the handler's read of another app's state
+        // is the app's, held by `api::reach` to what the caller holds, and reaches them only through the calling
+        // operation's pruned `returns`. A member's program keeps its queries its own. (With N2: `asking` for a staff
+        // caller, the system for an outside one.)
+        let outside = crate::db::Trace::call().is_some_and(|c| c.audience != crate::api::Audience::Staff);
+        let runner = if cap.effect.changes() || outside { &system } else { ctx };
         let done = match self.run_capability(runner, tx, cap, &Invocation { effect_key: key, ..inv.clone() }, Some(app)).await {
             Ok(done) if done.result.get("_approval").is_some() => {
                 Err(refused(Code::PermissionDenied, format!("{} waits for an approval here, and a call from {app} does it or fails", done.capability)))
