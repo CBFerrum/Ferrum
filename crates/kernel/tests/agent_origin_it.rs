@@ -1223,3 +1223,14 @@ fn automations_on_an_agents_change_through_the_gate_run_as_it() {
         assert_eq!(by, Some(agent), "the automation's write names the agent");
     });
 }
+
+/// Review M1: an agent's request with no run (a read: a query action, a preview) reaches nothing outside.
+#[test]
+fn an_agents_read_reaches_nothing_outside() {
+    run(async {
+        let (kit, ws, _clerk) = workspace("read-outside").await;
+        let marked = Trace { agent: Arc::new(std::sync::OnceLock::from(Uuid::now_v7())), ..Trace::default() };
+        refused(marked.scope(kit.k.outward(ws.tenant)).await, "agent outside", "an agent's read reaches nothing outside");
+        kit.k.outward(ws.tenant).await.expect("a person's request as before");
+    });
+}

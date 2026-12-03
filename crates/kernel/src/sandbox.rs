@@ -237,7 +237,19 @@ impl Kernel {
     pub async fn outward(&self, tenant: Uuid) -> Result<()> {
         not_dry("a call outside the installation")?;
         self.sandbox_outward(tenant).await?;
-        let Some(run) = crate::db::Trace::run() else { return Ok(()) };
+        let Some(run) = crate::db::Trace::run() else {
+            // An agent's request with no run (its reads: a query action, a preview, a calculation) reaches nothing
+            // outside (review M1): what leaves goes through the gate, as a change, and is queued.
+            if crate::db::Trace::agent().is_some() {
+                return Err(Error::Refused {
+                    code: "agent_outside",
+                    status: 403,
+                    message: "an agent's read reaches nothing outside the installation".into(),
+                    pointer: None,
+                });
+            }
+            return Ok(());
+        };
         if !run.queued {
             return Err(Error::Refused {
                 code: "agent_outside",
