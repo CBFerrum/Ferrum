@@ -916,18 +916,19 @@ pub(crate) fn shape_receipt(ctx: &Ctx, cap: &ferrum_logic::capability::Capabilit
 /// A table field's lines as an outside caller reads them (review H2): each line keeps `id` and the columns the entity's
 /// `api` blocks declare for that table, nothing when they declare none.
 pub(crate) fn cut_columns(def: &ferrum_meta::EntityDef, doc: &mut serde_json::Map<String, serde_json::Value>) {
-    let api = def.api.as_ref();
     for f in def.fields.iter().filter(|f| f.ftype == ferrum_meta::FieldType::Table) {
         let Some(serde_json::Value::Array(rows)) = doc.get_mut(&f.name) else { continue };
-        let shown: BTreeSet<&String> = api
-            .into_iter()
-            .flat_map(|a| a.read.iter().flat_map(|r| r.columns.get(&f.name)).chain(a.list.iter().flat_map(|l| l.columns.get(&f.name))))
-            .flatten()
-            .collect();
+        let shown = declared_columns(def, &f.name);
         for row in rows.iter_mut().filter_map(serde_json::Value::as_object_mut) {
             row.retain(|k, _| k == "id" || shown.contains(k));
         }
     }
+}
+
+/// The columns of table field `table` the entity's `api` blocks declare (read's and list's), what outside callers read
+/// and are told of its lines besides `id`.
+pub(crate) fn declared_columns<'a>(def: &'a ferrum_meta::EntityDef, table: &str) -> BTreeSet<&'a String> {
+    def.api.iter().flat_map(|a| a.read.iter().flat_map(|r| r.columns.get(table)).chain(a.list.iter().flat_map(|l| l.columns.get(table)))).flatten().collect()
 }
 
 /// The output allow-list (A11 2.14.5): `v` kept to what `schema` (a contract's `returns`, closed by rule 2) declares,

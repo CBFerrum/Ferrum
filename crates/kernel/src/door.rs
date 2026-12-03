@@ -940,11 +940,23 @@ impl Kernel {
 /// blocks (the fields shown, a list's declared filters and sorts), never from the caller's permissions; an action's as
 /// declared.
 fn door_schemas(ctx: &Ctx, c: &ferrum_logic::capability::Capability) -> (Value, Value) {
-    let api = c.entity.as_deref().and_then(|e| ctx.schema.entity(e)).and_then(|e| e.def.api.clone());
+    let def = c.entity.as_deref().and_then(|e| ctx.schema.entity(e)).map(|e| e.def.clone());
+    let api = def.as_ref().and_then(|d| d.api.clone());
     let only = |schema: &Value, fields: &[String], also: &[&str]| -> Value {
         let mut s = schema.clone();
         if let Some(props) = s.get_mut("properties").and_then(Value::as_object_mut) {
             props.retain(|k, _| fields.contains(k) || also.contains(&k.as_str()));
+            // A table field's lines as declared (review M4, N8): their `id` and the columns the `api` blocks name.
+            for f in def.iter().flat_map(|d| d.fields.iter()).filter(|f| f.ftype == ferrum_meta::FieldType::Table) {
+                let Some(items) = props.get_mut(&f.name).and_then(|p| p.get_mut("items")) else { continue };
+                let shown = crate::api::declared_columns(def.as_ref().unwrap(), &f.name);
+                if let Some(cols) = items.get_mut("properties").and_then(Value::as_object_mut) {
+                    cols.retain(|k, _| k == "id" || shown.contains(k));
+                }
+                if let Some(req) = items.get_mut("required").and_then(Value::as_array_mut) {
+                    req.retain(|k| k.as_str().is_some_and(|k| k == "id" || shown.iter().any(|c| c.as_str() == k)));
+                }
+            }
         }
         if let Some(req) = s.get_mut("required").and_then(Value::as_array_mut) {
             req.retain(|k| k.as_str().is_some_and(|k| fields.iter().any(|f| f == k) || also.contains(&k)));

@@ -496,6 +496,21 @@ fn a_customer_reads_only_the_declared_columns_of_a_tables_lines() {
         let me = w.k.customer_ctx(w.tenant, ann, None, "it".into(), None).await.unwrap();
         let doc = w.k.get(&me, "Cart", cart, false).await.expect("their own cart");
         assert!(only_declared(&doc["lines"]), "a read as the customer keeps only the declared columns: {doc:?}");
+        // Review M4, N8: the lines are described as declared: in the door's catalog, its describe and the app's
+        // document. Guard: the columns cut in `door_schemas`.
+        let described =
+            |op: &serde_json::Value| op["output"]["properties"]["lines"]["items"]["properties"].as_object().map(|p| p.keys().cloned().collect::<Vec<_>>());
+        let (status, _, body) = w.door(Method::GET, &pk, "/capabilities", &[("authorization", &auth)], None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let read = body["capabilities"].as_array().unwrap().iter().find(|c| c["id"] == "shop.cart.read").cloned().expect("the cart's read");
+        let cols = described(&read).expect("the lines described");
+        assert!(!cols.iter().any(|c| c == "cost"), "an undeclared column described: {read}");
+        let (status, _, one) = w.door(Method::GET, &pk, "/capabilities/shop.cart.read", &[("authorization", &auth)], None).await;
+        assert_eq!(status, StatusCode::OK, "{one}");
+        assert!(!one.to_string().contains("\"cost\""), "an undeclared column described: {one}");
+        let ops = w.k.app_operations(&w.admin, "shop", ferrum_kernel::api::Audience::Customer).await.expect("the app's document");
+        let (_, _, output) = ops.iter().find(|(c, _, _)| c.id == "shop.cart.read").expect("the cart's read documented");
+        assert!(!output.to_string().contains("\"cost\""), "an undeclared column documented: {output}");
     });
 }
 
