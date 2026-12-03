@@ -511,12 +511,9 @@ fn an_off_apps_events_are_not_delivered_to_webhooks() {
             }
         };
         // Guard: the `api_event_off` skip in deliver_webhooks_now: the delivery is settled `skipped`, never sent or retried.
-        // (This branch ends it `dead`, main's settled outcome `skipped`: either, with the switch's words, never retried.)
+        // Settled `skipped` with the switch's words (review N11: `skipped` only).
         let ended = status(leads).await;
-        assert!(
-            ended.len() == 1 && ["skipped", "dead"].contains(&ended[0].0.as_str()) && ended[0].1.as_deref() == Some(ferrum_kernel::api::SWITCHED_OFF),
-            "skipped: {ended:?}"
-        );
+        assert!(ended.len() == 1 && ended[0].0 == "skipped" && ended[0].1.as_deref() == Some(ferrum_kernel::api::SWITCHED_OFF), "skipped: {ended:?}");
         // Payments is not built on CRM: its delivery goes (and fails against the closed port, pending a retry).
         assert!(status(intents).await.iter().all(|(_, e)| e.as_deref() != Some(ferrum_kernel::api::SWITCHED_OFF)), "an app still open is delivered");
         assert!(w.k.api_event_off(w.admin.tenant, "Lead.created", Some("Lead")).await.unwrap());

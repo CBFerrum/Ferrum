@@ -1268,7 +1268,7 @@ impl Kernel {
                     .await?;
                 }
                 Err((code, err)) => {
-                    let dead = attempts >= WEBHOOK_MAX_ATTEMPTS || err.contains(crate::sandbox::SANDBOX) || err == crate::api::SWITCHED_OFF;
+                    let dead = attempts >= WEBHOOK_MAX_ATTEMPTS || err.contains(crate::sandbox::SANDBOX);
                     sqlx::query(
                         "update webhook_delivery set status = case when $5 then 'dead' else 'pending' end, attempts = $3, \
                          response_code = $4, last_error = $6, next_attempt_at = now() + make_interval(secs => $7), updated_at = now() \
