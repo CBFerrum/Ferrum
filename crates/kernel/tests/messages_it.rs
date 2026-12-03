@@ -1763,10 +1763,10 @@ async fn cap_sender_limit() {
     assert!(matches!(r, Err(ferrum_kernel::Error::TooManyRequests(_))), "{r:?}");
     let other = person(&k, &admin, "oth@msg.test", "Writer").await;
     k.invoke(&other, many("m-4")).await.expect("another sender has their own hundred");
-    // Messages, not recipients: fifty-one recipients on each of two channels are over at once (Lb).
+    // Messages, not recipients: thirty-four recipients on each of three channels are over at once (Lb).
     let third = person(&k, &admin, "thi@msg.test", "Writer").await;
-    let both = json!({"template": "notes.welcome", "entity": "Note", "record": n, "to": (0..51).map(|i| format!("+4917066{i:05}")).collect::<Vec<_>>(),
-                      "channels": ["text", "email"], "all": true});
+    let both = json!({"template": "notes.welcome", "entity": "Note", "record": n, "to": (0..34).map(|i| format!("+4917066{i:05}")).collect::<Vec<_>>(),
+                      "channels": ["text", "email", "inapp"], "all": true});
     let r = k.invoke(&third, message(both, "m-5")).await;
     assert!(matches!(r, Err(ferrum_kernel::Error::TooManyRequests(_))), "{r:?}");
 }
