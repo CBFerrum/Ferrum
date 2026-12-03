@@ -514,6 +514,8 @@ async fn scenario() {
     let copy = k.get(&a, DASHBOARD, uid(&made.result["id"]), false).await.unwrap();
     assert_eq!((copy["created_by"].clone(), copy["sharing"].clone()), (json!(viewer.user.to_string()), json!("private")), "its owner's, shared with nobody");
     refused(agent_run(copier, &plain, false, dup(as_copier.clone(), pats_id, false, "agent-copy-4")).await, "not found", "");
+    // The shallow copy shows the package's own chart: gone again, so the package's removal below keeps only what it kept.
+    k.delete(&viewer, DASHBOARD, uid(&made.result["id"]), None).await.expect("the agent's copy deleted by its owner");
     // a_tile_run_for_an_agent_is_checked_like_any_call_in_its_run: an agent's read of a dashboard runs each tile's
     // operation as the agent inside its run (a query: within any run), with its grants (a card it was not given is not its
     // to read through a tile either), and writes nothing, not even by a tile of a writing operation saved past the checks,
