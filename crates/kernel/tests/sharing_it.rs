@@ -661,3 +661,37 @@ fn a_refused_share_tells_nothing_of_the_grantee_s_rights() {
         assert!(!said.iter().next().unwrap().1.contains("nobody"), "{said:?}");
     });
 }
+
+#[test]
+fn shares_to_one_team_take_turns_under_its_cap() {
+    go(|| async {
+        let s = setup().await;
+        let team = id_of(&s.w.k.insert(&s.w.admin, "S9Team", obj(json!({"name": "South", "manager": "rep@s9.test"}))).await.unwrap());
+        // Hold the team's lock: a share to it waits, as a racing one does, and counts after.
+        let mut held = s.w.k.db.tenant_tx(s.w.tenant).await.unwrap();
+        sqlx::query("select pg_advisory_xact_lock(hashtext('ferrum_share'), hashtext($1))")
+            .bind(ferrum_kernel::share::team_lock_key(s.w.tenant, team, "S9Deal"))
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let (k, tenant, own, deal) = (s.w.k.clone(), s.w.tenant, s.own.clone(), s.deal);
+        let racing = tokio::spawn(async move {
+            let input = ShareInput {
+                entity: "S9Deal".into(),
+                id: deal,
+                user: None,
+                team: Some(TeamRef { entity: "S9Team".into(), id: team }),
+                access: "read".into(),
+                until: None,
+            };
+            let mut tx = k.db.tenant_tx(tenant).await.unwrap();
+            k.share_tx(&own, &mut tx, &input).await.unwrap();
+            tx.commit().await.unwrap();
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!racing.is_finished(), "it waits for the team's turn");
+        held.commit().await.unwrap();
+        racing.await.unwrap();
+        assert!(s.w.sees(&s.rep, s.deal).await);
+    });
+}

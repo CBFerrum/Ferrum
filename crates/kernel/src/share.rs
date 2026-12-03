@@ -93,6 +93,11 @@ pub(crate) async fn resolve(tx: &mut Tx, p: &mut Person) -> Result<()> {
     Ok(())
 }
 
+/// The advisory-lock key under which shares of one team on one entity count against [`PER_GRANTEE`].
+pub fn team_lock_key(tenant: Uuid, team: Uuid, entity: &str) -> String {
+    format!("{tenant}|team:{team}|{entity}")
+}
+
 /// What `share_tx` is asked for (`ferrum.share`).
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct ShareInput {
@@ -241,6 +246,11 @@ impl Kernel {
                     return Err(Error::field("team", format!("{} is not a team shared on {}", te.def.label, ent.def.plural_label().to_lowercase())));
                 }
                 self.get_tx(ctx, tx, &t.entity, t.id, false).await?;
+                // Racing shares to one team take turns, so the cap holds as the person cap does.
+                sqlx::query("select pg_advisory_xact_lock(hashtext('ferrum_share'), hashtext($1))")
+                    .bind(team_lock_key(ctx.tenant, t.id, &s.entity))
+                    .execute(&mut **tx)
+                    .await?;
                 let held: i64 = sqlx::query_scalar(
                     "select count(*) from record_share where tenant_id = $1 and team_entity = $2 and team_id = $3 and entity = $4 and record_id <> $5 \
                      and (expires_at is null or expires_at > now())",
