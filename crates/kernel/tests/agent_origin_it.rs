@@ -543,3 +543,26 @@ fn nothing_reaches_outside_while_an_agents_call_runs() {
         k.outward(ws.tenant).await.expect("a person's work reaches outside as before");
     });
 }
+
+#[test]
+fn a_versioned_engine_write_in_an_agents_call_is_row_guarded() {
+    run(async {
+        let (kit, ws, clerk) = workspace("guard-versioned").await;
+        let k = &kit.k;
+        let agent = Uuid::now_v7();
+        let plain = [Class::Transactional];
+        let id = uid(&agent_run(agent, &plain, false, k.invoke(&clerk, create("Versioned", "versioned-1"))).await.unwrap().result);
+        // N4: the versioned engine write, as the system inside the agent's call, deciding (approved_by): refused before
+        // its statement, as every kernel writer is.
+        let decided = agent_run(agent, &plain, false, async {
+            let mut tx = k.db.tenant_tx(ws.tenant).await?;
+            if let Some(run) = claim_run() {
+                open_run(&mut tx, &run).await?;
+            }
+            let system = ferrum_kernel::Ctx::system(ws.tenant, k.registry.schema(ws.tenant).await?);
+            k.set_values_versioned_tx(&system, &mut tx, "Order", id, obj(json!({"approved_by": "someone"}))).await
+        })
+        .await;
+        refused(decided, "agent step", "Order update would be decides");
+    });
+}

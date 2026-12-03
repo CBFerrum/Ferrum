@@ -198,6 +198,13 @@ create does something outside the system (sends, calls, charges) may refuse a wr
 door does it at most once; a key with a prefix an app reserves (`platform:` for a provider's own sends) it may refuse from
 anyone but the caller it is reserved to, by `ctx.user`.
 
+**Engine writes.** `Kernel::set_values_tx` writes derived values with no validation, hook, event or new version (a
+consequence of an audited action in the same transaction). A provider's change that IS a new version goes through
+`Kernel::set_values_versioned_tx(ctx, tx, entity, id, values) -> version` (N4): the row locked, only what differs
+written, the version raised by one (the old one when nothing differs), the agents' row guard as for any update; only
+the entity's own app (`ctx.app`) or the system may make one ("{entity}: a versioned engine write is its own app's").
+The app writes its own audit line beside it; no raw `update ... set version = version + 1`.
+
 ## Files an app keeps for its own work
 
 What an app keeps for its own work in the platform's file store (built artifacts, databases' backups, a customer's
