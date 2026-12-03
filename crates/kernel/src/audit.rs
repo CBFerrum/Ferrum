@@ -339,10 +339,24 @@ pub async fn anchor_day(db: &Db, day: NaiveDate) -> Result<usize> {
 
 impl crate::Kernel {
     /// A record's audit trail with the result of verifying its hash chain. Requires read access.
+    ///
+    /// Past values follow the reader's rules (R17), and an approver reads the one awaiting them (BD-19). Someone who
+    /// reaches the record only through a share sees who and when, never a value; the line reaches no trail until the
+    /// trail is masked per version.
     pub async fn audit_trail(&self, ctx: &crate::Ctx, entity: &str, id: Uuid) -> Result<Value> {
-        // Reading the record proves read permission (and tenant ownership) before showing its history; an approver
-        // reads the one awaiting them (BD-19).
-        self.read_record(ctx, entity, id, false).await?;
+        let values = match self.read_record_rules(ctx, entity, id).await {
+            Ok(_) => true,
+            Err(refused @ (Error::NotFound(_) | Error::Forbidden(_))) => {
+                let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+                let reach = self.reach(ctx, &mut tx, entity, id).await?;
+                tx.commit().await?;
+                if !matches!(reach, Some(crate::ctx::Reach::Shared)) {
+                    return Err(refused);
+                }
+                false
+            }
+            Err(e) => return Err(e),
+        };
         // Who changed it and when is the workspace members' business, not a portal person's (BD-02).
         if ctx.outside {
             return Err(Error::Forbidden("a record's history is for the workspace's members".into()));
@@ -364,7 +378,7 @@ impl crate::Kernel {
         let events: Vec<Value> = rows
             .into_iter()
             .map(|(eid, at, actor, action, version, diff, name)| {
-                let diff = diff.map(|d| mask_diff(ctx, &ent, d));
+                let diff = if values { diff.map(|d| mask_diff(ctx, &ent, d)) } else { None };
                 serde_json::json!({"id": eid, "at": at, "actor": actor, "actor_name": name, "action": action, "version": version, "diff": diff})
             })
             .collect();

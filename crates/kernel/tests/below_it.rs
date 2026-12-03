@@ -295,3 +295,14 @@ fn wide_line_arms_use_exists_past_two_thousand_people() {
         assert!(l.w.sees(&l.boss, l.ann_deal).await);
     });
 }
+
+#[test]
+fn a_line_manager_reads_no_trail_until_it_is_masked_per_version() {
+    go(|| async {
+        let l = line().await;
+        assert!(l.w.sees(&l.boss, l.ann_deal).await, "boss reads ann's deal through the line");
+        let e = l.w.k.audit_trail(&l.boss, "S9Deal", l.ann_deal).await.unwrap_err();
+        assert!(matches!(e, Error::NotFound(_)), "the trail is the rules' (R17): {e:?}");
+        assert!(l.w.k.audit_trail(&l.ann, "S9Deal", l.ann_deal).await.is_ok());
+    });
+}

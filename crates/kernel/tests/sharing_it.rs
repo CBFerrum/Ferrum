@@ -485,3 +485,20 @@ fn every_function_keyed_by_a_record_keeps_rules_alone() {
         assert!(k.logic_runs_about(&s.rep, "S9Deal", s.deal).await.is_ok(), "process runs about it: opted in");
     });
 }
+
+#[test]
+fn a_share_holder_reads_who_and_when_on_the_trail_never_a_value() {
+    go(|| async {
+        let s = setup().await;
+        s.w.k.update(&s.own, "S9Deal", s.deal, obj(json!({"amount": 41})), None).await.unwrap();
+        share(&s.w, &s.own, s.deal, Some(s.rep.user), None, "read", None).await.unwrap();
+        let trail = s.w.k.audit_trail(&s.rep, "S9Deal", s.deal).await.unwrap();
+        let events = trail["events"].as_array().unwrap();
+        assert!(events.iter().any(|e| e["action"] == json!("update")), "who and when stay: {trail}");
+        for e in events.iter().filter(|e| e["action"] != json!("share")) {
+            assert!(e["diff"].is_null(), "no past value through a share (R17): {e}");
+        }
+        let own = s.w.k.audit_trail(&s.own, "S9Deal", s.deal).await.unwrap();
+        assert!(own["events"].as_array().unwrap().iter().any(|e| e["diff"]["amount"][1] == json!(41)), "the rules read values: {own}");
+    });
+}

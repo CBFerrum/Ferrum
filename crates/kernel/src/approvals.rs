@@ -886,7 +886,18 @@ impl Kernel {
     /// own field groups allow and those the policy's `show` lists. Only the read route, the record's history and its
     /// files' downloads go through here; lists, searches, writes and other actions still refuse them.
     pub async fn read_record(&self, ctx: &Ctx, entity: &str, id: Uuid, with_titles: bool) -> Result<Doc> {
-        let refused = match self.view(ctx, entity, id, with_titles).await {
+        self.read_record_by(ctx, entity, id, with_titles, false).await
+    }
+
+    /// [`Kernel::read_record`] by the rules alone ([`Kernel::get`]) and the approver's fallback: never a share or the
+    /// line. A record's history reads through this (R17: past values follow the rules until the trail is masked per version).
+    pub async fn read_record_rules(&self, ctx: &Ctx, entity: &str, id: Uuid) -> Result<Doc> {
+        self.read_record_by(ctx, entity, id, false, true).await
+    }
+
+    async fn read_record_by(&self, ctx: &Ctx, entity: &str, id: Uuid, with_titles: bool, rules_only: bool) -> Result<Doc> {
+        let first = if rules_only { self.get(ctx, entity, id, with_titles).await } else { self.view(ctx, entity, id, with_titles).await };
+        let refused = match first {
             Err(e @ (Error::NotFound(_) | Error::Forbidden(_))) => e,
             other => return other,
         };
