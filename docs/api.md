@@ -1543,9 +1543,11 @@ the call `failed` with why and gives the use back. The token is never kept: the 
 **Action tokens** (`crates/kernel/src/action_token.rs`): `fat_` and 43 characters, made only by the platform as it sends
 a message to one person: an automation's `call` to a connection that takes answers (`inbound.act`) with `"token":
 {"capability": ID, "input": {name: CEL}, "params"?: [names], "for": CEL, "days"?: 1-30}`. The person (`for`: an id or
-address of the workspace) must have connected their own account to that same connection themselves (a connection that
-takes answers has `auth: {type: oauth, owner: person}` and `act.accounts` naming itself; another connection is refused when
-it is saved, when a token is made and when an answer comes); the token is bound to that connection and that account, and the call is given `token` and `account` (where to send it) as inputs. No other way
+address of the workspace) must have linked their own account to that same connection themselves (a connection that
+takes answers has `auth: {type: oauth, owner: workspace}`, connected by an administrator, and `act.accounts` naming itself;
+another connection is refused when it is saved, when a token is made and when an answer comes; a member's link keeps
+their account's id and never a token of theirs); the message goes with the workspace's own sign-in, addressed to that
+account; the token is bound to that connection and that account, and the call is given `token` and `account` (where to send it) as inputs. No other way
 makes one: not on request, not for someone else. A queued call's job keeps only what to ask for and makes the token as
 the call goes. The capability is one of the workspace's that changes something; `input.id` names the one record;
 `params` are the inputs the answer may give (`values.x` in an update's input, `params.x` in an action's), none fixed and
@@ -1555,10 +1557,10 @@ the one before it is dead, so one call has one live token. An answer is taken on
 on, signed with a timestamp, from the account it was sent to, which must still be that one person's own sign-in to that
 connection, made by them; it runs in
 the workspace's own transaction as that person, its audit line's request id `chat:{connection}:{delivery}` and its
-events' `origin` `chat:{connection}`. What remains trusted: an administrator can change the connection that takes answers
-(where it sends and the secret answers are signed with), and so can answer as any member who connected their own account
-to that connection; every such answer names the connection on its audit line, and the change to the connection is on the
-administration trail. Nothing else answers as a member.
+events' `origin` `chat:{connection}`. Changing such a connection's hosts or address, how answers are verified, its secrets
+or its provider uses up every live token and removes every member's link in the same transaction: members link again.
+What remains trusted: an administrator who changes the connection and then gets a member to link their account again can
+answer as that member; the change is on the administration trail and every answer names the connection on its audit line.
 
 **Pulling**: `"pulls": [{"name": "orders", "operation": "list_orders", "every_minutes": 15, "items_at": "/data",
 "cursor": "token", "next_at": "/next", "cursor_input": "cursor", "max_pages": 5, "map": {…}}]` (`cursor: "time"` gives

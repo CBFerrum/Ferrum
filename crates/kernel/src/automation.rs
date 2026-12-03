@@ -1511,7 +1511,14 @@ pub(crate) async fn execute(
                             .await?
                             .ok_or_else(|| Error::invalid("call: the token's for names no person of this workspace"))?,
                     };
-                    Some(crate::action_token::TokenRequest { capability: t.capability, input, open_params: t.params, for_user, days: t.days.unwrap_or(7) })
+                    Some(crate::action_token::TokenRequest {
+                        capability: t.capability,
+                        input,
+                        open_params: t.params,
+                        for_user,
+                        days: t.days.unwrap_or(7),
+                        call_key: key.to_string(),
+                    })
                 }
             };
             let key = match named {
@@ -1524,14 +1531,12 @@ pub(crate) async fn execute(
                 // The job holds what to ask for, never a token: it is made as the call goes.
                 return Ok(serde_json::json!({"queued": crate::connections::queue_with(tx, ctx, &c, token.as_ref()).await?}));
             }
-            // A token goes out as its person, with their own sign-in to the connection that takes the answer.
-            let mut by = ctx.clone();
+            // A token goes out with the workspace's own sign-in, addressed to the person's account (S14-review M5).
             if let Some(t) = &token {
                 k.mint_into(tx, ctx, &mut c, t).await.map_err(|e| crate::pack::about("call", e))?;
-                by.user = t.for_user;
             }
             // What the service answers may echo the token: what later effects see never holds it.
-            return k.call_connection(&by, None, &c).await.map(|v| crate::action_token::masked_value(&v)).map_err(|e| crate::pack::about("call", e));
+            return k.call_connection(ctx, None, &c).await.map(|v| crate::action_token::masked_value(&v)).map_err(|e| crate::pack::about("call", e));
         }
         AutomationAction::AppendLine { table, values } => {
             let id = record.ok_or_else(|| Error::invalid("append_line needs a record"))?;

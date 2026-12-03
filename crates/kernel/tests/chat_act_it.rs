@@ -102,6 +102,7 @@ async fn chat_service() -> (u16, Sent) {
             tokio::spawn(async move {
                 let (mut buf, mut chunk) = (Vec::new(), [0u8; 8192]);
                 let mut path = String::new();
+                let mut head_auth = String::new();
                 let length = loop {
                     let n = socket.read(&mut chunk).await.unwrap_or(0);
                     if n == 0 {
@@ -111,6 +112,7 @@ async fn chat_service() -> (u16, Sent) {
                     if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                         let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
                         path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                        head_auth = head.lines().find_map(|l| l.strip_prefix("authorization:")).unwrap_or_default().trim().to_string();
                         buf.drain(..end + 4);
                         break head.lines().find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
                     }
@@ -132,7 +134,12 @@ async fn chat_service() -> (u16, Sent) {
                     let _ = socket.write_all(reply.as_bytes()).await;
                     return;
                 }
-                kept.lock().unwrap().push(serde_json::from_slice(&buf).unwrap_or(Value::Null));
+                let mut got = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+                let auth = head_auth.clone();
+                if let Some(o) = got.as_object_mut() {
+                    o.insert("_auth".into(), json!(auth));
+                }
+                kept.lock().unwrap().push(got);
                 let status = if FAIL_NEXT.swap(false, std::sync::atomic::Ordering::SeqCst) { "503 Busy" } else { "200 OK" };
                 let reply = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", buf.len());
                 let _ = socket.write_all(reply.as_bytes()).await;
@@ -284,7 +291,8 @@ async fn scenario() {
     // Each person's own sign-in to this same connection is what says who answered (S14-review M2).
     let provider = json!({"authorize_url": "https://slack.test/oauth/authorize", "token_url": format!("{base}/token"), "client_id": "ferrum",
         "client_secret": "client", "account_at": "/authed_user/id"});
-    let person_auth = json!({"type": "oauth", "owner": "person", "provider": provider});
+    // Sent with the workspace's own sign-in; members' sign-ins say which account is theirs and nothing more (M5).
+    let person_auth = json!({"type": "oauth", "owner": "workspace", "provider": provider});
     let post = json!({"post": {"method": "POST", "path": "/post", "body": "{\"to\": {{ inputs.account | json }}, \"value\": {{ inputs.token | json }}}"}});
     let save_as = |name: &str, auth: Value, inbound: Value| {
         let (k, admin) = (k.clone(), admin.clone());
@@ -326,7 +334,26 @@ async fn scenario() {
     );
     let chat = save("slack_answers", json!({"verify": verify, "json_in": "payload", "act": act("slack_answers")})).await.expect("the answers' connection");
     let elsewhere = save("other_answers", json!({"verify": verify, "json_in": "payload", "act": act("other_answers")})).await.expect("another one");
-    // Ann and Bob connect their own accounts to it, each at their own sign-in.
+    // The workspace's own sign-in, by an administrator; then Ann and Bob link their own accounts, each themselves. A
+    // member's link keeps their account's id, never a token of theirs: the vault holds no more after them than before.
+    let vault_rows = || {
+        let k = k.clone();
+        async move {
+            let mut tx = k.db.system_tx().await.unwrap();
+            sqlx::query("select set_config('ferrum.vault', 'on', true)").execute(&mut *tx).await.unwrap();
+            let n: i64 = sqlx::query_scalar("select count(*) from vault.secret where scope = $1").bind(tenant).fetch_one(&mut *tx).await.unwrap();
+            tx.rollback().await.unwrap();
+            n
+        }
+    };
+    for (who, code) in [(admin.user, "bot")] {
+        let session = Uuid::now_v7();
+        let url = k.connect_start(&admin, chat, session).await.unwrap();
+        let state = reqwest::Url::parse(&url).unwrap().query_pairs().find(|(n, _)| n == "state").map(|(_, v)| v.into_owned()).unwrap();
+        k.connect_finish(&admin, session, &state, Some(code), None).await.expect("the workspace's sign-in");
+        let _ = who;
+    }
+    let kept_before = vault_rows().await;
     for (who, code) in [(ann, "ann"), (bob, "bob")] {
         let me = k.load_ctx(tenant, who, None, "it".into()).await.unwrap();
         let session = Uuid::now_v7();
@@ -334,6 +361,7 @@ async fn scenario() {
         let state = reqwest::Url::parse(&url).unwrap().query_pairs().find(|(n, _)| n == "state").map(|(_, v)| v.into_owned()).unwrap();
         k.connect_finish(&me, session, &state, Some(code), None).await.expect("connected");
     }
+    assert_eq!(vault_rows().await, kept_before, "a member's link keeps no provider token of theirs");
     // As a sign-in leaves one, by that person themselves (or, `by`, by someone else).
     let sign_in = |user: Uuid, account: &'static str, by: Uuid| {
         let k = k.clone();
@@ -401,6 +429,7 @@ async fn scenario() {
     assert_eq!(holding(&k, &["action_token"], &carol.to_string()).await, 0);
     let msg = ask(t1, "ask", "ann@acme.test").await.expect("a message to ann");
     assert_eq!(msg["to"], json!("U_ANN"), "sent to her own account");
+    assert_eq!(msg["_auth"], json!("bearer at-bot"), "sent with the workspace's own sign-in, never hers");
     let token = msg["value"].as_str().unwrap().to_string();
     assert!(token.starts_with("fat_") && token.len() == 47);
     let kept_in = ["action_token", "conn_call", "conn_inbound", "job", "outbox", "automation_run", "audit_event"];
@@ -529,6 +558,22 @@ async fn scenario() {
     jobs(&k).await;
     assert_eq!(last_call(&k, chat).await.1.as_deref(), Some("this answer's token is expired, used or unknown"), "used once");
     assert_eq!(confidence(t1).await, json!("At Risk"));
+
+    // ───────────── the connection's secret changed: live tokens and members' links are gone (S14-review M2) ─────────────
+    let stale = ask(t2, "ask", "ann@acme.test").await.expect("a message")["value"].as_str().unwrap().to_string();
+    k.merge_connection_secrets(&admin, chat, &BTreeMap::from([("signing".to_string(), SIGNING.to_string())]), &[]).await.unwrap();
+    let (h, body) = answer(&stale, "U_ANN", "Off Track", "", 60);
+    k.connection_inbound(chat, &h, &none, body.as_bytes()).await.unwrap();
+    jobs(&k).await;
+    assert_eq!(last_call(&k, chat).await.1.as_deref(), Some("this answer's token is expired, used or unknown"), "a token sent before the change is dead");
+    assert!(ask(t2, "ask", "bob@acme.test").await.is_none(), "bob's link went with the change: nothing is sent to him until he connects again");
+    for (who, code) in [(ann, "ann"), (bob, "bob")] {
+        let me = k.load_ctx(tenant, who, None, "it".into()).await.unwrap();
+        let session = Uuid::now_v7();
+        let url = k.connect_start(&me, chat, session).await.unwrap();
+        let state = reqwest::Url::parse(&url).unwrap().query_pairs().find(|(n, _)| n == "state").map(|(_, v)| v.into_owned()).unwrap();
+        k.connect_finish(&me, session, &state, Some(code), None).await.expect("connected again");
+    }
 
     // ───────────── expired ─────────────
     let late = ask(t2, "ask", "ann@acme.test").await.expect("a message")["value"].as_str().unwrap().to_string();

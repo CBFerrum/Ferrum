@@ -2298,11 +2298,13 @@ Decided 3 December 2026 (S14-2, `gapclose/design/S14-S15-S16.md` A2.2; the indep
 * **What a token is**: one person's single-use grant to run one capability that changes something, on one record (its
   fixed `input.id`), the answer giving only the inputs left open (never an id). Only its SHA-256 is kept; at most 30 days.
 * **Only the platform makes one, as it sends that message to that person**: the `token` of an automation's `call` to a
-  connection that takes answers, for the person `for` names, sent as them to their own account on that same connection.
-  A connection that takes answers uses only accounts people connected to it themselves (`auth: oauth, owner: person`,
-  `act.accounts` naming itself, `conn_token.connected_by` the person); `accounts` naming another connection is refused
-  when it is saved, when a token is made and when an answer comes. A call sent again makes a new token and kills the one
-  before it (one live token per call).
+  connection that takes answers, for the person `for` names, sent with the workspace's own sign-in (`auth: oauth, owner:
+  workspace`) to that person's account. A connection that takes answers uses only accounts people linked to it themselves
+  (`act.accounts` naming itself, `conn_token.connected_by` the person); a link keeps the account's id, never the member's
+  provider tokens. `accounts` naming another connection is refused when it is saved, when a token is made and when an
+  answer comes. One live token per call, by a unique index; the call key comes from the run and step.
+* **A connection moved is a connection reset**: changing its hosts or address, verification, secrets or provider uses up
+  every live token and removes members' links in the same transaction.
   Nothing makes one on request or for another person (the design's `action_token` effect and `issue_action_token` for
   apps are not offered). It is bound to that connection and that account.
 * **Narrower than the design**: `for` is required (ITSM's "Take it" in a shared channel mints one per person instead),
@@ -2314,8 +2316,7 @@ Decided 3 December 2026 (S14-2, `gapclose/design/S14-S15-S16.md` A2.2; the indep
   the use back.
 * **Kept nowhere**: the inbound call is stored with the digest in the token's place and every other token-shaped text
   masked; a queued call's job keeps the request, not the token; logs, captures and what a call gives back mask it.
-* **The residual, plainly**: an administrator can change the connection that takes answers (where it sends, the secret
-  answers are signed with) and so can answer as any member who connected their own account to it. Every such answer's
-  audit line names the connection, and the change to the connection is on the administration trail. Nothing else
-  answers as a member.
+* **The residual, plainly**: an administrator who changes the connection AND then gets a member to link their account
+  again can answer as that member. The change is on the administration trail; every answer's audit line names the
+  connection. Admins link no account of their own to such a connection (connecting it is the workspace's sign-in).
 * `ferrum.approval.decide` (the design's) is not built here: nothing waiting on S14 needs it.

@@ -37,6 +37,9 @@ pub(crate) struct TokenRequest {
     pub for_user: Uuid,
     /// 1 to [`MAX_DAYS`].
     pub days: i64,
+    /// The call it goes out with, from the automation's run and step (never an expression its author wrote): one live
+    /// token per call, by constraint.
+    pub call_key: String,
 }
 
 /// What a claimed token says to run.
@@ -162,16 +165,15 @@ impl Kernel {
         let [account] = accounts.as_slice() else {
             return Err(Error::invalid(format!("call: the person has not connected their own account to {}", conn.name)));
         };
-        // One live token per call (S14-review L-c): a retry's new token takes the place of the one before it.
-        if let Some(key) = &c.key {
-            sqlx::query("update action_token set used_at = now() where tenant_id = $1 and conn_id = $2 and call_key = $3 and used_at is null")
-                .bind(ctx.tenant)
-                .bind(conn.id)
-                .bind(key)
-                .execute(&mut **tx)
-                .await?;
-        }
-        let token = self.issue_action_token(tx, ctx, req, conn.id, account, c.key.as_deref()).await?;
+        // One live token per call (S14-review L-c, a unique index holds it): a retry's new token takes the place of the
+        // one before it.
+        sqlx::query("update action_token set used_at = now() where tenant_id = $1 and conn_id = $2 and call_key = $3 and used_at is null")
+            .bind(ctx.tenant)
+            .bind(conn.id)
+            .bind(&req.call_key)
+            .execute(&mut **tx)
+            .await?;
+        let token = self.issue_action_token(tx, ctx, req, conn.id, account, Some(&req.call_key)).await?;
         if !c.inputs.is_object() {
             c.inputs = Value::Object(Map::new());
         }

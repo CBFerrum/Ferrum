@@ -1284,10 +1284,28 @@ fn rescheme(headers: &mut [(String, String)], scheme: Option<&str>) {
 /// person is known only from an account they connected to this same connection themselves, so `accounts` names this
 /// connection and its auth is each person's own. Asked when it is saved, when a token is made and when an answer comes.
 pub(crate) fn answers_problem(name: &str, desc: &Description, act: &inbound::Act) -> Option<String> {
-    let own = matches!(&desc.auth, Auth::Oauth { owner: oauth::Owner::Person, .. });
+    // Sent with the workspace's own sign-in; members' sign-ins only say which account is theirs (S14-review M5).
+    let own = matches!(&desc.auth, Auth::Oauth { owner: oauth::Owner::Workspace, .. });
     (act.accounts != name || !own).then(|| {
-        "inbound.act takes answers only from accounts people connected to this same connection themselves: accounts names this connection, whose auth is each person's own (oauth, owner: person)".into()
+        "inbound.act takes answers only from accounts people connected to this same connection themselves: accounts names this connection, which sends with the workspace's own sign-in (oauth, owner: workspace)".into()
     })
+}
+
+/// Every live action token of connection `conn` used up and its members' account links removed, in `tx` (S14-review
+/// M2): asked when a connection that takes answers changes where it sends, how answers are verified, its secrets or its
+/// provider. Members connect again; the workspace's own sign-in stays.
+pub(crate) async fn reset_answers(tx: &mut Tx, tenant: Uuid, conn: Uuid) -> Result<()> {
+    sqlx::query("update action_token set used_at = now() where tenant_id = $1 and conn_id = $2 and used_at is null")
+        .bind(tenant)
+        .bind(conn)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("delete from conn_token where tenant_id = $1 and conn_id = $2 and user_id <> '00000000-0000-0000-0000-000000000000'::uuid")
+        .bind(tenant)
+        .bind(conn)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 /// `v` with each of `mask` (secret values, tokens) written as dots, wherever it appears.
@@ -2598,6 +2616,16 @@ impl Kernel {
             other => other?,
         };
         self.after_save(&mut tx, ctx.tenant, id, &input.description).await?;
+        // A connection that takes answers, moved (its hosts, address, verification, signing secret or provider): what
+        // was sent and linked before is no one's now (S14-review M2).
+        let new_desc = serde_json::to_value(&input.description).map_err(Error::internal)?;
+        if let Some((_, was)) = &before {
+            let moved = ["base", "allowed_hosts", "auth", "inbound"].iter().any(|k| was.get(*k) != new_desc.get(*k)) || input.secrets.is_some();
+            let answers = was.pointer("/inbound/act").is_some() || input.description.inbound_more.act.is_some();
+            if answers && moved {
+                reset_answers(&mut tx, ctx.tenant, id).await?;
+            }
+        }
         // Each operation that changed, by a digest of what it is now (none: removed): secrets kept for unchanged hosts
         // stay, so what is sent with them is on the record.
         let old = before.map(|(_, d)| d["operations"].clone()).unwrap_or_default();
@@ -2655,6 +2683,10 @@ impl Kernel {
         }
         let description: Value =
             sqlx::query_scalar("select description from conn where tenant_id = $1 and id = $2").bind(ctx.tenant).bind(id).fetch_one(&mut *tx).await?;
+        // A connection that takes answers with a secret changed: what was sent and linked before is no one's now.
+        if description.pointer("/inbound/act").is_some() && (!set.is_empty() || !remove.is_empty()) {
+            reset_answers(&mut tx, ctx.tenant, id).await?;
+        }
         audit::record_admin(&mut tx, ctx, "Connection", id, "secrets", None, json!({"set": set.keys().collect::<Vec<_>>(), "removed": remove})).await?;
         tx.commit().await?;
         // A session signs in again with its secrets changed.
@@ -2965,8 +2997,6 @@ impl JobHandler for Queued {
             let mut tx = k.db.tenant_tx(ctx.tenant).await?;
             k.mint_into(&mut tx, &ctx, &mut c, &t).await?;
             tx.commit().await?;
-            // Sent as the person it is for, with their own sign-in to the connection.
-            ctx.user = t.for_user;
         }
         // A "later" with the service's own Retry-After comes back when it said, capped.
         let result = k.call_waiting(&ctx, None, &c, None, &[]).await?;

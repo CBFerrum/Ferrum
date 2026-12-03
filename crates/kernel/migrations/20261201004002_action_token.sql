@@ -14,8 +14,8 @@ create table action_token (
   expires_at timestamptz not null,
   used_at timestamptz,
   created_by uuid,
-  -- The call that sent it: a retry's new token takes this one's place (one live token per call).
-  call_key text,
+  -- The call that sent it, by the automation's run and step: a retry's new token takes this one's place.
+  call_key text not null,
   created_at timestamptz not null default now(),
   primary key (tenant_id, id),
   foreign key (tenant_id, for_user) references app_user (tenant_id, id) on delete cascade,
@@ -23,7 +23,9 @@ create table action_token (
 );
 create index action_token_expiry on action_token (expires_at);
 create index action_token_for on action_token (tenant_id, for_user);
-create index action_token_conn on action_token (tenant_id, conn_id, call_key);
+create index action_token_conn on action_token (tenant_id, conn_id);
+-- One live token per call: a call sent again makes a new one only by using up the one before it.
+create unique index action_token_one_live on action_token (tenant_id, conn_id, call_key) where used_at is null;
 alter table action_token enable row level security;
 alter table action_token force row level security;
 create policy tenant_isolation on action_token using (tenant_id = (select ferrum_tenant()) or (select ferrum_is_system()))
