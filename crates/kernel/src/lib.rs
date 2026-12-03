@@ -45,6 +45,7 @@ pub mod files;
 pub mod gate;
 pub mod guard;
 pub mod helper;
+pub mod history;
 pub mod hooks;
 pub mod identity;
 pub mod jobs;
@@ -659,6 +660,7 @@ impl Kernel {
         // Once a day (S9-1, decided): what declared reporting lines say and the applied links do not, asked as pending
         // changes; never applied, never at boot (a restore runs it at its end).
         step("ending shares", self.end_shares().await);
+        step("turning on history", self.turn_on_histories().await);
         if chrono::Timelike::hour(&chrono::Utc::now()) == 2 {
             step("asking for reporting-line changes", self.repair_reporting_lines().await);
         }

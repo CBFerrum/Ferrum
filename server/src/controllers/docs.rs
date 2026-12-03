@@ -66,6 +66,8 @@ impl ListParams {
 #[derive(Debug, Default, Deserialize)]
 pub struct ReadParams {
     pub titles: Option<bool>,
+    /// The record as it was at this moment (an RFC 3339 instant, or a date: the end of that day), S9-3.
+    pub as_of: Option<String>,
 }
 
 pub fn body_doc(v: Value) -> Result<Doc, ApiError> {
@@ -130,6 +132,10 @@ async fn create(
 async fn read(Auth(ctx): Auth, State(app): State<AppContext>, Path((entity, id)): Path<(String, Uuid)>, Query(p): Query<ReadParams>) -> ApiResult<Response> {
     let st = app_state(&app)?;
     let titles = p.titles.unwrap_or(true) || ctx.schema.entity(&entity).is_some_and(|e| e.headed_by_link());
+    if let Some(as_of) = p.as_of.as_deref() {
+        let at = ferrum_kernel::history::moment(&ctx, as_of)?;
+        return Ok(doc_response(st.kernel.get_as_of(&ctx, &entity, id, at).await?, StatusCode::OK));
+    }
     Ok(doc_response(st.kernel.read_record(&ctx, &entity, id, titles).await?, StatusCode::OK))
 }
 

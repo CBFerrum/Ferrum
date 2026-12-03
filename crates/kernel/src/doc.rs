@@ -1451,7 +1451,14 @@ impl Kernel {
             let f = ent.field(&k).ok_or_else(|| Error::Internal(format!("set_values: unknown field {k}")))?;
             normalized.insert(k.clone(), normalize(f, &v).map_err(|m| Error::Internal(format!("set_values {k}: {m}")))?);
         }
+        // An engine's write on a `history` entity is on its trail too (S9 R20).
+        let old = if ent.def.history { self.load_marked(tx, ctx, &ent, id, false).await? } else { None };
         store::set_values(tx, &ent, ctx.tenant, id, &normalized).await?;
+        if let Some(old) = old
+            && let Some(new) = self.load_marked(tx, ctx, &ent, id, false).await?
+        {
+            self.record_derived(ctx, tx, &ent, id, &old, &new).await?;
+        }
         self.follow_targets(ctx, tx, &ent, id).await
     }
 

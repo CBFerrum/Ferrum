@@ -567,6 +567,14 @@ fn s9_capabilities(version: &str) -> Vec<Capability> {
             "The records shared with the caller that they still open, newest 200",
         ),
         cap(
+            "record.as_of",
+            "Read a record as it was at a moment",
+            Effect::Query,
+            vec![("entity", json!({"type": "string"})), ("id", id()), ("as_of", json!({"type": "string"}))],
+            &["entity", "id", "as_of"],
+            "The record as recorded then, masked as the caller reads it now",
+        ),
+        cap(
             "manager.changes",
             "List the reporting-line changes waiting",
             Effect::Query,
@@ -979,6 +987,10 @@ impl Kernel {
             }
             "shares" => self.shares(ctx, &text("entity").unwrap_or_default(), uuid(input.get("id"), "id")?).await,
             "shared_with_me" => self.shared_with_me(ctx, text("entity").as_deref()).await,
+            "record.as_of" => {
+                let at = crate::history::moment(ctx, &text("as_of").unwrap_or_default())?;
+                Ok(Value::Object(self.get_as_of(ctx, &text("entity").unwrap_or_default(), uuid(input.get("id"), "id")?, at).await?))
+            }
             "manager.changes" => Ok(json!({"changes": self.manager_changes(ctx, input.get("state").and_then(Value::as_str)).await?})),
             "manager.set" => {
                 let manager = match input.get("manager") {
