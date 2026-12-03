@@ -68,8 +68,9 @@ fn short_hash(s: &str) -> String {
 }
 
 /// What this file makes of a catalog, beside the catalog itself: a new version syncs every database
-/// once, though no package changed. 2: indexes in lists' default order. 4: owner indexes (S9-1).
-const DDL_VERSION: u32 = 4;
+/// once, though no package changed. 2: indexes in lists' default order. 9: owner indexes (S9-1), first numbered 4 on
+/// this branch; 5 to 8 are other branches' (merged later), and the merge keeps 9.
+const DDL_VERSION: u32 = 9;
 
 /// Constraint/index name that fits Postgres' 63-byte limit and is stable.
 fn obj_name(kind: &str, table: &str, cols: &[&str]) -> String {
