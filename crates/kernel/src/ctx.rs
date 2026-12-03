@@ -468,7 +468,7 @@ impl PermSet {
     /// the zone's limit and everything else as they were.
     pub(crate) fn granting_action(&self, entity: &str, action: &str) -> PermSet {
         let mut set = self.clone();
-        let whole = Grant { owner: false, condition: Vec::new(), ranges: Vec::new(), via: None };
+        let whole = Grant { owner: false, condition: Vec::new(), ranges: Vec::new(), via: None, below: false, shares: false };
         let named = set.entities.entry(entity.to_string()).or_default().actions.entry(action.to_string()).or_default();
         if !named.contains(&whole) {
             named.push(whole);
