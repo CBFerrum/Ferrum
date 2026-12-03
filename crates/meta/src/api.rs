@@ -251,7 +251,10 @@ fn effects_decide(all: &Loaded, e: &EntityDef, effects: &[Value], depth: u8) -> 
                 let inner = fx.get("effects").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
                 effects_decide(all, over, inner, depth + 1)
             }
-            _ => false,
+            // What A3 classes transactional or external (agents.rs `effects_classes`): nothing decided.
+            "notify" | "generate" | "email" | "message" | "call" | "link" | "report_documents" => false,
+            // An effect type A3 does not know is unclassified there, so deciding here (review M1: fail closed).
+            _ => true,
         }
     })
 }

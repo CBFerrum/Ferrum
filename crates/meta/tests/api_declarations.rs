@@ -409,6 +409,12 @@ fn audience_on_an_operation_a3_classes_decides_is_refused() {
     let e = with(&[(adds, &takes)], &flow("[Store Visitor]")).map(|_| ()).unwrap_err();
     assert!(e.contains("decides") && e.contains("add_item"), "{e}");
     with(&[(adds, &takes)], &flow("[]")).expect("a transition naming no role decides nothing");
+    // Re-read M1: an effect type A3 does not know counts as deciding (fail closed); one it classes otherwise does not.
+    let unknown = format!("{adds}      effects: [{{type: teleport, values: {{qty: \"1\"}}}}]\n");
+    let e = with(&[(adds, &unknown)], "").map(|_| ());
+    assert!(e.as_ref().is_err_and(|e| e.contains("decides") && e.contains("add_item")), "an unknown effect type faced customers: {e:?}");
+    let notify = format!("{adds}      effects: [{{type: notify, to: \"'a@b.test'\", subject: \"'x'\"}}]\n");
+    with(&[(adds, &notify)], "").expect("an effect A3 classes transactional faces customers");
 }
 
 #[test]
