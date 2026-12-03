@@ -526,3 +526,20 @@ fn an_agents_queued_job_runs_as_the_agent_and_waits_or_ends_with_it() {
         assert!(status == "failed" && error.contains("revoked"), "a revoked agent's job ends: {status} {error}");
     });
 }
+
+#[test]
+fn nothing_reaches_outside_while_an_agents_call_runs() {
+    run(async {
+        let (kit, ws, clerk) = workspace("outward").await;
+        let k = &kit.k;
+        let (admin, agent) = sender(kit, &ws, &clerk).await;
+        let outside = [Class::Transactional, Class::External];
+        refused(agent_run(agent, &outside, false, k.outward(ws.tenant)).await, "agent outside", "queued and sent after the change commits");
+        agent_run(agent, &outside, true, k.outward(ws.tenant)).await.expect("its queued work reaches outside while its run allows it");
+        refused(agent_run(agent, &[Class::Transactional], true, k.outward(ws.tenant)).await, "forbidden", "no longer allow external");
+        k.set_agent_state(&admin, agent, "pause").await.expect("paused");
+        let waits = agent_run(agent, &outside, true, k.outward(ws.tenant)).await;
+        assert!(matches!(&waits, Err(ferrum_kernel::Error::Wait(why, _)) if why.contains("paused")), "a paused agent's queued work waits: {waits:?}");
+        k.outward(ws.tenant).await.expect("a person's work reaches outside as before");
+    });
+}
