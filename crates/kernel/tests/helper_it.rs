@@ -32,7 +32,8 @@ fn work(input: &[u8], args: &Value) -> Result<Vec<u8>, String> {
         }
         Some("flood") => Ok(vec![b'x'; 1 << 20]),
         Some("panic") => panic!("a parser's bug"),
-        // Where it runs: its working directory, whether that was empty and private, and how many variables it was given.
+        // Where it runs: its working directory, whether that was empty and private, and how many variables it was given
+        // (macOS's CoreFoundation sets its own text encoding in the process as it starts: not given).
         Some("where") => {
             let dir = std::env::current_dir().map_err(|e| e.to_string())?;
             let empty = std::fs::read_dir(&dir).map_err(|e| e.to_string())?.next().is_none();
@@ -40,7 +41,10 @@ fn work(input: &[u8], args: &Value) -> Result<Vec<u8>, String> {
             let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&dir).map_err(|e| e.to_string())?.permissions()) & 0o777;
             #[cfg(not(unix))]
             let mode = 0o700;
-            Ok(serde_json::to_vec(&json!({"dir": dir, "empty": empty, "mode": mode, "vars": std::env::vars_os().count()})).unwrap())
+            Ok(serde_json::to_vec(
+                &json!({"dir": dir, "empty": empty, "mode": mode, "vars": std::env::vars_os().filter(|(k, _)| k != "__CF_USER_TEXT_ENCODING").count()}),
+            )
+            .unwrap())
         }
         // Starts a process of its own (marked by its argument), then outlives its wall time.
         Some("fork") => {

@@ -519,6 +519,12 @@ async fn scenario() {
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    assert!(k.dispatch_outbox_once().await.unwrap() >= 1, "a_copy_of_a_sent_event_is_delivered_at_once");
+    // Due at once: the next rounds take it, though other workspaces' events left from earlier may come first.
+    for _ in 0..10 {
+        if tally.times(copy) > 0 {
+            break;
+        }
+        k.dispatch_outbox_once().await.unwrap();
+    }
     assert_eq!(tally.times(copy), 1, "a_copy_of_a_sent_event_is_delivered_at_once");
 }

@@ -177,8 +177,8 @@ fn a_request_reaches_what_a_person_left() {
 /// approval's receipt keeps it.
 const TILLS: &str = "package: tills\nversion: 0.1.0\ndepends: [core]\npersonal_data:\n  - {entity: Till, match: email, erase: [holder, pin]}\n\
 roles:\n  - name: Manager\n    permissions:\n      - {entity: Till, read: true, write: true, create: true}\n";
-const TILL: &str = "- name: Till\n  label: Till\n  kind: master\n  fields:\n    - {name: holder, type: data}\n    - {name: email, type: email}\n    - {name: pin, type: secret}\n\
-  actions:\n    - {name: approve, label: Approve, permission: write, contract: {completion: The till is approved}}\n";
+const TILL: &str = "name: Till\nlabel: Till\nkind: master\nfields:\n  - {name: holder, type: data}\n  - {name: email, type: email}\n  - {name: pin, type: secret}\n\
+  actions:\n  - {name: approve, label: Approve, permission: write, contract: {completion: The till is approved}}\n";
 
 struct Tills;
 
