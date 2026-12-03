@@ -7,6 +7,14 @@ onto identity fields, and the lead's pin removes their rows.
 
 | package | role | entity | via |
 |---|---|---|---|
+| education | Family | Fees | `student.guardians.email` |
+| education | Family | ProgramEnrollment | `student.guardians.email` |
+| education | Family | ReportCard | `student.guardians.email` |
+| education | Family | Student | `guardians.email` |
+| education | Family | StudentAttendance | `student.guardians.email` |
+| healthcare | Patient Portal | Appointment | `patient.email` |
+| healthcare | Patient Portal | Patient | `email` |
+| healthcare | Patient Portal | PatientConsent | `patient.email` |
 | itsm | IT Self Service | CatalogRequest | `caller_email` |
 | itsm | IT Self Service | Incident | `caller_email` |
 | itsm | IT Self Service | ItNote | `incident.caller_email` |
