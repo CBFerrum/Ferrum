@@ -209,17 +209,28 @@ async fn scenario() {
     assert!(!dir.exists(), "removed when the run ended");
 
     // ── a_helper_past_its_wall_time_is_killed_with_what_it_started ──
-    let marker = format!("58.{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos());
-    invalid(k.run_helper("tool.work", &json!({"do": "fork", "marker": marker}), b"x", Limits { wall_secs: 2, ..limits() }).await, "took longer", "fork");
-    let running = || {
+    let marker = |n: u32| format!("{n}.{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos());
+    let running = |marker: &str| {
         let ps = std::process::Command::new("ps").args(["-axo", "command="]).output().unwrap();
+        assert!(ps.status.success() && !ps.stdout.is_empty(), "ps answers: {ps:?}");
         String::from_utf8_lossy(&ps.stdout).lines().any(|l| l.contains(&format!("sleep {marker}")))
     };
-    let waited = Instant::now();
-    while running() && waited.elapsed() < Duration::from_secs(5) {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(!running(), "the process it started went with its group");
+    let gone = |marker: String| async move {
+        let waited = Instant::now();
+        while running(&marker) && waited.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        !running(&marker)
+    };
+    let timed = marker(58);
+    invalid(k.run_helper("tool.work", &json!({"do": "fork", "marker": timed}), b"x", Limits { wall_secs: 2, ..limits() }).await, "took longer", "fork");
+    assert!(gone(timed).await, "the process it started went with its group");
+
+    // ── a_helper_its_caller_stops_waiting_for_is_killed_with_what_it_started (S7 re-read F2) ──
+    let dropped = marker(57);
+    let call = k.run_helper("tool.work", &json!({"do": "fork", "marker": dropped}), b"x", Limits { wall_secs: 60, ..limits() });
+    assert!(tokio::time::timeout(Duration::from_secs(2), call).await.is_err(), "the caller stopped waiting");
+    assert!(gone(dropped).await, "what it started went with it when the call was dropped");
 
     // ── read_file_to_streams_and_refuses_what_ctx_cannot_download ──
     let data: Vec<u8> = (0..(9u32 << 20)).map(|i| (i % 253) as u8).collect();

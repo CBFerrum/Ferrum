@@ -3,7 +3,8 @@
 //! ([`SANDBOX_FILE`]). Without one, every helper is refused: the platform does not sandbox by itself.
 //!
 //! What the platform itself enforces: a fixed argv, an empty environment, stdin/stdout/stderr only, a private empty
-//! working directory removed afterwards, its own process group killed whole at the wall time or the output cap,
+//! working directory removed afterwards, its own process group killed whole at the wall time, the output cap, the end
+//! or when the caller stops waiting,
 //! limits on CPU time, file size (0), open files and core dumps, memory on Linux, no-new-privs on Linux, and at most
 //! `FERRUM_HELPERS` at once per replica. What it does not: the helper runs as the server's user, with the network, and can
 //! read whatever that user can (the server's files, `/proc/<server>/environ`). Only the sandbox closes those.
@@ -40,19 +41,43 @@ pub const NOT_CONFIGURED: &str = "file helpers are not configured on this instal
 /// directory and `{program}` for the server's program; the helper's own command is appended. None when there is no
 /// file; refused when the file can be written by anyone but its owner (whoever writes it runs a program).
 pub fn sandbox_from(path: &str) -> std::result::Result<Option<Vec<String>>, String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    // One open, never through a symlink; owner and mode are the open file's, and what is read is read from it.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NOFOLLOW);
+    let mut file = match open.open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{path}: {e}")),
+        Err(e) => return Err(format!("{path}: {e} (a plain file, not a symlink: mount it by subPath)")),
     };
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?.permissions().mode();
-        if mode & 0o022 != 0 {
-            return Err(format!("{path} may be written by others than its owner (mode {:o}): file helpers would run what they write", mode & 0o777));
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid cannot fail.
+        let me = unsafe { libc::geteuid() };
+        let trusted = |m: &std::fs::Metadata| (m.uid() == 0 || m.uid() == me) && m.mode() & 0o022 == 0;
+        let meta = file.metadata().map_err(|e| format!("{path}: {e}"))?;
+        if !meta.is_file() || !trusted(&meta) {
+            return Err(format!(
+                "{path} must be a file owned by root or the server's user that no one else may write (owner {}, mode {:o}): file helpers would run what others write",
+                meta.uid(),
+                meta.mode() & 0o777
+            ));
+        }
+        let parent = std::path::Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+        let dir = std::fs::metadata(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        if !trusted(&dir) {
+            return Err(format!(
+                "{} must be owned by root or the server's user and writable by no one else (owner {}, mode {:o}): whoever may write it may replace {path}",
+                parent.display(),
+                dir.uid(),
+                dir.mode() & 0o777
+            ));
         }
     }
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut file, &mut text).map_err(|e| format!("{path}: {e}"))?;
     let line = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#'));
     Ok(line.map(|l| l.split_whitespace().map(str::to_string).collect()))
 }
@@ -130,8 +155,10 @@ impl Kernel {
         cmd.process_group(0);
         confine(&mut cmd, limits);
         let mut child = cmd.spawn().map_err(|e| Error::Unavailable(format!("a helper could not start: {e}")))?;
-        // Its own group, led by the child: killed whole while the child is not yet reaped, so the id is still its.
-        let group = child.id();
+        // Its own group, led by the child: killed whole however this ends, returned or dropped (a caller that stops
+        // waiting), before the child is reaped, so the id is still its; declared after `child`, so dropped first, and
+        // before the slot and the working directory go.
+        let mut group = Group(child.id());
         let mut stdin = child.stdin.take().ok_or_else(|| Error::internal("a helper's stdin"))?;
         let mut stdout = child.stdout.take().ok_or_else(|| Error::internal("a helper's stdout"))?;
         let mut stderr = child.stderr.take().ok_or_else(|| Error::internal("a helper's stderr"))?;
@@ -152,8 +179,8 @@ impl Kernel {
             }
             let mut said = Vec::new();
             (&mut stderr).take(MAX_STDERR).read_to_end(&mut said).await.map_err(Error::internal)?;
-            // Whatever it started is gone with it.
-            kill_group(group);
+            // Whatever it started is gone with it, before the leader is reaped.
+            group.kill();
             let status = child.wait().await.map_err(Error::internal)?;
             Ok::<_, Error>(Some((out, said, status)))
         };
@@ -161,18 +188,9 @@ impl Kernel {
         feed.abort();
         let (out, said, status) = match ran {
             Ok(Ok(Some(r))) => r,
-            Ok(Ok(None)) => {
-                kill_group(group);
-                return Err(Error::invalid(format!("{name} gave more than {cap} bytes for this file")));
-            }
-            Ok(Err(e)) => {
-                kill_group(group);
-                return Err(e);
-            }
-            Err(_) => {
-                kill_group(group);
-                return Err(Error::invalid(format!("{name} took longer than {}s on this file", limits.wall_secs)));
-            }
+            Ok(Ok(None)) => return Err(Error::invalid(format!("{name} gave more than {cap} bytes for this file"))),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(Error::invalid(format!("{name} took longer than {}s on this file", limits.wall_secs))),
         };
         match status.code() {
             Some(0) => Ok(out),
@@ -205,17 +223,28 @@ impl Drop for WorkDir {
     }
 }
 
-/// SIGKILL to the helper's whole process group (`kill_on_drop` alone reaches only the direct child).
-fn kill_group(group: Option<u32>) {
-    #[cfg(unix)]
-    if let Some(pid) = group.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1) {
-        // SAFETY: a plain syscall; the group is the child's own (process_group(0)), and the child is not yet reaped.
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
+/// A helper's process group (`kill_on_drop` alone reaches only the direct child): SIGKILL to all of it once, when
+/// asked or when dropped.
+struct Group(Option<u32>);
+
+impl Group {
+    fn kill(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0.take().and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1) {
+            // SAFETY: a plain syscall; the group is the child's own (process_group(0)), and the child is not yet reaped.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
         }
+        #[cfg(not(unix))]
+        self.0.take();
     }
-    #[cfg(not(unix))]
-    let _ = group;
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.kill();
+    }
 }
 
 #[cfg(unix)]
@@ -254,7 +283,11 @@ mod tests {
 
     #[test]
     fn the_sandbox_file_is_read_only_from_its_owner() {
-        let path = std::env::temp_dir().join(format!("ferrum-sandbox-{}", uuid::Uuid::now_v7()));
+        // A directory of the test's own, writable by no one else (a shared /tmp is writable by everyone).
+        let dir = std::env::temp_dir().join(format!("ferrum-sandbox-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("helper-sandbox");
         let p = path.to_str().unwrap();
         assert_eq!(super::sandbox_from(p), Ok(None), "no file: no sandbox");
         std::fs::write(&path, "# the operator's\n\n  bwrap --unshare-all  --chdir {dir}\nignored\n").unwrap();
@@ -262,6 +295,12 @@ mod tests {
         assert_eq!(super::sandbox_from(p), Ok(Some(vec!["bwrap".into(), "--unshare-all".into(), "--chdir".into(), "{dir}".into()])));
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
         assert!(super::sandbox_from(p).is_err(), "writable by its group: whoever writes it runs a program");
-        let _ = std::fs::remove_file(&path);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(super::sandbox_from(link.to_str().unwrap()).is_err(), "never through a symlink");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(super::sandbox_from(p).is_err(), "in a directory others may write");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
