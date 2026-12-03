@@ -41,6 +41,14 @@ fn each_needs_a_confirmation_of_that_change() {
         assert_eq!(app("other")["depends_on"], json!(["shop"]), "{overview}");
         assert!(overview["integrations"][0]["keys"].as_array().is_some_and(|k| k.len() == 1), "{overview}");
         assert!(overview["keys"].as_array().unwrap().iter().all(|k| k.get("secret_hash").is_none()), "a key is kept only as its digest");
+        // Guard: widening a publishable key's calls a minute is confirmed like an added origin (review L13); narrowing is not.
+        let (status, made) = w.confirmed(Method::POST, "/api/admin/publishable-keys", json!({"name": "Store", "origins": ["https://shop.example"]})).await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        let at = format!("/api/admin/publishable-keys/{}", made["id"].as_str().unwrap());
+        let (status, _, body) = w.call(Method::PATCH, &at, Cred::Cookie(&w.cookie), &[], Some(json!({"per_minute": 3000}))).await;
+        assert_eq!((status, body["error"].as_str()), (StatusCode::FORBIDDEN, Some("step_up")), "more calls a minute unconfirmed: {body}");
+        let (status, _, body) = w.call(Method::PATCH, &at, Cred::Cookie(&w.cookie), &[], Some(json!({"per_minute": 60}))).await;
+        assert_eq!(status, StatusCode::OK, "fewer need no confirmation: {body}");
     });
 }
 

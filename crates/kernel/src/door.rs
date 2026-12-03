@@ -172,7 +172,8 @@ impl Kernel {
             self,
             ctx,
             &format!("Make the publishable key {name}"),
-            &format!("publishable_key:new:{name}:{}", serde_json::json!([origins, redirects])),
+            // The whole key confirmed (review L13): its apps, calls a minute and trusted networks with its addresses.
+            &format!("publishable_key:new:{name}:{}", serde_json::json!([origins, redirects, apps, per_minute, networks])),
         )
         .await?;
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
@@ -232,13 +233,24 @@ impl Kernel {
         let was = self.publishable_key_row(ctx.tenant, id).await?.ok_or_else(|| Error::NotFound("publishable key".into()))?;
         let live = was.key.starts_with("pk_live_");
         let (origins, redirects, apps, networks, per_minute) = self.key_parts(ctx, body, live, Some(&was))?;
-        let widens = origins.iter().any(|o| !was.origins.contains(o)) || redirects.iter().any(|r| !was.redirect_uris.contains(r));
+        // Widening anything it opens is confirmed for that change (review L13): an origin or a return address added, an app
+        // added or the narrowing dropped, more calls a minute, a trusted network added or the list dropped.
+        let more = |now: &Option<Vec<String>>, before: &Option<Vec<String>>| match (now, before) {
+            (None, Some(_)) => true,
+            (Some(n), Some(b)) => n.iter().any(|x| !b.contains(x)),
+            _ => false,
+        };
+        let widens = origins.iter().any(|o| !was.origins.contains(o))
+            || redirects.iter().any(|r| !was.redirect_uris.contains(r))
+            || more(&apps, &was.apps)
+            || per_minute.is_some_and(|n| n > was.per_minute)
+            || more(&networks, &was.trusted_networks);
         if widens {
             crate::controls::confirm_change(
                 self,
                 ctx,
                 &format!("Let the publishable key {} answer more places", was.name),
-                &format!("publishable_key:{id}:{}", json!([origins, redirects])),
+                &format!("publishable_key:{id}:{}", json!([origins, redirects, apps, per_minute, networks])),
             )
             .await?;
         }
@@ -651,7 +663,9 @@ impl Kernel {
     /// fixed words. Every refusal of the operation itself is one 404 (R9).
     pub async fn customer_door(&self, req: DoorRequest) -> Result<DoorAnswer> {
         let net = crate::guard::network(&req.client_ip);
-        crate::api::request_scope(Some(net.clone()), self.door_call(req, net)).await
+        // A cell of its own, even inside another request (review L13): app code calling the door from a staff key's request
+        // must not lend the door that request's mark.
+        crate::api::own_scope(Some(net.clone()), self.door_call(req, net)).await
     }
 
     async fn door_call(&self, req: DoorRequest, net: String) -> Result<DoorAnswer> {

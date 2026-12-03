@@ -110,6 +110,12 @@ pub async fn request_scope<F: Future>(net: Option<String>, f: F) -> F::Output {
     CALL.scope(cell, f).await
 }
 
+/// Runs `f` in a new cell (`net`: its network) whatever cell it is called in: the customer door's, which is a request of
+/// its own even when app code calls it inside another (review L13).
+pub(crate) async fn own_scope<F: Future>(net: Option<String>, f: F) -> F::Output {
+    CALL.scope(Arc::new(Cell { net, call: OnceLock::new() }), f).await
+}
+
 /// Marks the request in hand (the first mark holds): the kernel's context makers only.
 pub(crate) fn mark_call(call: ApiCall) {
     let _ = CALL.try_with(|c| c.call.set(Arc::new(call)));
@@ -600,7 +606,16 @@ impl crate::Kernel {
                 .await?;
         tx.commit().await?;
         let integration = integration.ok_or_else(|| crate::error::Error::NotFound("integration".into()))?;
-        crate::controls::confirm_change(self, ctx, &format!("Make a key for the integration {integration}"), &format!("integration_key:{id}:{name}")).await?;
+        crate::controls::confirm_change(
+            self,
+            ctx,
+            &format!("Make a key for the integration {integration}"),
+            &format!(
+                "integration_key:{id}:{name}:{}",
+                serde_json::json!([narrowing.apps, narrowing.operations, narrowing.per_minute, narrowing.per_day, networks])
+            ),
+        )
+        .await?;
         self.create_api_key_with(ctx, id, name, expires_at, networks, narrowing).await
     }
 
