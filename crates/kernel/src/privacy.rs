@@ -575,6 +575,15 @@ async fn erase_account(tx: &mut Tx, ctx: &Ctx, id: Uuid, reason: &str) -> Result
     .bind((!ctx.user.is_nil()).then_some(ctx.user))
     .execute(&mut **tx)
     .await?;
+    // Their agents' requests: those waiting cancelled, and what each kept of its input emptied (A2-A3 F9, AG-7).
+    sqlx::query(
+        "update agent_request set input = '{}', input_gone = true, status = case when status = 'pending' then 'cancelled' else status end, \
+         ended_at = coalesce(ended_at, now()) where tenant_id = $1 and owner_id = $2",
+    )
+    .bind(tenant)
+    .bind(id)
+    .execute(&mut **tx)
+    .await?;
     // Their names, and their keys', go from the audit trail and the activity page too, as a passkey's do (AG-1-2-fix 4).
     let agents: Vec<Uuid> =
         sqlx::query_scalar("select id from agent where tenant_id = $1 and owner_id = $2").bind(tenant).bind(id).fetch_all(&mut **tx).await?;

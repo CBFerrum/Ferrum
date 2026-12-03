@@ -374,6 +374,14 @@ pub async fn agent_run<F: Future>(agent: Uuid, classes: &[ferrum_meta::agents::C
     ferrum_kernel::Trace::in_run(run).scope(work).await
 }
 
+/// Agent `agent`'s call (its context, [`Kernel::agent_ctx`]) of `capability` with `input` under `key`, through the agents'
+/// gate as its request makes it (A2-A3 2.7.5, AG-7): the request marked as the agent's.
+pub async fn agent_call(k: &Kernel, agent: &Ctx, capability: &str, input: Value, key: &str) -> Result<ferrum_kernel::capability::Receipt> {
+    let id = agent.agent.as_ref().map(|a| a.id).unwrap_or_default();
+    let trace = ferrum_kernel::Trace { agent: Arc::new(std::sync::OnceLock::from(id)), ..Default::default() };
+    trace.scope(k.invoke(agent, ferrum_kernel::capability::Invocation::new(capability, input).key(key))).await
+}
+
 async fn sign_in(k: &Kernel, tenant: Uuid, slug: &str, email: &str) -> Ctx {
     let s = k.login(slug, email, PASSWORD).await.unwrap_or_else(|e| panic!("{email} signs in: {}", describe(&e)));
     k.load_ctx(tenant, s.user, Some(s.token_version), "it".into()).await.unwrap_or_else(|e| panic!("{email}'s context: {}", describe(&e)))

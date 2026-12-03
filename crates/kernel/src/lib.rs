@@ -9,6 +9,7 @@ pub mod account;
 pub mod action_link;
 pub mod actions;
 pub mod agent;
+pub mod agent_gate;
 pub mod approvals;
 pub mod apps;
 pub mod audit;
@@ -628,6 +629,7 @@ impl Kernel {
         step("closing expired support access", self.expire_support().await);
         step("removing ended role grants", self.expire_roles().await);
         step("ending what lapsed agents left waiting", self.end_lapsed_agents_waiting().await);
+        step("expiring and emptying agents' requests", self.agent_requests_upkeep().await);
         step("starting backfills", self.start_backfills().await.map(|n| n as u64));
         step("telling administrators of narrowed field groups", self.tell_of_narrowed_groups().await);
         step("settling message deliveries that stopped mid-call", self.settle_stalled_messages().await);

@@ -235,6 +235,22 @@ pub struct AgentRun {
     /// The outside work its call set going, each checked before the answer (`job:<kind>`, `event:<topic>`): the receipt's
     /// `queued`.
     pub queued_work: std::sync::Mutex<Vec<String>>,
+    /// What its money is counted against (AG-7): set by the gate and by an approved run; a run neither opened (a test's)
+    /// counts nothing.
+    pub(crate) money: std::sync::OnceLock<RunMoney>,
+    /// Its open money frames, innermost last: (frame, record, what operations inside on its record family moved).
+    frames: std::sync::Mutex<Vec<(Uuid, Option<Uuid>, BTreeMap<String, Decimal>)>>,
+    /// What it moved so far, per currency (the per-call ceiling).
+    spent: std::sync::Mutex<BTreeMap<String, Decimal>>,
+}
+
+/// What a run's money is counted against (A2-A3 2.7.4 `count`).
+#[derive(Debug, Clone)]
+pub(crate) struct RunMoney {
+    pub tenant: Uuid,
+    pub day: chrono::NaiveDate,
+    /// The agent's ceilings (allowed: no request).
+    pub ceilings: BTreeMap<String, Ceiling>,
 }
 
 impl AgentRun {
@@ -254,7 +270,19 @@ impl AgentRun {
     /// Run `id` of `agent`, restored for its queued work allowing `allow` (A2-A3 §2.7.7): every transaction of it is the
     /// work's, and what that run left waiting is its to move.
     pub fn restored(id: Uuid, agent: Uuid, allow: BTreeSet<Class>, request: Option<Uuid>) -> AgentRun {
-        AgentRun { id, agent, allow, request, queued: true, opened: Default::default(), consumers: Default::default(), queued_work: Default::default() }
+        AgentRun {
+            id,
+            agent,
+            allow,
+            request,
+            queued: true,
+            opened: Default::default(),
+            consumers: Default::default(),
+            queued_work: Default::default(),
+            money: Default::default(),
+            frames: Default::default(),
+            spent: Default::default(),
+        }
     }
 
     /// Notes outside work its call set going (the receipt's `queued`).
@@ -360,10 +388,85 @@ pub(crate) struct Frame {
     money: Option<(Uuid, String)>,
 }
 
+/// An amount of a record or parameters as a money mark reads it (A2-A3 2.7.3): `params.p` from `params`, `doc.f` (or `f`)
+/// from `doc`; the currency from the mark's own path, else the amount field's `currency`; a code of three capitals.
+pub(crate) fn amount_of(ent: &ferrum_meta::EffEntity, mark: &ferrum_meta::agents::MoneyMark, params: &Value, doc: &crate::Doc) -> Option<(Decimal, String)> {
+    let read = |path: &str| -> Option<Value> {
+        match path.strip_prefix("params.") {
+            Some(p) => params.get(p).cloned(),
+            None => doc.get(path.strip_prefix("doc.").unwrap_or(path)).cloned(),
+        }
+    };
+    let value = read(&mark.amount)?;
+    let value: Decimal = match &value {
+        Value::String(s) => s.parse().ok()?,
+        Value::Number(n) => n.to_string().parse().ok()?,
+        _ => return None,
+    };
+    let field = mark.amount.strip_prefix("doc.").unwrap_or(&mark.amount);
+    let code = match &mark.currency {
+        Some(path) => read(path)?,
+        None => doc.get(ent.field(field)?.currency.as_deref()?)?.clone(),
+    };
+    let code = code.as_str().filter(|c| c.len() == 3 && c.chars().all(|c| c.is_ascii_uppercase()))?.to_string();
+    Some((value.abs(), code))
+}
+
+/// Counts `v` of `code` moved by agent `run` (A2-A3 2.7.4 `count`): an approved run at most what its person saw, in total;
+/// an allowed one within its ceilings per call and per day (the day's row locked until this commits).
+async fn count(tx: &mut Tx, run: &AgentRun, v: Decimal, code: &str) -> Result<()> {
+    let Some(m) = run.money.get() else { return Ok(()) };
+    if v.is_zero() {
+        return Ok(());
+    }
+    let over = |why: String| refused("agent_step", 403, why);
+    if let Some(request) = run.request {
+        let ok: Option<Decimal> = sqlx::query_scalar(
+            "update agent_request set spent = spent + $3 where tenant_id = $1 and id = $2 and (amount is null or spent + $3 <= amount) returning spent",
+        )
+        .bind(m.tenant)
+        .bind(request)
+        .bind(v)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if ok.is_none() {
+            return Err(over("this would move more than was approved".into()));
+        }
+    } else {
+        let c = m.ceilings.get(code).ok_or_else(|| over(format!("this agent has no ceiling in {code}")))?;
+        let spent = {
+            let mut s = run.spent.lock().unwrap_or_else(|e| e.into_inner());
+            *s.entry(code.to_string()).or_default() += v;
+            s[code]
+        };
+        if spent > c.per_call {
+            return Err(over(format!("this call would move {spent} {code}, over its ceiling of {} a call", c.per_call)));
+        }
+    }
+    let day: Decimal = sqlx::query_scalar(
+        "insert into agent_spend (tenant_id, agent_id, day, currency, amount) values ($1, $2, $3, $4, $5) \
+         on conflict (tenant_id, agent_id, day, currency) do update set amount = agent_spend.amount + excluded.amount returning amount",
+    )
+    .bind(m.tenant)
+    .bind(run.agent)
+    .bind(m.day)
+    .bind(code)
+    .bind(v)
+    .fetch_one(&mut **tx)
+    .await?;
+    if run.request.is_none()
+        && let Some(c) = m.ceilings.get(code)
+        && day > c.per_day
+    {
+        return Err(over(format!("this would move {day} {code} today, over its ceiling of {} a day", c.per_day)));
+    }
+    Ok(())
+}
+
 /// Opens the frame of operation `what` (rows 5-6): inside an agent's run, refused (`agent_step`) unless `classes` are within
 /// its allowance (an action's declared ones: closes the review's L-3, named actions reached outside a capability); a
 /// frame for money when `money` (the action's money, or the entity's mark for its operation).
-pub(crate) async fn frame(tx: &mut Tx, what: &str, classes: &BTreeSet<Class>, money: bool) -> Result<Frame> {
+pub(crate) async fn frame(tx: &mut Tx, what: &str, classes: &BTreeSet<Class>, money: bool, record: Option<Uuid>) -> Result<Frame> {
     let Some(run) = crate::db::Trace::run() else { return Ok(Frame { money: None }) };
     if let Some(c) = classes.iter().find(|c| !run.allow.contains(c)) {
         return Err(refused("agent_step", 403, format!("{what} would be {}, which this call was not allowed", c.as_str())));
@@ -374,30 +477,80 @@ pub(crate) async fn frame(tx: &mut Tx, what: &str, classes: &BTreeSet<Class>, mo
     let id = Uuid::now_v7();
     let below: String = sqlx::query_scalar("select coalesce(current_setting('ferrum.agent_frame', true), '')").fetch_one(&mut **tx).await?;
     sqlx::query("select set_config('ferrum.agent_frame', $1, true)").bind(id.to_string()).execute(&mut **tx).await?;
+    run.frames.lock().unwrap_or_else(|e| e.into_inner()).push((id, record, BTreeMap::new()));
     Ok(Frame { money: Some((id, below)) })
 }
 
 impl Frame {
-    /// [`Frame::end`] after `out`: an error stays the error (the call rolls back, nothing counted).
-    pub(crate) async fn close<T>(self, tx: &mut Tx, out: Result<T>) -> Result<T> {
+    /// [`Frame::end`] after `out`, `own` being the operation's own amount as it declares it or wrote it: an error stays the
+    /// error (the call rolls back, nothing counted).
+    pub(crate) async fn close<T>(self, tx: &mut Tx, out: Result<T>, own: Option<(Decimal, String)>) -> Result<T> {
         match out {
             Ok(v) => {
-                self.end(tx).await?;
+                self.end(tx, own).await?;
                 Ok(v)
             }
             Err(e) => {
-                let _ = self.end(tx).await;
+                let _ = self.end(tx, None).await;
                 Err(e)
             }
         }
     }
 
-    /// The frame below set back. What the frame moved in money tables (`agent_moved`) is taken with it.
-    // ponytail: counted against the agent's ceilings by AG-7 (`count`); until then only taken.
-    pub(crate) async fn end(self, tx: &mut Tx) -> Result<()> {
+    /// The frame below set back, and what this frame moved counted (A2-A3 2.7.4): per currency the larger of its own amount
+    /// and what its app's money tables moved (`agent_moved`, taken with it), and of what the operations inside it on its
+    /// own record moved; given to the frame below when that is on the same record (the same money, counted once), else
+    /// counted in full.
+    // ponytail: "the same record family" is the same record; a link from an inner record (a payment's reference rows) is
+    // not followed yet, so such money is counted in full: more cautious, never less.
+    pub(crate) async fn end(self, tx: &mut Tx, own: Option<(Decimal, String)>) -> Result<()> {
         let Some((id, below)) = self.money else { return Ok(()) };
         sqlx::query("select set_config('ferrum.agent_frame', $1, true)").bind(below).execute(&mut **tx).await?;
-        sqlx::query("delete from agent_moved where frame = $1").bind(id.to_string()).execute(&mut **tx).await?;
+        let moved: Vec<(String, Decimal)> =
+            sqlx::query_as("delete from agent_moved where frame = $1 returning currency, amount").bind(id.to_string()).fetch_all(&mut **tx).await?;
+        let Some(run) = crate::db::Trace::run() else { return Ok(()) };
+        let (record, absorbed) = {
+            let mut frames = run.frames.lock().unwrap_or_else(|e| e.into_inner());
+            match frames.iter().rposition(|f| f.0 == id) {
+                Some(i) => {
+                    let (_, record, absorbed) = frames.remove(i);
+                    (record, absorbed)
+                }
+                None => (None, BTreeMap::new()),
+            }
+        };
+        let mut total: BTreeMap<String, Decimal> = BTreeMap::new();
+        for (code, v) in moved {
+            if code.len() != 3 || !code.chars().all(|c| c.is_ascii_uppercase()) {
+                return Err(refused("agent_step", 403, format!("money was moved in a currency that could not be read ({code})")));
+            }
+            *total.entry(code).or_default() += v;
+        }
+        if let Some((v, code)) = own {
+            let t = total.entry(code).or_default();
+            *t = (*t).max(v);
+        }
+        for (code, v) in absorbed {
+            let t = total.entry(code).or_default();
+            *t = (*t).max(v);
+        }
+        let parent_same = {
+            let mut frames = run.frames.lock().unwrap_or_else(|e| e.into_inner());
+            match frames.last_mut() {
+                Some(p) if record.is_some() && p.1 == record => {
+                    for (code, v) in &total {
+                        *p.2.entry(code.clone()).or_default() += *v;
+                    }
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !parent_same {
+            for (code, v) in total {
+                count(tx, &run, v, &code).await?;
+            }
+        }
         Ok(())
     }
 }
@@ -593,9 +746,33 @@ pub(crate) async fn stop_rule(tx: &mut Tx, tenant: Uuid, agent: Uuid, frozen: &s
     let mut parts = frozen.split(';');
     let (run, classes, request) = (parts.next().and_then(|r| r.parse::<Uuid>().ok()), parts.next().unwrap_or_default(), parts.next().unwrap_or("-"));
     let Some(run) = run else { return Ok(Stop::End("its run could not be read".into())) };
-    if request != "-" {
-        // ponytail: approved work is AG-7's (decide_agent_request makes the only runs that name a request).
-        return Ok(Stop::End("approved work waits for agents' requests (AG-7)".into()));
+    if let Ok(request) = request.parse::<Uuid>() {
+        // Approved work: the approver's decision, not the agent's state (C:U8). Held while agents are off or its approver
+        // of record is no longer an active member (until an administrator takes it over); ended when its work was ended or
+        // a class of it is forbidden now.
+        let found: Option<(String, Vec<String>, Option<Uuid>, Option<bool>)> = sqlx::query_as(
+            "select r.status, r.classes, r.decided_by, (select u.is_active and u.kind = 'member' from app_user u where u.tenant_id = r.tenant_id and u.id = r.decided_by)              from agent_request r where r.tenant_id = $1 and r.id = $2",
+        )
+        .bind(tenant)
+        .bind(request)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some((status, classes, approver, active)) = found else { return Ok(Stop::End("its request is gone".into())) };
+        let ws = settings(tx, tenant).await?;
+        if !ws.enabled {
+            return Ok(Stop::Wait("waiting: agents are off in this workspace".into()));
+        }
+        if status != "done" {
+            return Ok(Stop::End(format!("its approved work was ended ({status})")));
+        }
+        if approver.is_none() || active != Some(true) {
+            return Ok(Stop::Wait("waiting: its approver has left: an administrator takes it over or ends it".into()));
+        }
+        if let Some(c) = classes.iter().filter_map(|c| Class::parse(c)).find(|c| ws.classes.get(c) == Some(&Decision::Forbidden)) {
+            return Ok(Stop::End(format!("{} is forbidden now", c.as_str())));
+        }
+        let allow: BTreeSet<Class> = classes.iter().filter_map(|c| Class::parse(c)).chain(declared.iter().copied()).collect();
+        return Ok(Stop::Go(Arc::new(AgentRun::restored(run, agent, allow, Some(request)))));
     }
     let found: Option<Row> = sqlx::query_as(AssertSqlSafe(format!("select {COLUMNS} from agent a where a.tenant_id = $1 and a.id = $2")))
         .bind(tenant)
@@ -1058,6 +1235,11 @@ async fn client_known(k: &Kernel, client: &str) -> Result<()> {
 }
 
 /// The workspace's `agents` setting, read in `tx` now.
+/// The workspace's `agents` setting as it stands, read in `tx`.
+pub(crate) async fn workspace_agents(tx: &mut Tx, tenant: Uuid) -> Result<Settings> {
+    settings(tx, tenant).await
+}
+
 async fn settings(tx: &mut Tx, tenant: Uuid) -> Result<Settings> {
     let v: Option<Value> = sqlx::query_scalar("select settings->'agents' from tenant where id = $1").bind(tenant).fetch_one(&mut **tx).await?;
     Ok(Settings::of(v.as_ref()))
@@ -1524,6 +1706,14 @@ impl Kernel {
                 "revoked" => {
                     revoke_credentials(&mut tx, ctx.tenant, id).await?;
                     end_waiting(&mut tx, ctx, id, "its agent was revoked", false).await?;
+                    // What waits for a person is cancelled with it (A2-A3 2.5).
+                    sqlx::query(
+                        "update agent_request set status = 'cancelled', ended_at = now() where tenant_id = $1 and agent_id = $2 and status = 'pending'",
+                    )
+                    .bind(ctx.tenant)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
                 }
                 "active" => {
                     release_held(&mut tx, &ctx.schema, ctx.tenant, Some(id)).await?;

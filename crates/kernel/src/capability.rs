@@ -77,7 +77,7 @@ impl Invocation {
 }
 
 /// What came of it.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct Receipt {
     pub capability: String,
     pub version: String,
@@ -89,6 +89,39 @@ pub struct Receipt {
     /// A repeat of an action whose result has fields given once: that they were, and what to do.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answered_once: Option<String>,
+    /// The agent whose call this was (A2-A3 2.5).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Uuid>,
+    /// The person who approved the agent's request this run carried out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<Uuid>,
+    /// The agent that asked for a request its approver ran as themselves (a decision is a person's own, 2.7.6).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<Uuid>,
+    /// The call waits for a person: `{id, status: "pending", reason, expires_at}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request: Option<Value>,
+    /// What the call set going that reaches outside, each checked before the answer (`job:<kind>`, `event:<topic>`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub queued: Vec<String>,
+}
+
+/// Keys beginning so are the agents' gate's own (`~agent:{id}:{key}`, A2-A3 2.5): refused from anyone else.
+pub(crate) const AGENT_KEYS: &str = "~agent:";
+
+fn reserved_key(inv: &Invocation) -> Result<()> {
+    match inv.effect_key.as_deref().is_some_and(|k| k.trim_start().starts_with(AGENT_KEYS)) {
+        true => Err(refused(Code::SchemaInvalid, "keys beginning ~agent: are the agents' gate's own").into_pointer("/effect_key")),
+        false => Ok(()),
+    }
+}
+
+/// Whether an agent's context may not use `cap` (A2-A3 2.9.2): outside its `operations` when it names any, and a platform
+/// capability unless named. Its grants' verbs are its narrowed rights, asked as anyone's.
+fn agent_refuses(ctx: &Ctx, cap: &Capability) -> bool {
+    let Some(a) = &ctx.agent else { return false };
+    let named = |id: &str| a.operations.iter().any(|o| o == id || o.strip_suffix(".*").is_some_and(|p| id.starts_with(&format!("{p}."))));
+    (cap.id.starts_with("ferrum.") && !named(&cap.id)) || (!a.operations.is_empty() && !named(&cap.id))
 }
 
 fn refused(code: Code, message: impl Into<String>) -> Error {
@@ -114,6 +147,9 @@ pub fn allowed(ctx: &Ctx, cap: &Capability) -> bool {
 /// because the account is an administrator (FLC-CAP-005). Every other permission still comes from the
 /// account's role.
 fn allowed_as(ctx: &Ctx, cap: &Capability, granted: bool) -> bool {
+    if agent_refuses(ctx, cap) {
+        return false;
+    }
     // Level 2 of zones: a capability of a package the caller's zone leaves out is not theirs, nor of whatever acts
     // for them, however it was granted (`ferrum.…` is the platform's own, held by its permissions alone).
     if let Some(limit) = &ctx.perms.limit {
@@ -650,6 +686,11 @@ impl Kernel {
 
     /// The same for a run, `granted` when it acts as its solution's own account (see [`allowed_as`]).
     pub(crate) async fn invoke_as(&self, ctx: &Ctx, inv: Invocation, granted: bool) -> Result<Receipt> {
+        // An agent's call goes through the agents' gate, which opens its run (A2-A3 2.7.5, AG-7).
+        if ctx.agent.is_some() && crate::db::Trace::run().is_none() {
+            return crate::agent_gate::invoke(self, ctx, inv, granted).await;
+        }
+        reserved_key(&inv)?;
         let cap = self.capability_as(ctx, &inv.capability, granted)?;
         // Inside an agent's run the first call's transaction is the run's own (A2-A3 2.4): the gate's, until AG-7 opens
         // runs itself.
@@ -677,6 +718,8 @@ impl Kernel {
     }
 
     async fn invoke_tx_as(&self, ctx: &Ctx, tx: &mut Tx, inv: &Invocation, granted: bool) -> Result<Receipt> {
+        refuse_agent_outside_gate(ctx)?;
+        reserved_key(inv)?;
         let cap = self.capability_as(ctx, &inv.capability, granted)?;
         self.run_capability(ctx, tx, cap, inv, None).await
     }
@@ -691,6 +734,8 @@ impl Kernel {
     /// in `tx` (a savepoint around it), and what the caller wrote before it stays: the caller may carry on and commit.
     pub async fn call_tx(&self, handle: &Vault, ctx: &Ctx, tx: &mut Tx, inv: &Invocation) -> Result<Receipt> {
         let app = handle.given(self)?;
+        refuse_agent_outside_gate(ctx)?;
+        reserved_key(inv)?;
         let catalog = self.registry.catalog();
         let ranges: Vec<&str> = ctx
             .schema
@@ -738,7 +783,7 @@ impl Kernel {
 
     /// Capability `cap` run in `tx` as `inv` asks, its receipt naming `caller`, the app whose call it is
     /// ([`Kernel::call_tx`]); none for everyone else.
-    async fn run_capability(&self, ctx: &Ctx, tx: &mut Tx, cap: Capability, inv: &Invocation, caller: Option<&str>) -> Result<Receipt> {
+    pub(crate) async fn run_capability(&self, ctx: &Ctx, tx: &mut Tx, cap: Capability, inv: &Invocation, caller: Option<&str>) -> Result<Receipt> {
         // Inside an agent's run every capability run (the call, an effect's invoke, call_tx) is within what the run
         // allows (A2-A3 §2.4 row 1, §2.7.4 `step`), what reacts to its events included.
         if let Some(run) = crate::db::Trace::run() {
@@ -756,42 +801,19 @@ impl Kernel {
             return Err(refused(Code::CapabilityUnavailable, format!("{} is bound to version {v}; this workspace has {}", cap.id, cap.version)));
         }
         cap.check_input(&inv.input)?;
-        // An action is given only the parameters it declares, by every door (invoke, MCP, call_tx; API-0 part B): refused
-        // before a key is claimed, and the receipt digests what the action is given.
-        let mut input = std::borrow::Cow::Borrowed(&inv.input);
-        if let Operation::Action(name) = &cap.operation
-            && let Some(a) = crate::receipt::action_def(ctx, cap.entity.as_deref().unwrap_or_default(), name)
-        {
-            let checked = crate::doc::given_params(&a.name, &a.params, inv.input.get("params").unwrap_or(&Value::Null))?;
-            input.to_mut()["params"] = checked;
-        }
-        let inv = &Invocation { input: input.into_owned(), ..inv.clone() };
+        let inv = &Invocation { input: checked_input(ctx, &cap, &inv.input)?, ..inv.clone() };
         if !cap.effect.changes() {
             let result = self.carry_out(ctx, tx, &cap, &inv.input, None).await?;
-            return Ok(Receipt { capability: cap.id, version: cap.version, effect_key: None, repeated: false, result, answered_once: None });
+            return Ok(Receipt { capability: cap.id, version: cap.version, result, ..Default::default() });
         }
         let Some(key) = inv.effect_key.as_deref().filter(|k| !k.trim().is_empty()) else {
             return Err(refused(Code::SchemaInvalid, format!("{} changes something, so it needs a logical effect key", cap.id)));
         };
-        // An action's secret parameters are digested only keyed with the workspace's key for receipts, from the vault.
         let action = match &cap.operation {
             Operation::Action(name) => crate::receipt::action_def(ctx, cap.entity.as_deref().unwrap_or_default(), name),
             _ => None,
         };
-        let digest = match (action, inv.input.get("params"), inv.input.get("values")) {
-            (Some(a), Some(params), _) if a.params.iter().any(|p| p.secret) => {
-                let mut input = inv.input.clone();
-                input["params"] = self.digestible_params(ctx, cap.entity.as_deref().unwrap_or_default(), &a.name, params).await?;
-                cap.input_digest(&input)?
-            }
-            // A record's secret field values too (TP-S2): a receipt is kept for its retention, 400 days by default.
-            (_, _, Some(values)) if matches!(cap.operation, Operation::Create | Operation::Update) => {
-                let mut input = inv.input.clone();
-                input["values"] = self.digestible_record(ctx, cap.entity.as_deref().unwrap_or_default(), values).await?;
-                cap.input_digest(&input)?
-            }
-            _ => cap.input_digest(&inv.input)?,
-        };
+        let digest = self.receipt_digest(ctx, &cap, &inv.input).await?;
         let claimed = sqlx::query(
             "insert into logic_effect (tenant_id, environment, capability, effect_key, input_digest, version, capability_digest, actor, caller, retention_days) \
              values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) on conflict do nothing",
@@ -843,7 +865,29 @@ impl Kernel {
         .bind(record)
         .execute(&mut **tx)
         .await?;
-        Ok(Receipt { capability: cap.id, version: cap.version, effect_key: Some(key.to_string()), repeated: false, result, answered_once: None })
+        Ok(Receipt { capability: cap.id, version: cap.version, effect_key: Some(key.to_string()), result, ..Default::default() })
+    }
+
+    /// The digest a receipt keeps of `input` (checked: [`checked_input`]): an action's secret parameters, and a record's
+    /// secret field values (TP-S2), digested only keyed with the workspace's key for receipts, from the vault.
+    pub(crate) async fn receipt_digest(&self, ctx: &Ctx, cap: &Capability, input: &Value) -> Result<String> {
+        let action = match &cap.operation {
+            Operation::Action(name) => crate::receipt::action_def(ctx, cap.entity.as_deref().unwrap_or_default(), name),
+            _ => None,
+        };
+        Ok(match (action, input.get("params"), input.get("values")) {
+            (Some(a), Some(params), _) if a.params.iter().any(|p| p.secret) => {
+                let mut input = input.clone();
+                input["params"] = self.digestible_params(ctx, cap.entity.as_deref().unwrap_or_default(), &a.name, params).await?;
+                cap.input_digest(&input)?
+            }
+            (_, _, Some(values)) if matches!(cap.operation, Operation::Create | Operation::Update) => {
+                let mut input = input.clone();
+                input["values"] = self.digestible_record(ctx, cap.entity.as_deref().unwrap_or_default(), values).await?;
+                cap.input_digest(&input)?
+            }
+            _ => cap.input_digest(input)?,
+        })
     }
 
     /// Receipts past the retention their capability declares (`retention_days`): hourly, from [`Kernel::maintenance`].
@@ -853,8 +897,18 @@ impl Kernel {
 
     /// The key was used before: the same input gets what was done, with the caller's own view of it;
     /// other input is refused, and so is a key another caller claimed (an app's keys are its own).
-    async fn repeat(&self, ctx: &Ctx, tx: &mut Tx, cap: &Capability, environment: &str, key: &str, digest: &str, caller: Option<&str>) -> Result<Receipt> {
-        let (was, result, entity, record, actor, by): (String, Value, Option<String>, Option<Uuid>, Option<Uuid>, Option<String>) = sqlx::query_as(
+    pub(crate) async fn repeat(
+        &self,
+        ctx: &Ctx,
+        tx: &mut Tx,
+        cap: &Capability,
+        environment: &str,
+        key: &str,
+        digest: &str,
+        caller: Option<&str>,
+    ) -> Result<Receipt> {
+        type Kept = (String, Value, Option<String>, Option<Uuid>, Option<Uuid>, Option<String>);
+        let kept: Option<Kept> = sqlx::query_as(
             "select input_digest, result, record_entity, record_id, actor, caller from logic_effect \
              where tenant_id = $1 and environment = $2 and capability = $3 and effect_key = $4",
         )
@@ -862,8 +916,10 @@ impl Kernel {
         .bind(environment)
         .bind(&cap.id)
         .bind(key)
-        .fetch_one(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await?;
+        // Purged past its retention (or claimed by a transaction not yet committed, which the claim's wait settles first).
+        let (was, result, entity, record, actor, by) = kept.ok_or_else(|| Error::Conflict(format!("the receipt of {key} is no longer kept")))?;
         if was != digest {
             return Err(refused(Code::InputChanged, format!("the key {key} was used for {} with other input: use a new key for a new request", cap.id)));
         }
@@ -890,6 +946,7 @@ impl Kernel {
             repeated: true,
             result: shown,
             answered_once,
+            ..Default::default()
         })
     }
 
@@ -987,6 +1044,35 @@ impl Kernel {
                 self.call_connection(ctx, None, &c).await?
             }
         })
+    }
+}
+
+/// `input` as the capability is given it (API-0 part B): an action only the parameters it declares, each it declares
+/// there (null when not given), refused for a required one missing, an undeclared one or a wrong shape.
+pub(crate) fn checked_input(ctx: &Ctx, cap: &Capability, input: &Value) -> Result<Value> {
+    let mut input = input.clone();
+    if let Operation::Action(name) = &cap.operation
+        && let Some(a) = crate::receipt::action_def(ctx, cap.entity.as_deref().unwrap_or_default(), name)
+    {
+        let checked = crate::doc::given_params(&a.name, &a.params, input.get("params").unwrap_or(&Value::Null))?;
+        if let Some(o) = input.as_object_mut() {
+            o.insert("params".into(), checked);
+        }
+    }
+    Ok(input)
+}
+
+/// An agent's change runs through the gate, which opens its run: never inside someone else's transaction, where no
+/// request could be made (A2-A3 2.7.5).
+fn refuse_agent_outside_gate(ctx: &Ctx) -> Result<()> {
+    match ctx.agent.is_some() && crate::db::Trace::run().is_none() {
+        true => Err(Error::Refused {
+            code: "agent_step",
+            status: 403,
+            message: "an agent's change runs through the gate (invoke), not inside another transaction".into(),
+            pointer: None,
+        }),
+        false => Ok(()),
     }
 }
 

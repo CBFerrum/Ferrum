@@ -817,9 +817,13 @@ impl Kernel {
     ) -> Result<Doc> {
         // Inside an agent's run its money moves in this operation's frame (A2-A3 2.4 row 6).
         let money = self.entity(ctx, entity).is_ok_and(|e| ferrum_meta::agents::money_on(&e.def, "submit"));
-        let frame = crate::agent::frame(tx, &format!("{entity} submit"), &Default::default(), money).await?;
+        let frame = crate::agent::frame(tx, &format!("{entity} submit"), &Default::default(), money, Some(id)).await?;
         let out = self.submit_body(ctx, tx, entity, id, expected_version, workflow_state).await;
-        frame.close(tx, out).await
+        let own = match (money, &out) {
+            (true, Ok(_)) => self.own_amount(ctx, tx, entity, id, None, &Value::Null).await?,
+            _ => None,
+        };
+        frame.close(tx, out, own).await
     }
 
     async fn submit_body(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, expected_version: Option<i64>, workflow_state: Option<String>) -> Result<Doc> {
@@ -910,9 +914,13 @@ impl Kernel {
     ) -> Result<Doc> {
         // Inside an agent's run its money moves in this operation's frame (A2-A3 2.4 row 6).
         let money = self.entity(ctx, entity).is_ok_and(|e| ferrum_meta::agents::money_on(&e.def, "cancel"));
-        let frame = crate::agent::frame(tx, &format!("{entity} cancel"), &Default::default(), money).await?;
+        let frame = crate::agent::frame(tx, &format!("{entity} cancel"), &Default::default(), money, Some(id)).await?;
         let out = self.cancel_body(ctx, tx, entity, id, expected_version, workflow_state).await;
-        frame.close(tx, out).await
+        let own = match (money, &out) {
+            (true, Ok(_)) => self.own_amount(ctx, tx, entity, id, None, &Value::Null).await?,
+            _ => None,
+        };
+        frame.close(tx, out, own).await
     }
 
     async fn cancel_body(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, expected_version: Option<i64>, workflow_state: Option<String>) -> Result<Doc> {
@@ -1021,9 +1029,34 @@ impl Kernel {
             },
             _ => Default::default(),
         };
-        let frame = crate::agent::frame(tx, &format!("{entity} {action}"), &classes, money).await?;
+        let frame = crate::agent::frame(tx, &format!("{entity} {action}"), &classes, money, Some(id)).await?;
         let out = self.action_body(ctx, tx, entity, id, action, params, approved).await;
-        frame.close(tx, out).await
+        let own = match (money, &out) {
+            (true, Ok(_)) => self.own_amount(ctx, tx, entity, id, Some(action), params).await?,
+            _ => None,
+        };
+        frame.close(tx, out, own).await
+    }
+
+    /// The amount the money mark of `action` (none: the entity's own) reads of record `id` as it stands now, and of
+    /// `params` (A2-A3 2.7.4: what the operation wrote).
+    async fn own_amount(
+        &self,
+        ctx: &Ctx,
+        tx: &mut Tx,
+        entity: &str,
+        id: Uuid,
+        action: Option<&str>,
+        params: &Value,
+    ) -> Result<Option<(rust_decimal::Decimal, String)>> {
+        let ent = self.entity(ctx, entity)?;
+        let mark = match action {
+            Some(a) => ent.def.actions.iter().find(|x| x.name == a).and_then(|x| x.contract.as_ref()?.agent.as_ref()?.money.as_ref()?.mark().cloned()),
+            None => ent.def.agent.as_ref().and_then(|g| g.money.as_ref()?.mark().cloned()),
+        };
+        let Some(mark) = mark else { return Ok(None) };
+        let doc = store::load(tx, &ctx.schema, &ent, ctx.tenant, id, false).await?.unwrap_or_default();
+        Ok(crate::agent::amount_of(&ent, &mark, params, &doc))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1130,9 +1163,13 @@ impl Kernel {
     ) -> Result<Doc> {
         // Inside an agent's run a transition its entity's money names moves money in its frame (A2-A3 2.4 row 6).
         let money = self.entity(ctx, entity).is_ok_and(|e| ferrum_meta::agents::money_on(&e.def, &format!("transition.{action}")));
-        let frame = crate::agent::frame(tx, &format!("{entity} {action}"), &Default::default(), money).await?;
+        let frame = crate::agent::frame(tx, &format!("{entity} {action}"), &Default::default(), money, Some(id)).await?;
         let out = self.take_body(ctx, tx, entity, id, action, expected_version, params, approved).await;
-        frame.close(tx, out).await
+        let own = match (money, &out) {
+            (true, Ok(_)) => self.own_amount(ctx, tx, entity, id, None, &Value::Null).await?,
+            _ => None,
+        };
+        frame.close(tx, out, own).await
     }
 
     #[allow(clippy::too_many_arguments)]

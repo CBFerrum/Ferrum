@@ -1833,6 +1833,7 @@ impl Kernel {
     /// Decides a person's task, on the material shown to them: approved once enough different people approve,
     /// rejected by one. A task that has timed out, or been decided, is not decided again.
     pub async fn decide_logic_task(&self, ctx: &Ctx, id: Uuid, approve: bool, shown: &str, values: &Value, reason: &str) -> Result<Value> {
+        ctx.decides_as_person("deciding a task")?;
         self.reach_task_record(ctx, id, "task").await?;
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         let row: Option<(Uuid, String, String, String, i32, Vec<Uuid>, Vec<Uuid>, String)> =
@@ -1923,6 +1924,7 @@ impl Kernel {
     }
 
     pub async fn delegate_logic_task(&self, ctx: &Ctx, id: Uuid, to: Uuid, reason: &str) -> Result<()> {
+        ctx.decides_as_person("delegating a task")?;
         self.reach_task_record(ctx, id, "task").await?;
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         let row: Option<(String, i32, Vec<Uuid>, Vec<Uuid>, String)> =

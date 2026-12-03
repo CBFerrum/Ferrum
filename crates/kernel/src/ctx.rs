@@ -706,6 +706,18 @@ impl Ctx {
             && crate::db::Trace::agent().is_none()
     }
 
+    /// Refused (403 `at_screen`) when no person decides (A2-A3 2.3, AG-7): an agent (by its context or its request's trace),
+    /// a program with a person's key (the owner's own included), the assistant, an automation or an approval completing.
+    // ponytail: a context loaded outside a request (`Made::Job`, what suites and the kernel's own work use) still passes;
+    // `person_only` replaces this once the suites decide through `testkit::at_screen`.
+    pub fn decides_as_person(&self, what: &str) -> Result<()> {
+        let program = matches!(self.made, Made::Key | Made::Assistant | Made::Automation | Made::Approval | Made::Agent);
+        match program || self.agent.is_some() || crate::db::Trace::agent().is_some() {
+            true => Err(Error::Refused { code: "at_screen", status: 403, message: format!("{what} is done by a person at a screen"), pointer: None }),
+            false => Ok(()),
+        }
+    }
+
     /// Refused (403 `at_screen`) unless [`Ctx::at_screen`]: a decision only a person makes (A2-A3 2.3), `what` saying
     /// which. Managing agents and their keys asks it, so no key (the owner's own included), agent, job or app does.
     pub fn person_only(&self, what: &str) -> Result<()> {

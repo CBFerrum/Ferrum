@@ -158,7 +158,14 @@ fn satisfied(step: &Step, of: &[&Decision], requester: Uuid, allow_requester: bo
 /// `params` of action `def` as a request keeps them: each secret parameter given shown as `[redacted]`, and its value
 /// kept apart in the vault, which only completing the request opens; the names of those kept. Refused with the vault
 /// closed: it is never kept in the clear.
-async fn seal_secrets(k: &Kernel, tx: &mut Tx, tenant: Uuid, request: Uuid, def: &ferrum_meta::ActionDef, params: &Value) -> Result<(Value, Vec<String>)> {
+pub(crate) async fn seal_secrets(
+    k: &Kernel,
+    tx: &mut Tx,
+    tenant: Uuid,
+    request: Uuid,
+    def: &ferrum_meta::ActionDef,
+    params: &Value,
+) -> Result<(Value, Vec<String>)> {
     let mut kept = Vec::new();
     for p in def.params.iter().filter(|p| p.secret) {
         let Some(v) = params.get(&p.name).filter(|v| !v.is_null()) else { continue };
@@ -285,7 +292,7 @@ async fn excluded(tx: &mut Tx, ctx: &Ctx, on: &On<'_>, i: usize, decided: &[Deci
 }
 
 /// The people `user` stands in for today, while they are away (person_away, FEO-034).
-async fn standing_for(tx: &mut Tx, ctx: &Ctx) -> Result<Vec<Uuid>> {
+pub(crate) async fn standing_for(tx: &mut Tx, ctx: &Ctx) -> Result<Vec<Uuid>> {
     // ponytail: the server's day, as process tasks take it; a stand-in may start or end a few hours off.
     Ok(sqlx::query_scalar("select user_id from person_away where tenant_id = $1 and substitute = $2 and current_date between starts_on and ends_on")
         .bind(ctx.tenant)
@@ -320,7 +327,7 @@ async fn awaiting(tx: &mut Tx, ctx: &Ctx, entity: &str, id: Uuid) -> Result<Opti
 /// Tells `users`, and whoever stands in for those of them away today, in the way each chose for approvals; with the
 /// policy's `message`, by that template instead (`notice` says which notice this is).
 #[allow(clippy::too_many_arguments)]
-async fn tell(
+pub(crate) async fn tell(
     k: &Kernel,
     tx: &mut Tx,
     ctx: &Ctx,
@@ -559,6 +566,7 @@ impl Kernel {
     }
 
     async fn decide_tx(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, approve: bool, comment: Option<&str>) -> Result<Value> {
+        ctx.decides_as_person("deciding an approval")?;
         let ent = self.entity(ctx, entity)?;
         let held = crate::settings::with(self, ctx, tx, ctx.schema.settings_read(&ent)).await?;
         let ctx: &Ctx = &held;
@@ -808,6 +816,24 @@ impl Kernel {
         let req = pending(&mut tx, ctx.tenant, entity, id).await?.ok_or_else(|| Error::NotFound("an approval awaiting a decision on this record".into()))?;
         if req.requester != Some(ctx.user) && !ctx.is_admin {
             return Err(Error::Forbidden("whoever asked for it recalls it".into()));
+        }
+        // An agent recalls only what it asked (the request carries it); nothing else of a person's decisions.
+        if crate::db::Trace::agent().is_some() || ctx.agent.is_some() {
+            let asked: Option<Uuid> = sqlx::query_scalar("select agent_id from approval_request where tenant_id = $1 and id = $2")
+                .bind(ctx.tenant)
+                .bind(req.id)
+                .fetch_one(&mut *tx)
+                .await?;
+            if asked.is_none() || asked != crate::db::Trace::agent().or(ctx.agent.as_ref().map(|a| a.id)) {
+                return Err(Error::Refused {
+                    code: "at_screen",
+                    status: 403,
+                    message: "recalling an approval is done by a person at a screen".into(),
+                    pointer: None,
+                });
+            }
+        } else {
+            ctx.decides_as_person("recalling an approval")?;
         }
         let (_, steps) = req.parts()?;
         save_steps(&mut tx, ctx.tenant, req.id, &steps, "recalled").await?;
