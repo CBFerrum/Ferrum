@@ -735,6 +735,20 @@ pub(crate) async fn check_input(
     }
     let who = audience(ctx);
     let ent = cap.entity.as_deref().and_then(|e| ctx.schema.entity(e)).ok_or_else(|| gone(&cap.id))?;
+    // Only the input's declared parts, in their one form (review H1): no other key reaches the operation, so `filters`
+    // in another form `parse_filters` takes, `fields` or `group` are refused before anything reads them.
+    let parts: &[&str] = match &cap.operation {
+        Operation::Action(_) => &["id", "params"],
+        Operation::List => &["filters", "sort", "limit", "cursor", "q"],
+        Operation::Read => &["id"],
+        _ => &[],
+    };
+    if let Some(k) = input.as_object().into_iter().flatten().map(|(k, _)| k).find(|k| !parts.contains(&k.as_str())) {
+        return Err(input_refused(&format!("/{k}"), "not part of this operation's input"));
+    }
+    if !input.is_object() {
+        return Err(input_refused("/", "an object"));
+    }
     match &cap.operation {
         Operation::Action(name) => {
             let def = ent.def.actions.iter().find(|a| &a.name == name).ok_or_else(|| gone(&cap.id))?;
@@ -773,7 +787,15 @@ pub(crate) async fn check_input(
         }
         Operation::List => {
             let api = ent.def.api.as_ref().and_then(|a| a.list.as_ref()).filter(|l| l.audience >= who).ok_or_else(|| gone(&cap.id))?;
-            for f in input.get("filters").and_then(Value::as_array).into_iter().flatten() {
+            let filters = match input.get("filters") {
+                None | Some(Value::Null) => &[][..],
+                Some(Value::Array(a)) => a.as_slice(),
+                Some(_) => return Err(input_refused("/filters", "[[field, op, value], ...]")),
+            };
+            if input.get("sort").is_some_and(|s| !s.is_null() && !s.is_string()) {
+                return Err(input_refused("/sort", "one of the sorts declared"));
+            }
+            for f in filters {
                 let [field, op, v] = f.as_array().map(Vec::as_slice).unwrap_or_default() else { return Err(input_refused("/filters", "[field, op, value]")) };
                 let field = field.as_str().unwrap_or_default();
                 if !api.filters.iter().any(|x| x == field) {

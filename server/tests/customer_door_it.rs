@@ -501,3 +501,32 @@ fn uncached_searches_are_counted_per_network() {
         assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("schema_invalid")), "{body}");
     });
 }
+
+/// Review H1: an outside caller filters, sorts and selects only on what the list declares, in its one form; an undeclared
+/// field answers exactly as an unknown one.
+#[test]
+#[serial]
+fn a_list_filters_sorts_and_selects_only_on_declared_fields() {
+    run(|| async {
+        let w = World::new().await;
+        let pk = w.storefront().await;
+        item(&w, "Mug").await;
+        let answer = |input: serde_json::Value| {
+            let (w, pk) = (&w, pk.clone());
+            async move {
+                let (status, body) = w.invoke(&pk, "shop.item.list", input, &[]).await;
+                (status, body["error"].as_str().map(str::to_string), body["pointer"].as_str().map(str::to_string))
+            }
+        };
+        let refused = |at: &str| (StatusCode::BAD_REQUEST, Some("schema_invalid".to_string()), Some(at.to_string()));
+        // Guard: `filters` in any form but the array is refused (check_input, review H1).
+        assert_eq!(answer(json!({"filters": {"secret_note": [">=", "c"]}})).await, refused("/filters"), "the object form");
+        assert_eq!(answer(json!({"fields": ["secret_note"]})).await, refused("/fields"), "a key the input does not have");
+        assert_eq!(answer(json!({"sort": ["secret_note"]})).await, refused("/sort"));
+        let undeclared = answer(json!({"filters": [["secret_note", "=", "cost 3"]]})).await;
+        assert_eq!(undeclared, answer(json!({"filters": [["no_such_field", "=", "x"]]})).await, "undeclared and unknown alike");
+        assert_eq!(undeclared, refused("/filters"));
+        assert_eq!(answer(json!({"filters": [["title", "like", "M%"]]})).await, refused("/filters"), "a declared field, an undeclared operator");
+        assert_eq!(answer(json!({"filters": [["title", "=", "Mug"]]})).await.0, StatusCode::OK);
+    });
+}
