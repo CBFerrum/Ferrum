@@ -815,6 +815,14 @@ impl Kernel {
         expected_version: Option<i64>,
         workflow_state: Option<String>,
     ) -> Result<Doc> {
+        // Inside an agent's run its money moves in this operation's frame (A2-A3 2.4 row 6).
+        let money = self.entity(ctx, entity).is_ok_and(|e| ferrum_meta::agents::money_on(&e.def, "submit"));
+        let frame = crate::agent::frame(tx, &format!("{entity} submit"), &Default::default(), money).await?;
+        let out = self.submit_body(ctx, tx, entity, id, expected_version, workflow_state).await;
+        frame.close(tx, out).await
+    }
+
+    async fn submit_body(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, expected_version: Option<i64>, workflow_state: Option<String>) -> Result<Doc> {
         let ent = self.entity(ctx, entity)?;
         // The settings its expressions read, once for this save (BD-17).
         let held = crate::settings::with(self, ctx, tx, ctx.schema.settings_read(&ent)).await?;
@@ -900,6 +908,14 @@ impl Kernel {
         expected_version: Option<i64>,
         workflow_state: Option<String>,
     ) -> Result<Doc> {
+        // Inside an agent's run its money moves in this operation's frame (A2-A3 2.4 row 6).
+        let money = self.entity(ctx, entity).is_ok_and(|e| ferrum_meta::agents::money_on(&e.def, "cancel"));
+        let frame = crate::agent::frame(tx, &format!("{entity} cancel"), &Default::default(), money).await?;
+        let out = self.cancel_body(ctx, tx, entity, id, expected_version, workflow_state).await;
+        frame.close(tx, out).await
+    }
+
+    async fn cancel_body(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, expected_version: Option<i64>, workflow_state: Option<String>) -> Result<Doc> {
         let ent = self.entity(ctx, entity)?;
         // The settings its expressions read, once for this save (BD-17).
         let held = crate::settings::with(self, ctx, tx, ctx.schema.settings_read(&ent)).await?;
@@ -989,6 +1005,29 @@ impl Kernel {
     /// satisfied, approvals.rs, so it runs now rather than asking again). Every gate is checked as `ctx` either way.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn action_given(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, action: &str, params: &Value, approved: bool) -> Result<Value> {
+        // Inside an agent's run, a named action however reached is within the run's allowance, and moves money only in
+        // its frame (A2-A3 2.4 row 5).
+        let (classes, money) = match (crate::db::Trace::run(), self.entity(ctx, entity)) {
+            (Some(run), Ok(ent)) => match ent.def.actions.iter().find(|a| a.name == action) {
+                Some(a) => {
+                    let alone = ferrum_meta::agents::Alone;
+                    let consumers: &dyn ferrum_meta::agents::Consumers = match run.consumers.get() {
+                        Some(c) => c.as_ref(),
+                        None => &alone,
+                    };
+                    ferrum_meta::agents::named_action_classes(&ctx.schema, &ent, a, consumers)
+                }
+                None => Default::default(),
+            },
+            _ => Default::default(),
+        };
+        let frame = crate::agent::frame(tx, &format!("{entity} {action}"), &classes, money).await?;
+        let out = self.action_body(ctx, tx, entity, id, action, params, approved).await;
+        frame.close(tx, out).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn action_body(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, action: &str, params: &Value, approved: bool) -> Result<Value> {
         let ent = self.entity(ctx, entity)?;
         // The settings its expressions read, once for this save (BD-17).
         let held = crate::settings::with(self, ctx, tx, ctx.schema.settings_read(&ent)).await?;
@@ -1079,6 +1118,25 @@ impl Kernel {
     /// behalf.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn take_tx(
+        &self,
+        ctx: &Ctx,
+        tx: &mut Tx,
+        entity: &str,
+        id: Uuid,
+        action: &str,
+        expected_version: Option<i64>,
+        params: &Value,
+        approved: Option<Uuid>,
+    ) -> Result<Doc> {
+        // Inside an agent's run a transition its entity's money names moves money in its frame (A2-A3 2.4 row 6).
+        let money = self.entity(ctx, entity).is_ok_and(|e| ferrum_meta::agents::money_on(&e.def, &format!("transition.{action}")));
+        let frame = crate::agent::frame(tx, &format!("{entity} {action}"), &Default::default(), money).await?;
+        let out = self.take_body(ctx, tx, entity, id, action, expected_version, params, approved).await;
+        frame.close(tx, out).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn take_body(
         &self,
         ctx: &Ctx,
         tx: &mut Tx,

@@ -379,6 +379,35 @@ pub async fn start(k: &Kernel, objects: &Objects, ctx: &Ctx, max_bytes: u64, up:
     };
     let expires_at = chrono::Utc::now() + chrono::Duration::from_std(if up.parts { PARTS_TTL } else { UPLOAD_TTL }).unwrap_or_default();
     let mut tx = k.db.tenant_tx(ctx.tenant).await?;
+    // An agent's uploads keep to its day's byte budget, counted in the statement that adds them: the day's row stays locked
+    // until this commits, so two at once cannot pass it (A2-A3 2.4 row 16). The upload names its agent by column default.
+    if let Some(a) = &ctx.agent {
+        let cap = i64::from(a.limits.upload_mb_per_day) * 1024 * 1024;
+        let refused = || Error::Refused {
+            code: "agent_upload_budget",
+            status: 429,
+            message: format!("this agent may upload {} MB a day, and this would pass it", a.limits.upload_mb_per_day),
+            pointer: None,
+        };
+        if up.size as i64 > cap {
+            return Err(refused());
+        }
+        let added: Option<i64> = sqlx::query_scalar(
+            "insert into agent_day (tenant_id, agent_id, day, upload_bytes) values ($1, $2, $3, $4) \
+             on conflict (tenant_id, agent_id, day) do update set upload_bytes = agent_day.upload_bytes + excluded.upload_bytes \
+             where agent_day.upload_bytes + excluded.upload_bytes <= $5 returning upload_bytes",
+        )
+        .bind(ctx.tenant)
+        .bind(a.id)
+        .bind(ctx.today())
+        .bind(up.size as i64)
+        .bind(cap)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if added.is_none() {
+            return Err(refused());
+        }
+    }
     sqlx::query(
         "insert into file_upload (tenant_id, id, entity, record_id, file_name, content_type, size_bytes, storage_key, created_by, expires_at, parts) \
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",

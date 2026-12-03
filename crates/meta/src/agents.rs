@@ -209,6 +209,29 @@ pub fn sends_of(e: &EntityDef) -> Option<&Sends> {
     }
 }
 
+/// Whether `e`'s money moves on operation `op` (`submit`, `cancel`, `transition.<a>`): its block's mark (§2.7.4 frames).
+pub fn money_on(e: &EntityDef, op: &str) -> bool {
+    block(e).and_then(|b| b.money).is_some_and(|m| m.moves_on(op))
+}
+
+/// The classes of action `a` of `e`, however it is reached (§2.4 row 5, the action's frame): its effects' when it has
+/// them, else its contract's (unclassified without a complete `agent`), and whether it moves money of its own.
+pub fn named_action_classes(schema: &Schema, e: &EffEntity, a: &ActionDef, consumers: &dyn Consumers) -> (BTreeSet<Class>, bool) {
+    if a.read_only {
+        return (BTreeSet::new(), false);
+    }
+    let mut out = BTreeSet::from([match a.contract.as_ref().and_then(|c| c.effect) {
+        Some(e) if e.changes() && e != Effect::TransactionalAction => Class::External,
+        _ => Class::Transactional,
+    }]);
+    let money = a.contract.as_ref().and_then(|c| c.agent.as_ref()).and_then(|g| g.money.as_ref()).is_some_and(|m| m.mark().is_some());
+    match a.effects.is_empty() {
+        false => out.extend(effects_classes(schema, e, &a.effects, consumers, 1)),
+        true => out.extend(action_classes(a)),
+    }
+    (out, money)
+}
+
 fn block(e: &EntityDef) -> Option<Block<'_>> {
     let a = e.agent.as_ref()?;
     let sends = match a.sends.as_ref()? {

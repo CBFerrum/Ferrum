@@ -26,6 +26,18 @@ pub async fn open_vault(db: &ferrum_kernel::Db, url: &str) {
     ferrum_kernel::vault::open(db, opener, false).await.expect("the vault opens");
 }
 
+/// `who` at a screen in a request, as the server makes one for the browser's session cookie.
+#[allow(dead_code)]
+pub async fn at_screen(k: &ferrum_kernel::Kernel, who: &ferrum_kernel::Ctx) -> ferrum_kernel::Ctx {
+    let entry = std::sync::Arc::new(ferrum_kernel::zones::Entry {
+        zones: Default::default(),
+        placed: ferrum_kernel::zones::Placed::Nowhere,
+        address: "10.1.2.3".into(),
+        credential: ferrum_kernel::zones::Credential::Cookie,
+    });
+    k.request_ctx_as(who.tenant, who.user, None, "it".into(), &entry, true).await.expect("at a screen")
+}
+
 /// An agent of `owner`'s holding `grants` (`{"entities": {"*": ["read"]}}`), made at their screen, and a key of it: MCP
 /// and the agents' routes take only an agent's credential (A2-A3 2.10).
 #[allow(dead_code)]

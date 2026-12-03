@@ -19,6 +19,8 @@ use uuid::Uuid;
 const PACKAGE: &str = r#"package: origintest
 version: 0.1.0
 depends: [core]
+money_tables:
+  - {table: origintest_credit, amount: amount, currency: currency}
 roles:
   - name: Clerk
     permissions:
@@ -67,7 +69,37 @@ actions:
       returns: {type: object}
       completion: The order is approved
       agent: {money: false, destructive: false, decides: true}
+  - name: credit
+    label: Credit (says it moves no money)
+    permission: write
+    contract:
+      effect: transactional_action
+      returns: {type: object}
+      completion: A credit is written
+      agent: {money: false, destructive: false, decides: false}
+  - name: refund
+    label: Refund (says what it moves)
+    permission: write
+    params:
+      - {name: amount, label: Amount, type: decimal}
+    contract:
+      effect: transactional_action
+      returns: {type: object}
+      completion: A refund is written
+      agent: {money: {amount: params.amount, currency: doc.currency}, destructive: false, decides: false}
+  - name: settle
+    label: Settle (its hook approves as the system)
+    permission: write
+    contract:
+      effect: transactional_action
+      returns: {type: object}
+      completion: Settled
+      agent: {money: false, destructive: false, decides: false}
 "#;
+
+/// The app's own money table (its manifest's `money_tables`).
+const CREDIT_SQL: &str =
+    "create table origintest_credit (tenant_id uuid not null, id uuid not null, amount numeric not null, currency text not null, primary key (tenant_id, id));";
 
 const LINE: &str = r#"name: OrderLine
 label: Order Line
@@ -82,6 +114,7 @@ fn package() -> Package {
         ("entities/order.yaml".to_string(), ENTITY.to_string()),
         ("entities/order_line.yaml".to_string(), LINE.to_string()),
         ("entities/notice.yaml".to_string(), NOTICE.to_string()),
+        ("sql/001_credit.sql".to_string(), CREDIT_SQL.to_string()),
     ]);
     ferrum_meta::catalog::load_package_files(&files).expect("package")
 }
@@ -107,7 +140,68 @@ impl JobHandler for Work {
     }
 }
 
+/// Writes a credit row, as an app moving money in its own tables does.
+async fn write_credit(tx: &mut ferrum_kernel::Tx, tenant: Uuid) -> Result<()> {
+    sqlx::query("insert into origintest_credit (tenant_id, id, amount, currency) values ($1, $2, 5, 'EUR')")
+        .bind(tenant)
+        .bind(Uuid::now_v7())
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Order's actions: `credit` and `refund` write a credit row; `settle` approves the order as the system.
+struct Orders;
+
+#[async_trait::async_trait]
+impl ferrum_kernel::DocHook for Orders {
+    async fn action(&self, hc: &mut ferrum_kernel::HookCtx<'_>, name: &str, doc: &ferrum_kernel::Doc, _: &Value) -> Result<Option<Value>> {
+        match name {
+            "credit" | "refund" => {
+                write_credit(hc.tx, hc.ctx.tenant).await?;
+                Ok(Some(json!({"credited": true})))
+            }
+            "settle" => {
+                let system = Ctx::system(hc.ctx.tenant, hc.ctx.schema.clone());
+                let id = uid(doc);
+                hc.kernel.run_action_tx(&system, hc.tx, "Order", id, "approve", &json!({})).await?;
+                Ok(Some(json!({"settled": true})))
+            }
+            "approve" => Ok(Some(json!({"approved": true}))),
+            _ => Ok(None),
+        }
+    }
+    /// A submitted order writes its credit row: money its submit moves, in the submit's frame.
+    async fn on_submit(&self, hc: &mut ferrum_kernel::HookCtx<'_>, _: &ferrum_kernel::Doc) -> Result<()> {
+        write_credit(hc.tx, hc.ctx.tenant).await
+    }
+}
+
+/// A job writing a credit row as the agent's queued work.
+struct CreditJob;
+
+#[async_trait::async_trait]
+impl JobHandler for CreditJob {
+    fn kind(&self) -> &'static str {
+        "origintest.credit"
+    }
+    fn title(&self) -> &'static str {
+        "Credit"
+    }
+    fn agent_classes(&self) -> &'static [Class] {
+        &[Class::Transactional]
+    }
+    async fn run(&self, k: &Kernel, job: &Job) -> Result<Value> {
+        let mut tx = k.db.tenant_tx(job.tenant_id).await?;
+        write_credit(&mut tx, job.tenant_id).await?;
+        tx.commit().await?;
+        Ok(json!({}))
+    }
+}
+
 fn work(hooks: &mut HookRegistry) {
+    hooks.register("Order", Arc::new(Orders));
+    hooks.add_job_handler(Arc::new(CreditJob));
     hooks.add_job_handler(Arc::new(Work("origintest.ping", &[Class::External])));
     hooks.add_job_handler(Arc::new(Work("origintest.local", &[Class::Transactional])));
     hooks.add_job_handler(Arc::new(Work("origintest.any", &[Class::External, Class::Unclassified])));
@@ -783,5 +877,91 @@ fn a_revoked_agents_queued_work_ends() {
         k.set_agent_state(&admin, agent, "revoke").await.expect("revoked");
         let (done, _, error, dead) = handled(k, ws.tenant, id, "Order.updated").await;
         assert!(done && !dead && error.contains("revoked"), "ended, saying why, nothing to replay: {done} {dead} {error}");
+    });
+}
+
+// ── AG-6 part e: the money fence, frames and the upload budget (A2-A3 2.2 `ferrum_agent_money`, 2.4 rows 4-6) ──
+
+fn act(id: Uuid, action: &str, params: Value, key: &str) -> Invocation {
+    Invocation::new(format!("origintest.order.{action}"), json!({"id": id, "params": params})).key(key)
+}
+
+#[test]
+fn money_tables_are_written_only_inside_a_money_frame() {
+    run(async {
+        let (kit, ws, clerk) = workspace("money-frame").await;
+        let k = &kit.k;
+        let (_admin, agent) = sender(kit, &ws, &clerk).await;
+        let id = uid(&k.invoke(&clerk, create("Credited", "money-frame-1")).await.unwrap().result);
+        let money = [Class::Transactional, Class::Money];
+        // An action that says it moves no money writing a money table: refused in the call (guard: money-fence-trigger).
+        refused(
+            agent_run(agent, &money, false, k.invoke(&clerk, act(id, "credit", json!({}), "money-frame-2"))).await,
+            "agent money",
+            "moves money only inside",
+        );
+        // One that says what it moves writes it in its frame (guard: frame-on-action).
+        agent_run(agent, &money, false, k.invoke(&clerk, act(id, "refund", json!({"amount": "5"}), "money-frame-3"))).await.expect("inside its money frame");
+        // A person's action is as it was: no agent, no fence.
+        k.run_action(&clerk, "Order", id, "credit", json!({})).await.expect("a person's credit");
+        // In a job of the agent's: refused too.
+        let job = queued(k, &clerk, agent, &[Class::Transactional], "origintest.credit").await.expect("queued");
+        run_jobs(k).await;
+        let (status, _, error) = job_now(k, ws.tenant, job).await;
+        assert!(status != "done" && error.contains("moves money only inside"), "a job's credit outside a money frame: {status} {error}");
+    });
+}
+
+#[test]
+fn money_moved_outside_an_operation_is_refused() {
+    run(async {
+        let (kit, ws, _clerk) = workspace("money-outside").await;
+        let k = &kit.k;
+        let agent = Uuid::now_v7();
+        let sql = "insert into origintest_credit (tenant_id, id, amount, currency) values ($1, $2, 9, 'EUR')";
+        refused(in_run(k, ws.tenant, agent, false, sql, Uuid::now_v7()).await, "agent money", "moves money only inside");
+        refused(in_run(k, ws.tenant, agent, true, sql, Uuid::now_v7()).await, "agent money", "moves money only inside");
+    });
+}
+
+#[test]
+fn effects_invoke_and_call_tx_are_classed() {
+    run(async {
+        let (kit, ws, clerk) = workspace("effects-invoke").await;
+        let k = &kit.k;
+        let id = uid(&k.invoke(&clerk, create("Invoked", "effects-invoke-1")).await.unwrap().result);
+        // A workspace's button whose effect invokes a deciding action: the button is what it invokes.
+        let admin = at_screen(k, &ws.admin).await;
+        let button = json!({"entity": "Order", "op": {"op": "add_action", "action": {"name": "x_okay", "label": "Okay", "roles": ["Clerk"],
+            "effects": [{"type": "invoke", "capability": "origintest.order.approve", "input": {"id": "doc.id", "params": {}}}]}}});
+        k.batch_customizations(&admin, vec![serde_json::from_value(button).unwrap()], false).await.map_err(|(_, e)| e).expect("the button");
+        let clerk = ws.user("clerk2@effects-invoke.test", &["Clerk"]).await;
+        let agent = Uuid::now_v7();
+        let plain = [Class::Transactional];
+        refused(agent_run(agent, &plain, false, k.invoke(&clerk, act(id, "x_okay", json!({}), "effects-invoke-2"))).await, "agent step", "would be decides");
+        // A capability run inside the call (invoke_tx, as call_tx runs one) passes the same step.
+        let inside = agent_run(agent, &plain, false, async {
+            let mut tx = k.db.tenant_tx(ws.tenant).await?;
+            if let Some(run) = claim_run() {
+                open_run(&mut tx, &run).await?;
+            }
+            k.invoke_tx(&clerk, &mut tx, &act(id, "approve", json!({}), "effects-invoke-3")).await
+        })
+        .await;
+        refused(inside, "agent step", "would be decides");
+    });
+}
+
+#[test]
+fn a_hook_deciding_as_the_system_inside_an_agents_call_is_refused() {
+    run(async {
+        let (kit, _ws, clerk) = workspace("hook-decides").await;
+        let k = &kit.k;
+        let id = uid(&k.invoke(&clerk, create("Settled", "hook-decides-1")).await.unwrap().result);
+        // `settle` says it decides nothing; its hook runs `approve` as the system, which the action's frame refuses
+        // (guard: frame-on-action).
+        let r = agent_run(Uuid::now_v7(), &[Class::Transactional], false, k.invoke(&clerk, act(id, "settle", json!({}), "hook-decides-2"))).await;
+        refused(r, "agent step", "Order approve would be decides");
+        k.run_action(&clerk, "Order", id, "settle", json!({})).await.expect("a person's settle approves as before");
     });
 }

@@ -352,6 +352,56 @@ pub(crate) fn on_job(kind: &str) -> Result<()> {
     Ok(())
 }
 
+/// A frame an agent's run opened around one operation (A2-A3 §2.7.4 `frame`, §2.4 rows 4-6): for money, the id the money
+/// fence lets an app's money tables be written under (`ferrum.agent_frame`) while it lasts, and the frame below it, set
+/// back at its [`Frame::end`]. A frame outside a run, or of an operation that moves no money, holds nothing.
+#[must_use = "a frame is ended with Frame::end"]
+pub(crate) struct Frame {
+    money: Option<(Uuid, String)>,
+}
+
+/// Opens the frame of operation `what` (rows 5-6): inside an agent's run, refused (`agent_step`) unless `classes` are within
+/// its allowance (an action's declared ones: closes the review's L-3, named actions reached outside a capability); a
+/// frame for money when `money` (the action's money, or the entity's mark for its operation).
+pub(crate) async fn frame(tx: &mut Tx, what: &str, classes: &BTreeSet<Class>, money: bool) -> Result<Frame> {
+    let Some(run) = crate::db::Trace::run() else { return Ok(Frame { money: None }) };
+    if let Some(c) = classes.iter().find(|c| !run.allow.contains(c)) {
+        return Err(refused("agent_step", 403, format!("{what} would be {}, which this call was not allowed", c.as_str())));
+    }
+    if !money {
+        return Ok(Frame { money: None });
+    }
+    let id = Uuid::now_v7();
+    let below: String = sqlx::query_scalar("select coalesce(current_setting('ferrum.agent_frame', true), '')").fetch_one(&mut **tx).await?;
+    sqlx::query("select set_config('ferrum.agent_frame', $1, true)").bind(id.to_string()).execute(&mut **tx).await?;
+    Ok(Frame { money: Some((id, below)) })
+}
+
+impl Frame {
+    /// [`Frame::end`] after `out`: an error stays the error (the call rolls back, nothing counted).
+    pub(crate) async fn close<T>(self, tx: &mut Tx, out: Result<T>) -> Result<T> {
+        match out {
+            Ok(v) => {
+                self.end(tx).await?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.end(tx).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// The frame below set back. What the frame moved in money tables (`agent_moved`) is taken with it.
+    // ponytail: counted against the agent's ceilings by AG-7 (`count`); until then only taken.
+    pub(crate) async fn end(self, tx: &mut Tx) -> Result<()> {
+        let Some((id, below)) = self.money else { return Ok(()) };
+        sqlx::query("select set_config('ferrum.agent_frame', $1, true)").bind(below).execute(&mut **tx).await?;
+        sqlx::query("delete from agent_moved where frame = $1").bind(id.to_string()).execute(&mut **tx).await?;
+        Ok(())
+    }
+}
+
 /// `on_event` (A2-A3 §2.4 row 8, §2.7.4): inside an agent's call an event of `topic` (about `entity`) is queued only when
 /// what consumes it is within the run's allowance, never one that moves money known only when it runs; one that reaches
 /// outside is named in the receipt's `queued`. Outside a call nothing changes (queued work was checked when it was queued).

@@ -264,4 +264,31 @@ async fn scenario() {
         eprintln!("S3: skipped, FERRUM_TEST_S3_ENDPOINT is not set");
     }
     std::fs::remove_dir_all(&root).ok();
+
+    // ── uploads_keep_to_the_budget_and_their_agent (A2-A3 AG-6 e, 2.4 row 16): two uploads at once cannot pass an agent's day
+    // (guard: the conditional update), and the one let through names its agent ──
+    let screen = common::at_screen(&k, &admin).await;
+    let made = k.create_agent(&screen, &serde_json::json!({"name": "Uploader", "limits": {"upload_mb_per_day": 1}})).await.expect("an agent");
+    let agent: uuid::Uuid = made["id"].as_str().unwrap().parse().unwrap();
+    let as_agent = k.agent_ctx(&admin, agent).await.expect("the agent's context");
+    let marked = || ferrum_kernel::Trace { agent: Arc::new(std::sync::OnceLock::from(agent)), ..Default::default() };
+    let part = |n: u32| NewUpload {
+        file_name: format!("part{n}.bin"),
+        content_type: "application/octet-stream".into(),
+        size: 600 * 1024,
+        attach_to: None,
+        parts: true,
+    };
+    let (one, two) = tokio::join!(
+        marked().scope(up::start(&k, &objects, &as_agent, 10 << 20, part(1))),
+        marked().scope(up::start(&k, &objects, &as_agent, 10 << 20, part(2)))
+    );
+    let (passed, over): (Vec<_>, Vec<_>) = [one, two].into_iter().partition(|r| r.is_ok());
+    assert_eq!((passed.len(), over.len()), (1, 1), "one passes the day's megabyte, the other is refused");
+    assert!(matches!(&over[0], Err(Error::Refused { code: "agent_upload_budget", status: 429, .. })), "{:?}", over[0]);
+    let upload: uuid::Uuid = passed[0].as_ref().unwrap()["upload_id"].as_str().unwrap().parse().unwrap();
+    let mut tx = k.db.tenant_tx(tenants[0]).await.unwrap();
+    let by: Option<uuid::Uuid> = sqlx::query_scalar("select agent_id from file_upload where id = $1").bind(upload).fetch_one(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(by, Some(agent), "the upload keeps its agent");
 }

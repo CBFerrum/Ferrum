@@ -70,7 +70,8 @@ fn short_hash(s: &str) -> String {
 /// What this file makes of a catalog, beside the catalog itself: a new version syncs every database
 /// once, though no package changed. 2: indexes in lists' default order. 4: the agents' fence on every entity and child
 /// table (A2-A3 AG-6). 5: the stamp and the claim on every table whose records wait to be sent (AG-6).
-const DDL_VERSION: u32 = 5;
+// 6 is N12's (the claim's done list, gapclose/final/platform-needs.md); 7 the money fence on money tables (AG-6 e).
+const DDL_VERSION: u32 = 7;
 
 /// Constraint/index name that fits Postgres' 63-byte limit and is stable.
 fn obj_name(kind: &str, table: &str, cols: &[&str]) -> String {
@@ -242,6 +243,29 @@ impl Ddl<'_> {
             "create or replace trigger ferrum_agent_fence before insert or update or delete on {} for each row \
              when ({STANDS_ASIDE} and current_setting('ferrum.agent', true) > '') execute function ferrum_agent_fence({args})",
             q(table)
+        ))
+        .await
+    }
+
+    /// The money fence on a package's money table `m` (A2-A3 2.4 row 4, `ferrum_agent_money` after every write of a row
+    /// while a transaction carries an agent and no copy runs), unless it is there as it would be made.
+    async fn money(&mut self, m: &ferrum_meta::agents::MoneyTable) -> Result<()> {
+        let args = match &m.currency {
+            ferrum_meta::agents::TableCurrency::Column(c) => vec![m.amount.clone(), c.clone()],
+            ferrum_meta::agents::TableCurrency::Link { link, entity } => vec![m.amount.clone(), link.clone(), entity.clone()],
+        };
+        let args = args.iter().map(|a| format!("'{}'", a.replace('\'', "''"))).collect::<Vec<_>>().join(", ");
+        let there = self
+            .triggers
+            .get(&(m.table.clone(), "ferrum_agent_money".to_string()))
+            .is_some_and(|(def, enabled)| *enabled && def.ends_with(&format!(" EXECUTE FUNCTION ferrum_agent_money({args})")) && def.contains("ferrum.copy"));
+        if there {
+            return Ok(());
+        }
+        self.exec(format!(
+            "create or replace trigger ferrum_agent_money after insert or update or delete on {} for each row \
+             when ({STANDS_ASIDE} and current_setting('ferrum.agent', true) > '') execute function ferrum_agent_money({args})",
+            q(&m.table)
         ))
         .await
     }
@@ -941,6 +965,12 @@ async fn sync_locked(conn: &mut PgConnection, catalog: &Catalog, force: bool) ->
                 .await?;
             tx.commit().await?;
             ddl.report.sql_files_applied.push(format!("{}/{file}", pkg.name()));
+        }
+    }
+    // The money fence on each table a package names in `money_tables`, once its SQL has made it (A2-A3 2.4 row 4).
+    for pkg in catalog.packages() {
+        for m in &pkg.manifest.money_tables {
+            ddl.money(m).await?;
         }
     }
 
