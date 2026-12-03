@@ -376,5 +376,13 @@
   "If you closed the window before confirming it is you, try again.": "إذا أغلقت النافذة قبل التأكيد أنه أنت، فحاول مرة أخرى.",
   "Confirming it is you did not finish. Try again.": "لم يكتمل التأكيد أنه أنت. حاول مرة أخرى.",
   "We also emailed you a code, to show the address is yours.": "أرسلنا إليك أيضًا رمزًا بالبريد الإلكتروني، لإثبات أن العنوان لك.",
-  "Setting up took too long, so signing in stopped. Sign in again.": "استغرق الإعداد وقتًا طويلًا، فتوقف تسجيل الدخول. سجّل الدخول مرة أخرى."
+  "Setting up took too long, so signing in stopped. Sign in again.": "استغرق الإعداد وقتًا طويلًا، فتوقف تسجيل الدخول. سجّل الدخول مرة أخرى.",
+  "1 change made on this device is not sent yet.": "تغيير واحد أُجري على هذا الجهاز لم يُرسَل بعد.",
+  "Discard them": "تجاهلها",
+  "Keep them for me": "احتفظ بها لي",
+  "Send now": "أرسل الآن",
+  "This cannot be undone.": "لا يمكن التراجع عن هذا.",
+  "This device cannot scan.": "لا يستطيع هذا الجهاز المسح.",
+  "This device cannot share.": "لا يستطيع هذا الجهاز المشاركة.",
+  "{n} changes made on this device are not sent yet.": "{n} من التغييرات أُجريت على هذا الجهاز ولم تُرسَل بعد."
 }

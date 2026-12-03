@@ -376,5 +376,13 @@
   "If you closed the window before confirming it is you, try again.": "अगर आपने यह पुष्टि करने से पहले विंडो बंद कर दी कि यह आप हैं, तो फिर से कोशिश करें।",
   "Confirming it is you did not finish. Try again.": "पुष्टि पूरी नहीं हुई कि यह आप हैं। फिर से कोशिश करें।",
   "We also emailed you a code, to show the address is yours.": "हमने आपको एक कोड ईमेल भी किया है, यह दिखाने के लिए कि पता आपका है।",
-  "Setting up took too long, so signing in stopped. Sign in again.": "सेट अप में बहुत समय लगा, इसलिए साइन इन रुक गया। फिर से साइन इन करें।"
+  "Setting up took too long, so signing in stopped. Sign in again.": "सेट अप में बहुत समय लगा, इसलिए साइन इन रुक गया। फिर से साइन इन करें।",
+  "1 change made on this device is not sent yet.": "इस डिवाइस पर किया गया 1 बदलाव अभी भेजा नहीं गया है।",
+  "Discard them": "उन्हें हटा दें",
+  "Keep them for me": "उन्हें मेरे लिए रखें",
+  "Send now": "अभी भेजें",
+  "This cannot be undone.": "इसे पूर्ववत नहीं किया जा सकता।",
+  "This device cannot scan.": "यह डिवाइस स्कैन नहीं कर सकता।",
+  "This device cannot share.": "यह डिवाइस साझा नहीं कर सकता।",
+  "{n} changes made on this device are not sent yet.": "इस डिवाइस पर किए गए {n} बदलाव अभी भेजे नहीं गए हैं।"
 }
