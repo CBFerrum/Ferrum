@@ -639,7 +639,8 @@ impl Kernel {
                api_version, rotated_from) \
              select tenant_id, $3, user_id, name, $4, $5, expires_at, scope, networks, apps, operations, per_minute, per_day, api_version, id \
              from api_key k where tenant_id = $1 and id = $2 and revoked_at is null and agent_id is null and (expires_at is null or expires_at > now()) \
-               and (user_id = $6 or ($7 and exists (select 1 from app_user u where u.tenant_id = k.tenant_id and u.id = k.user_id and u.kind = 'service')))",
+               and (user_id = $6 or ($7 and exists (select 1 from app_user u where u.tenant_id = k.tenant_id and u.id = k.user_id and u.kind = 'service' \
+                 and u.email like '%@' || $8)))",
         )
         .bind(ctx.tenant)
         .bind(id)
@@ -648,6 +649,8 @@ impl Kernel {
         .bind(sha256_hex(&secret))
         .bind(ctx.user)
         .bind(ctx.is_admin)
+        // An administrator rotates an integration's key, never an app's own service account's (review L6).
+        .bind(crate::api::INTEGRATION_DOMAIN)
         .execute(&mut *tx)
         .await?;
         if made.rows_affected() == 0 {

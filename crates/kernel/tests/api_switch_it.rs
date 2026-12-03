@@ -355,6 +355,12 @@ fn rotation_keeps_the_old_key_until_the_overlap_ends() {
         tx.commit().await.unwrap();
         assert!(w.k.verify_key(&old, "192.0.2.10").await.is_err());
         assert!(w.k.rotate_api_key(&w.admin, old_id, 1).await.is_err(), "a key is rotated at a screen only");
+        // Guard: an administrator rotates an integration's key, never an app's own service account's (review L6): its
+        // secret would be theirs.
+        let app = w.k.create_user(&w.admin, "app@sw.test", "An app", None, &[], false).await.unwrap();
+        w.k.set_user_kind(&w.admin, app, "service").await.unwrap();
+        let (app_key, _) = w.k.create_api_key(&w.admin, app, "the app's own", None, None).await.unwrap();
+        assert!(w.k.rotate_api_key(&screen, app_key, 1).await.is_err(), "an administrator rotated an app's own service key");
     });
 }
 
