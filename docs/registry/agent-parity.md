@@ -464,6 +464,7 @@ Doors outside the kernel allowed: 310
 | `server/src/controllers/messages.rs` | DELETE | `/api/admin/messages/channels/{id}` | `remove_channel` | administration |
 | `server/src/controllers/messages.rs` | DELETE | `/api/admin/messages/templates/{key}` | `reset` | administration |
 | `server/src/controllers/messages.rs` | POST | `/api/admin/messages/channels` | `add_channel` | administration |
+| `server/src/controllers/messages.rs` | POST | `/api/admin/messages/channels/offered/{package}/{name}` | `take` | administration |
 | `server/src/controllers/messages.rs` | POST | `/api/admin/messages/preview` | `preview` | administration |
 | `server/src/controllers/messages.rs` | POST | `/api/admin/messages/templates` | `save` | administration |
 | `server/src/controllers/messages.rs` | POST | `/api/admin/messages/test` | `test` | administration |
