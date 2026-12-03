@@ -561,6 +561,13 @@ impl Kernel {
             agents_closed: Default::default(),
         });
         kernel.notice_restore().await?;
+        // A package that gained a dependency installs it where the package is (BD-81): by the build that migrated.
+        if kernel.settings.migrate_at_start
+            && kernel.booted.guest.is_none()
+            && let Err(e) = kernel.close_installed_packages().await
+        {
+            tracing::warn!("installing packages' new dependencies: {e}");
+        }
         Ok(kernel)
     }
 

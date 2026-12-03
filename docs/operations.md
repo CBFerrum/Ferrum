@@ -766,6 +766,11 @@ the operators' install from one has not run on a cluster without internet.
   sync's lock the same five minutes. A release that adds an index to every entity makes the first start after it take
   a while on large tables. What cannot be built that way, an exclusion constraint added to an existing table, holds the
   table while it checks the rows.
+* **A package's new dependency is installed where the package is.** When a release's package depends on one it did
+  not (Commerce on Payments), the first server of that release to start (the one that migrates) installs it into every
+  active workspace that has the package and is not moving, as a fresh install would (roles, rules, seed data; edits
+  to roles kept), each audited `Package:install` "dependency of <package>" (BD-95). A workspace naming a package this
+  build does not have is skipped with a warning naming both; the start goes on.
 * **Approvals by administrators wait a week after the upgrade that brings them.** An approval step whose approvers are
   "the workspace's administrators" counts only people who have been administrators for seven days
   ([BD-83](builder/decisions.md#bd-83-who-is-acting-the-calling-app-how-each-context-was-made-approvals-at-screens)).

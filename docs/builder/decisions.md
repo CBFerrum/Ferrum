@@ -2304,3 +2304,17 @@ closed refuses guarded writes (503). No third party: no captcha, nothing to see 
 **Why.** Every public write needs the same protections, and one implementation is easier to keep right than one per
 app (design S4 §2.8). A wrong code must never lock its person out (A11 D10), so the way past the hour's block on an
 address is work a stranger must spend per request, not a lock.
+
+## BD-95. A package's new dependency reaches the workspaces that have the package
+
+**Decision.** At boot, after the catalog loads and the migrations ran, the build that migrates
+(`Kernel::close_installed_packages`, under `pg_try_advisory_xact_lock(hashtext('ferrum:closure'))`: one replica, the
+others return) installs, into each active workspace not held by a move, what the closure of its installed packages
+adds: `install_packages(tenant, installed)`, idempotent, nothing uninstalled, role edits kept; one audit line
+`Package:install` `{"package", "by": "dependency of <package>"}` per package added. A workspace whose packages name
+one this build does not have is skipped with a warning naming both, never an error at boot. (Number to confirm at
+landing: the next free BD.)
+
+**Why.** A dependency declared by a new version (Commerce on Payments, S1-payments P0b) must hold where the package
+already runs, or the package's code meets tables and roles that are not there; installing it is what a fresh install
+of the same version does, so the workspace ends where a new one would.

@@ -97,6 +97,63 @@ impl Kernel {
         Ok(tenant)
     }
 
+    /// At boot, once the catalog is loaded and the migrations ran (BD-81): a package that gained a dependency installs it
+    /// into the workspaces that already have the package, as a fresh install would (roles, rules, seed data; role edits
+    /// kept, nothing uninstalled), audited `Package:install` with `{"by": "dependency of <package>"}`. One replica does
+    /// it (an advisory try-lock; another returns at once). Active workspaces only, not held by a move; one whose
+    /// packages name one this build does not have is skipped with a warning naming both, never an error at boot. How
+    /// many workspaces gained a package.
+    pub async fn close_installed_packages(&self) -> Result<u64> {
+        // The try-lock of a transaction kept open while the installs run in their own (as the maintenance round's).
+        let mut lock = self.db.pool.begin().await?;
+        let mine: bool = sqlx::query_scalar(
+            "select pg_try_advisory_xact_lock(hashtext('ferrum:closure')) and set_config('idle_in_transaction_session_timeout', '0', true) is not null",
+        )
+        .fetch_one(&mut *lock)
+        .await?;
+        if !mine {
+            return Ok(0);
+        }
+        let mut tx = self.db.system_tx().await?;
+        let workspaces: Vec<(Uuid, String, Vec<String>)> = sqlx::query_as(
+            "select t.id, t.slug, array_agg(p.name order by p.name) from tenant t join installed_package p on p.tenant_id = t.id \
+             where t.status = 'active' and not ferrum_workspace_held(t.id) group by t.id, t.slug",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let catalog = self.registry.catalog();
+        let mut changed = 0;
+        for (tenant, slug, installed) in workspaces {
+            let closure = match catalog.closure(&installed) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(workspace = %slug, "its packages' dependencies are not installed: {e}; this build does not have it");
+                    continue;
+                }
+            };
+            let added: Vec<&String> = closure.iter().filter(|p| !installed.contains(p)).collect();
+            if added.is_empty() {
+                continue;
+            }
+            if let Err(e) = self.install_packages(tenant, &installed).await {
+                tracing::warn!(workspace = %slug, "the packages its packages now depend on did not install: {e}");
+                continue;
+            }
+            let mut tx = self.db.system_tenant_tx(tenant).await?;
+            for p in &added {
+                // The installed package whose new version asks for it.
+                let by = installed.iter().find(|i| catalog.closure(std::slice::from_ref(*i)).is_ok_and(|c| c.contains(p))).cloned().unwrap_or_default();
+                let diff = serde_json::json!({"package": p, "by": format!("dependency of {by}")});
+                crate::audit::record_as(&mut tx, tenant, None, "boot", crate::audit::ADMIN, "Package", Uuid::now_v7(), "install", None, diff).await?;
+            }
+            tx.commit().await?;
+            changed += 1;
+        }
+        let _ = lock.rollback().await;
+        Ok(changed)
+    }
+
     /// Installs packages (and their dependencies) for a tenant. Idempotent; existing role
     /// permissions and seeded records are left untouched so tenant edits survive reinstalls.
     /// Returns what it installed: a package the workspace holds newer than this build's is left
