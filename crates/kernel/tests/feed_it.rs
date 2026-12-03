@@ -24,7 +24,7 @@ events:
   - name: shipped
     label: Shipped
     entity: FeedNote
-    payload: {type: object, properties: {code: {type: string}, pin: {type: string}}}
+    payload: {type: object, properties: {code: {type: string}, pin: {type: string}, carrier: {type: string, x-ferrum-no-record-data: true}}}
 "#;
 
 const NOTE: &str = "name: FeedNote\nlabel: Note\nkind: master\nfields:\n  - {name: body, label: Body, type: data}\n  - {name: pin, label: PIN, type: data, perm_group: vault}\n";
@@ -256,5 +256,24 @@ fn an_agents_poll_loses_no_events_to_its_limits() {
             }
         }
         assert_eq!(seen, made, "every note's event, past 2 records a call and 3 rows a minute (guard: feed-reads-uncapped)");
+    });
+}
+
+/// Re-read M8: for an agent, a declared key that is no field of the event's entity comes only when its declaration says
+/// it carries no record data.
+#[test]
+fn an_agent_gets_only_keys_that_carry_no_record_data_or_are_fields_it_reads() {
+    run(async {
+        let (kit, ws) = workspace("feed-agent-keys").await;
+        let admin = ferrum_testkit::at_screen(&kit.k, &ws.admin).await;
+        let fields = json!({"name": "Keys", "owner": ws.admin.user, "grants": {"entities": {"*": ["read"]}}});
+        let agent = uid(&kit.k.create_agent(&admin, &fields).await.expect("an agent"));
+        let actx = kit.k.agent_ctx(&ws.admin, agent).await.expect("its context");
+        let id = note(kit, &ws.admin, "parcel").await;
+        let cursor = kit.k.feed_head(&actx, &["feedtest.shipped".to_string()]).await.unwrap();
+        shipped(kit, ws.tenant, id, json!({"code": "SHIP-3", "carrier": "Post"})).await;
+        let page = kit.k.poll(&actx, &cursor, None, Some(10_000)).await.unwrap();
+        let payload = page["events"].as_array().unwrap().iter().find(|e| e["topic"] == "feedtest.shipped").expect("the event")["payload"].clone();
+        assert_eq!(payload, json!({"carrier": "Post"}), "code is no field and not marked (guard: agent-payload-marked)");
     });
 }

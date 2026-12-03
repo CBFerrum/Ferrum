@@ -247,6 +247,21 @@ impl Kernel {
                         }
                         None => keys,
                     };
+                    // For an agent, a key that is not a field of the event's entity (a derived value, an event with no
+                    // entity) passes only when its declaration says it carries no record data (re-read M8):
+                    // `x-ferrum-no-record-data: true` on its property.
+                    let fields: std::collections::BTreeSet<String> = ev["entity"]
+                        .as_str()
+                        .and_then(|e| ctx.schema.entity(e))
+                        .map(|ent| ent.def.fields.iter().map(|f| f.name.clone()).collect())
+                        .unwrap_or_default();
+                    let keys = match ctx.agent.is_some() {
+                        true => keys
+                            .into_iter()
+                            .filter(|(k, _)| fields.contains(k) || schema["properties"][k.as_str()]["x-ferrum-no-record-data"] == json!(true))
+                            .collect(),
+                        false => keys,
+                    };
                     ev["payload"] = Value::Object(keys);
                 }
                 ev
