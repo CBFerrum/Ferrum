@@ -424,7 +424,8 @@ async fn customer_token_route(State(app): State<AppContext>, Path(value): Path<S
     let slug = st.shell.workspace(f.key.tenant_id).await?.slug.clone();
     let signed = st.kernel.sign_in_with_code(&slug, &crate::extract::named_address(&a.email), &a.code).await.map_err(|_| invalid_grant())?;
     let user = match signed {
-        ferrum_kernel::auth::SignIn::Session(s) | ferrum_kernel::auth::SignIn::SetupRequired(s) => s.user,
+        // A workspace that requires two-factor is never signed in by a code alone (review M8): only a whole session.
+        ferrum_kernel::auth::SignIn::Session(s) => s.user,
         _ => return Err(invalid_grant()),
     };
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();

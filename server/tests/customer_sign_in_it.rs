@@ -473,3 +473,42 @@ fn a_customer_reads_only_the_declared_columns_of_a_tables_lines() {
         assert!(only_declared(&doc["lines"]), "a read as the customer keeps only the declared columns: {doc:?}");
     });
 }
+
+/// The newest code mailed to `to` (the outbox's mail).
+async fn mailed_code(w: &World, to: &str) -> String {
+    let mut tx = w.k.db.system_tx().await.unwrap();
+    let mail: String =
+        sqlx::query_scalar("select payload::text from outbox where payload::text like $1 and payload::text like '%is your code for%' order by id desc limit 1")
+            .bind(format!("%{to}%"))
+            .fetch_one(&mut *tx)
+            .await
+            .expect("a code was mailed");
+    tx.commit().await.unwrap();
+    let at = mail.find(" is your code for").unwrap();
+    mail[at - 6..at].to_string()
+}
+
+/// Review M8: where the workspace requires two-factor, a code alone opens no door session.
+#[test]
+#[serial]
+fn a_code_alone_opens_no_session_where_two_factor_is_required() {
+    run(|| async {
+        let w = World::new().await;
+        let pk = hosted(&w).await;
+        w.portal_person("pat@acme.test").await;
+        let mut tx = w.k.db.system_tx().await.unwrap();
+        sqlx::query("update tenant set settings = coalesce(settings, '{}'::jsonb) || '{\"require_two_factor\": true}'::jsonb where id = $1")
+            .bind(w.tenant)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let guard = w.solved("customer.code").await;
+        let (status, _, _) = w.door(Method::POST, &pk, "/customer/code", &[("ferrum-guard", &guard)], Some(json!({"email": "pat@acme.test"}))).await;
+        assert_eq!(status, StatusCode::OK);
+        let code = mailed_code(&w, "pat@acme.test").await;
+        let (status, _, body) = w.door(Method::POST, &pk, "/customer/token", &[], Some(json!({"email": "pat@acme.test", "code": code}))).await;
+        // Guard: only `SignIn::Session` in `customer_token_route`.
+        assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "two-factor required: {body}");
+    });
+}
