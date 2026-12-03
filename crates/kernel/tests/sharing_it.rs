@@ -395,7 +395,7 @@ fn a_grantee_sees_only_their_own_share() {
         share(&s.w, &s.own, s.deal, Some(s.bea.user), None, "read", None).await.unwrap();
         let theirs = s.w.k.shares(&s.rep, "S9Deal", s.deal).await.unwrap();
         assert_eq!((theirs["shares"].as_array().unwrap().len(), theirs["can_share"].clone()), (1, json!(false)), "{theirs}");
-        assert_eq!(theirs["shares"][0]["user_id"], json!(s.rep.user));
+        assert_eq!(theirs["shares"][0]["user"], json!(s.rep.user));
         assert_eq!(s.w.k.shares(&s.own, "S9Deal", s.deal).await.unwrap()["shares"].as_array().unwrap().len(), 2);
         let mine = s.w.k.shared_with_me(&s.rep, None).await.unwrap();
         assert_eq!(mine["records"][0]["id"], json!(s.deal));

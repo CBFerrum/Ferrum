@@ -214,14 +214,11 @@ fn as_of_many_returns_only_records_the_caller_reads() {
         let mine = w.deal(&own, "mine", json!({})).await;
         let theirs = w.deal(&other, "theirs", json!({})).await;
         let t = tick().await;
-        let mut tx = w.k.db.tenant_tx(w.tenant).await.unwrap();
-        let docs = w.k.as_of_many(&own, &mut tx, "S9Deal", &[mine, theirs], t).await.unwrap();
-        tx.commit().await.unwrap();
+        let docs = w.k.as_of_many(&own, "S9Deal", &[mine, theirs], t).await.unwrap();
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0]["id"], json!(mine.to_string()));
-        let mut tx = w.k.db.tenant_tx(w.tenant).await.unwrap();
         let many = vec![mine; 2_001];
-        assert!(w.k.as_of_many(&own, &mut tx, "S9Deal", &many, t).await.is_err());
+        assert!(w.k.as_of_many(&own, "S9Deal", &many, t).await.is_err());
     });
 }
 

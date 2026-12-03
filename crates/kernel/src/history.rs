@@ -255,7 +255,15 @@ impl Kernel {
 
     /// Records `ids` of `entity` as they were at `at` (apps' reports), at most [`AS_OF_AT_ONCE`]: only those the caller
     /// sees now and whose rules or line reached them then; each masked as lists are. Refused as [`Kernel::get_as_of`].
-    pub async fn as_of_many(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, ids: &[Uuid], at: DateTime<Utc>) -> Result<Vec<Doc>> {
+    pub async fn as_of_many(&self, ctx: &Ctx, entity: &str, ids: &[Uuid], at: DateTime<Utc>) -> Result<Vec<Doc>> {
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let out = self.as_of_many_tx(ctx, &mut tx, entity, ids, at).await?;
+        tx.commit().await?;
+        Ok(out)
+    }
+
+    /// [`Kernel::as_of_many`] in the caller's transaction.
+    pub async fn as_of_many_tx(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, ids: &[Uuid], at: DateTime<Utc>) -> Result<Vec<Doc>> {
         if ids.len() > AS_OF_AT_ONCE {
             return Err(Error::invalid(format!("ask for at most {AS_OF_AT_ONCE} records at a time")));
         }

@@ -299,7 +299,9 @@ impl Kernel {
             crate::notify::send_kind(tx, ctx.tenant, u, "share", "inapp", &title, None, Some(&s.entity), Some(s.id)).await?;
         }
         let row: Value = sqlx::query_scalar(
-            "select to_jsonb(s) - 'tenant_id' from record_share s where tenant_id = $1 and entity = $2 and record_id = $3 \
+            "select jsonb_build_object('id', s.id, 'user', s.user_id, 'team', case when s.team_id is null then null \
+             else jsonb_build_object('entity', s.team_entity, 'id', s.team_id) end, 'access', s.access, 'until', s.expires_at, 'by', s.created_by, \
+             'created_at', s.created_at) from record_share s where tenant_id = $1 and entity = $2 and record_id = $3 \
              and user_id is not distinct from $4 and team_id is not distinct from $5",
         )
         .bind(ctx.tenant)
@@ -340,6 +342,17 @@ impl Kernel {
         Ok(json!({"removed": true}))
     }
 
+    /// How `ctx` reaches record `id` of `entity` now (S9 §2.4, R15): by a rule, the line or a share; `None` when not at
+    /// all. Read as the system, then judged by [`view_scope`]: an app's own read of something a person keeps (filed mail)
+    /// shows it only for `Reach::Rule`.
+    pub async fn reach(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid) -> Result<Option<crate::ctx::Reach>> {
+        let ent = self.entity(ctx, entity)?;
+        let Some(doc) = self.load_marked(tx, ctx, &ent, id, false).await? else { return Ok(None) };
+        let Ok(mut scope) = view_scope(ctx, &ent, true) else { return Ok(None) };
+        scope.resolve(tx).await?;
+        scope.reached_by(tx, ctx.tenant, &doc).await
+    }
+
     /// Who record `id` is shared with (`ferrum.shares`): every share to someone who may share it; otherwise only the
     /// caller's own and their teams' (a grantee sees only their own share).
     pub async fn shares(&self, ctx: &Ctx, entity: &str, id: Uuid) -> Result<Value> {
@@ -354,7 +367,9 @@ impl Kernel {
             teams = scope.person.and_then(|p| p.team_ids).into_iter().flatten().flat_map(|(_, ids)| ids).collect();
         }
         let rows: Vec<Value> = sqlx::query_scalar(
-            "select to_jsonb(s) - 'tenant_id' from record_share s where s.tenant_id = $1 and s.entity = $2 and s.record_id = $3 \
+            "select jsonb_build_object('id', s.id, 'user', s.user_id, 'team', case when s.team_id is null then null \
+             else jsonb_build_object('entity', s.team_entity, 'id', s.team_id) end, 'access', s.access, 'until', s.expires_at, 'by', s.created_by, \
+             'created_at', s.created_at) from record_share s where s.tenant_id = $1 and s.entity = $2 and s.record_id = $3 \
              and (s.expires_at is null or s.expires_at > now()) and ($4 or s.user_id = $5 or s.team_id = any($6)) order by s.created_at",
         )
         .bind(ctx.tenant)
