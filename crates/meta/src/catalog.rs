@@ -1051,6 +1051,9 @@ pub(crate) fn validate_entity(e: &EntityDef, all: &HashMap<&str, &EntityDef>, cu
                 crate::MAX_PARAM_BYTES >> 20
             ));
         }
+        if let Some(why) = a.params.iter().find_map(crate::types::param_type_problem) {
+            return Err(format!("action {}: {why}", a.name));
+        }
         if let Some(p) = a.params.iter().find(|p| p.secret && !["data", "text"].contains(&p.ptype.as_str())) {
             return Err(format!("action {}: secret parameter '{}' is data or text", a.name, p.name));
         }
@@ -1435,6 +1438,9 @@ pub(crate) fn validate_workflow(wf: &WorkflowDef, entities: &BTreeMap<String, (S
         if let Some(p) = t.params.iter().find(|p| p.name.trim().is_empty() || !names.insert(p.name.as_str())) {
             return Err(format!("transition {}: parameter '{}' is unnamed or named twice", t.action, p.name));
         }
+        if let Some(why) = t.params.iter().find_map(crate::types::param_type_problem) {
+            return Err(format!("transition {}: {why}", t.action));
+        }
         if let Some(p) = t.params.iter().find(|p| p.secret) {
             return Err(format!("transition {}: parameter '{}' cannot be secret: a transition keeps what it is given", t.action, p.name));
         }
@@ -1776,6 +1782,13 @@ mod tests {
         // A secret parameter is text; what is given once is a field of what it returns.
         assert!(with_actions("[{name: redeem, label: Redeem, params: [{name: pin, label: PIN, secret: true}]}]").is_ok());
         assert!(refused("[{name: redeem, label: Redeem, params: [{name: pin, label: PIN, type: int, secret: true}]}]").contains("data or text"));
+        // An unknown type is refused at load, not taken as text (2 Dec, Sign's seal key).
+        let e = refused("[{name: seal, label: Seal, params: [{name: key, label: Key, type: secret}]}]");
+        assert!(e.contains("unknown type secret") && e.contains("secret: true"), "{e}");
+        assert!(refused("[{name: go, label: Go, params: [{name: when, label: When, type: timestamp}]}]").contains("unknown type timestamp"));
+        for t in ["datetime", "email", "currency", "json"] {
+            assert!(with_actions(&format!("[{{name: go, label: Go, params: [{{name: v, label: V, type: {t}}}]}}]")).is_ok(), "{t}: apps declare it");
+        }
         let once = "contract: {returns: {type: object, properties: {code: {type: string}}}, answer_once: {fields: [code]}}";
         assert!(with_actions(&format!("[{{name: issue, label: Issue, {once}}}]")).is_ok());
         assert!(refused(&format!("[{{name: issue, label: Issue, {}}}]", once.replace("[code]", "[pin]"))).contains("answer_once"));

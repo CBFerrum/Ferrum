@@ -47,6 +47,17 @@ for sql, what in [
     found = window.sql_hazards(sql)
     assert len(found) == len(what) and all(f.startswith(w) for f, w in zip(found, what)), (sql, found)
 
+# A validate in the transaction of a drop/add constraint on that table scans under their lock, whatever a marker says.
+together = "alter table t drop constraint c;\nalter table t add constraint c -- window: safe, widens\n  check (x > 0) not valid;\nalter table t validate constraint c;"
+found = window.sql_hazards(together)
+assert len(found) == 1 and found[0].startswith("validates a constraint that holds writes"), found
+assert window.sql_hazards("-- no-transaction\n" + together) == []
+# The kernel's file-scan migrations hold nothing without their markers (the markers answer only the window).
+migrations = Path(window.ROOT) / "crates/kernel/migrations"
+for f in sorted(migrations.glob("2026120100000[6-9]_*.sql")):
+    bare = f.read_text().replace("window: safe", "window: unmarked")
+    assert not [h for h in window.sql_hazards(bare) if window.HOLDS in h], (f.name, window.sql_hazards(bare))
+
 # Entities, as the schema sync makes tables of them.
 old = "- name: A\n  fields:\n    - {name: x, type: data}\n    - {name: y, type: link, to: B}\n- name: Gone\n  fields: []\n"
 assert window.entity_hazards("e.yaml", old, old + "- name: New\n  fields: [{name: z, type: int}]\n") == []

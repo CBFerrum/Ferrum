@@ -79,6 +79,7 @@ pub(crate) fn declare(handler: &dyn JobHandler) {
 /// The kernel's own kinds' handlers.
 fn builtin_handler(kind: &str) -> Option<Arc<dyn JobHandler>> {
     crate::export::handler(kind)
+        .or_else(|| crate::scan::handler(kind))
         .or_else(|| crate::connect::handler(kind))
         .or_else(|| crate::backfill::handler(kind))
         .or_else(|| crate::messages::handler(kind))

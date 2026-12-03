@@ -1791,9 +1791,16 @@ async fn enabled_other(tx: &mut Tx, tenant: Uuid, kind: &str, id: Uuid) -> Resul
         .await?)
 }
 
-/// Enabling a channel where `other` is enabled, without `replace`.
-fn refused_by(kind: &str, other: &str) -> Error {
-    Error::Conflict(format!("the {kind} channel \"{other}\" is enabled: turn it off first, or save this one with replace to turn it off"))
+/// Enabling a channel where `other` (id, name) is enabled, without `replace`: a 409 `conflict` whose `pointer` carries
+/// `{"id", "name"}` of the other, which the server answers as `other` (channel-conflict-field).
+fn refused_by(kind: &str, other: Option<(Uuid, String)>) -> Error {
+    let name = other.as_ref().map_or("another", |o| o.1.as_str());
+    Error::Refused {
+        code: "conflict",
+        status: 409,
+        message: format!("the {kind} channel \"{name}\" is enabled: turn it off first, or save this one with replace to turn it off"),
+        pointer: other.as_ref().map(|(id, name)| json!({"id": id, "name": name}).to_string()),
+    }
 }
 
 /// Where a channel's secrets are kept: the platform's, in the workspace.
@@ -2183,7 +2190,7 @@ impl Kernel {
             && let Some((other, other_name)) = enabled_other(&mut tx, ctx.tenant, &input.kind, id).await?
         {
             if !input.replace {
-                return Err(refused_by(&input.kind, &other_name));
+                return Err(refused_by(&input.kind, Some((other, other_name))));
             }
             sqlx::query("update message_channel set enabled = false where tenant_id = $1 and id = $2").bind(ctx.tenant).bind(other).execute(&mut *tx).await?;
             replaced = Some(json!({"id": other, "name": other_name}));
@@ -2209,7 +2216,7 @@ impl Kernel {
                 let mut tx = self.db.tenant_tx(ctx.tenant).await?;
                 let other = enabled_other(&mut tx, ctx.tenant, &input.kind, id).await?;
                 tx.commit().await?;
-                return Err(refused_by(&input.kind, other.map(|o| o.1).as_deref().unwrap_or("another")));
+                return Err(refused_by(&input.kind, other));
             }
             return Err(e.into());
         }

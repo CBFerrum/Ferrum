@@ -848,6 +848,9 @@ mod tests {
             (M::POST, format!("/api/webhooks/{id}/deliveries/{id}/replay")),
             (M::POST, "/api/capabilities".into()),
             (M::GET, "/api/capabilities/x/invoke".into()),
+            // Files held back by the malware scanner are an administrator's at a screen (S7-P1).
+            (M::GET, "/api/admin/files/quarantined".into()),
+            (M::POST, format!("/api/admin/files/{id}/release")),
         ] {
             assert!(!agent_may_call(&m, &p), "{m} {p}");
         }

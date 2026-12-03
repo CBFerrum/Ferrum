@@ -189,7 +189,7 @@ impl Kernel {
         let row: Option<(Uuid, String, String, i64, String)> = sqlx::query_as(
             "select a.tenant_id, f.file_name, f.content_type, f.size_bytes, f.storage_key from conn_file_address a \
                join file_object f on f.tenant_id = a.tenant_id and f.id = a.file_id join tenant t on t.id = a.tenant_id \
-             where a.id = $1 and a.ended_at is null and a.expires_at > now() and t.status = 'active'",
+             where a.id = $1 and a.ended_at is null and a.expires_at > now() and t.status = 'active' and f.scan_status <> 'infected'",
         )
         .bind(id)
         .fetch_optional(&mut *tx)

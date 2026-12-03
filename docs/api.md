@@ -1269,6 +1269,11 @@ files_deleted, audit_events_redacted, account_erased, not_searched}`. Legal hold
 `/api/admin/legal-holds` (GET → `{holds}`; POST `{email, reason}` or `{entity, record_id, reason}` →
 `{id}`), `POST /api/admin/legal-holds/{id}/release`. Erasure and deletion answer 409 under one.
 
+Files held back by the malware scanner ([operations](operations.md), *Malware scanning*): `GET
+/api/admin/files/quarantined` → `{files: [{id, file_name, entity, record_id, size, scan_finding, scanned_at}]}`; `POST
+/api/admin/files/{id}/release` `{reason}` → 204 (404 unless held back). Reading one answers 403 `quarantined` to whoever
+may read its record, 404 to anyone else; an upload the scanner refuses answers 422 `malware_found`.
+
 Failed events ([events](events.md)): `GET /api/admin/events/dead?limit=` → `{events: [{id, topic,
 entity, record_id, attempts, last_error, created_at, correlation_id}]}`; `POST
 /api/admin/events/{id}/replay`; `GET /api/admin/webhook-deliveries/dead?limit=` → `{deliveries: [{id,
@@ -1918,8 +1923,8 @@ chat-app messages.
 
 **Channel connections** (administrators): `GET|POST /api/admin/messages/channels`, `PUT|DELETE
 /api/admin/messages/channels/{id}` with `{kind: text | chat, name, description, secrets?, enabled?, replace?}`. One
-enabled for each kind: enabling one where another of its kind is enabled is refused (409 naming that channel, also when
-the other was enabled at the same moment) unless `replace` is true, which turns the other off and names it in the audit
+enabled for each kind: enabling one where another of its kind is enabled is refused (409 `conflict` naming that channel
+in its words and as `other: {id, name}`, also when the other was enabled at the same moment) unless `replace` is true, which turns the other off and names it in the audit
 trail; a save with `enabled: false` touches no other channel; `secrets` (`{name: value}`) are kept in the vault and never read back (left out, they stay).
 `description`: `url`, `method` (POST), `headers`, `body` (a JSON template) or `form` (fields), each a template over
 `to` (international form), `text`, `template_name`, `values`, `language`, `from`, `secret.<name>`, `send` (the
