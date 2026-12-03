@@ -1,5 +1,5 @@
 package: studio
-version: 0.1.0
+version: 0.1.1
 label: Studio
 description: Analytics engine, report builder, charts, number cards, dashboards and spaces, all customizable without code
 depends: [core]
@@ -31,3 +31,11 @@ roles:
       - {entity: NumberCard, read: true, write: true, create: true, delete: true, export: true, import: true}
       - {entity: Dashboard, read: true, write: true, create: true, delete: true, export: true, import: true}
       - {entity: Space, read: true, write: true, create: true, delete: true, export: true, import: true}
+
+# Who a Studio item is shared with by address (design S8, 2.1): an erasure takes the person's row off it.
+personal_data:
+  - {entity: Report, match: people.email, erase: [people]}
+  - {entity: DashboardChart, match: people.email, erase: [people]}
+  - {entity: NumberCard, match: people.email, erase: [people]}
+  - {entity: Dashboard, match: people.email, erase: [people]}
+  - {entity: Space, match: people.email, erase: [people]}

@@ -4,9 +4,11 @@
 //! * [`query`] — the compiler: spec + metadata + the caller's permissions → parameterized SQL;
 //! * [`run`] — execution in a read-only transaction and result shaping (pivots, time series, titles);
 //! * [`builder`] — saved reports, charts, number cards, dashboards and spaces;
+//! * [`cache`] — dashboard widgets' values kept a short while per person, and the bounds on reading them;
 //! * [`site`] — the `/api/app/studio/...` endpoints.
 
 pub mod builder;
+pub mod cache;
 pub mod logic;
 pub use ferrum_calc::formula;
 pub mod query;
@@ -112,7 +114,7 @@ impl ReportSource for StudioReports {
 
 /// One workspace's upkeep (docs/app-contract.md, Upkeep): none.
 pub async fn maintenance(_k: &Kernel, _tenant: uuid::Uuid) -> Result<()> {
-    // Nothing is cached or scheduled: every query runs live with the viewer's permissions.
+    // Nothing is scheduled. Dashboard widgets are kept a few minutes per person in memory ([`cache`]), bounded there.
     Ok(())
 }
 

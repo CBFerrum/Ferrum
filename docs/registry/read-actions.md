@@ -211,4 +211,3 @@ commit removes the action from this list or names its test.
 | social | `SocialPost.write` | ? |  |  | — |
 | social | `SocialSet.use_set` | ? |  |  | — |
 | social | `SocialTemplate.use_template` | ? |  |  | — |
-| studio | `Report.run` | ? |  |  | — |
