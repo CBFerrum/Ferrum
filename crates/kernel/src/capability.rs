@@ -367,6 +367,16 @@ fn entity_capabilities(k: &Kernel, ctx: &Ctx, ent: &EffEntity) -> Vec<Capability
             stored.clone(),
             "Cancelled, with its postings reversed by its app, committed with this receipt",
         ));
+        out.push(cap(
+            "amend",
+            Operation::Amend,
+            format!("Amend a cancelled {label}"),
+            Effect::TransactionalAction,
+            "create",
+            by_id(&[]),
+            stored.clone(),
+            "A new draft amending the cancelled record, committed with this receipt",
+        ));
     }
     for a in &ent.def.actions {
         // An action meant only for code stays out, unless its app says what it promises.
@@ -558,7 +568,71 @@ fn platform_capabilities() -> Vec<Capability> {
     );
     // A provider has no key of ours: a send whose outcome is unknown is settled by a person from the log.
     message.unknown_outcome = UnknownOutcome::Manual;
-    vec![notify, mail, marketing, call, message]
+    // A record's comments, assignments and tags (AG-8): rights are asked as each runs (the record read, the entity
+    // written for tags), so they are listed to everyone. Each stays in the installation (an assignment tells its
+    // person in the app only).
+    let on_record = |extra: Vec<(&str, Value)>, required: &[&str]| {
+        let mut props = Map::from_iter([
+            ("entity".to_string(), json!({"type": "string", "description": "The record's entity"})),
+            ("id".to_string(), json!({"type": "string", "format": "uuid", "description": "The record"})),
+        ]);
+        props.extend(extra.into_iter().map(|(k, v)| (k.to_string(), v)));
+        object_schema(props, ["entity", "id"].iter().chain(required).map(|r| r.to_string()).collect())
+    };
+    let comment = capability(
+        "ferrum.comment".into(),
+        version,
+        "ferrum",
+        None,
+        Operation::Comment,
+        "Comment on a record".into(),
+        Effect::TransactionalAction,
+        vec![],
+        on_record(
+            vec![
+                ("body", json!({"type": "string", "minLength": 1, "maxLength": 20000})),
+                ("mentions", json!({"type": "array", "maxItems": 20, "items": {"type": "string", "format": "uuid"}})),
+            ],
+            &["body"],
+        ),
+        json!({"type": "object", "properties": {"comment_id": {"type": "string"}}}),
+        "The comment is on the record, committed with this receipt",
+    );
+    let assign = capability(
+        "ferrum.assign".into(),
+        version,
+        "ferrum",
+        None,
+        Operation::Assign,
+        "Assign a record to a person".into(),
+        Effect::TransactionalAction,
+        vec![],
+        on_record(
+            vec![
+                ("user", json!({"type": "string", "format": "uuid"})),
+                ("note", json!({"type": "string", "maxLength": 2000})),
+                ("due_date", json!({"type": "string", "format": "date"})),
+                ("priority", json!({"enum": ["Low", "Medium", "High"]})),
+            ],
+            &["user"],
+        ),
+        json!({"type": "object", "properties": {"assignment_id": {"type": "string"}}}),
+        "The record is assigned and its person told in the app, committed with this receipt",
+    );
+    let tags = capability(
+        "ferrum.tags".into(),
+        version,
+        "ferrum",
+        None,
+        Operation::Tags,
+        "Replace a record's tags".into(),
+        Effect::TransactionalAction,
+        vec![],
+        on_record(vec![("tags", json!({"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 60}}))], &["tags"]),
+        json!({"type": "object", "properties": {"tags": {"type": "array"}}}),
+        "The record's tags are these, committed with this receipt",
+    );
+    vec![notify, mail, marketing, call, message, comment, assign, tags]
 }
 
 impl Kernel {
@@ -1055,6 +1129,41 @@ impl Kernel {
             }
             Operation::Action(name) => self.run_action_tx(ctx, tx, entity, id()?, name, &Value::Object(object("params")?)).await?,
             Operation::Transition(name) => record(self.transition_tx(ctx, tx, entity, id()?, name, version).await?),
+            Operation::Amend => record(self.amend_tx(ctx, tx, entity, id()?).await?),
+            Operation::Comment | Operation::Assign | Operation::Tags => {
+                // The record is named in the input: these are the platform's, on any entity.
+                let on =
+                    input.get("entity").and_then(Value::as_str).ok_or_else(|| refused(Code::SchemaInvalid, "entity is required").into_pointer("/entity"))?;
+                let text = |k: &str| input.get(k).and_then(Value::as_str);
+                let ids = |k: &str| -> Vec<Uuid> {
+                    input.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str()?.parse().ok()).collect()).unwrap_or_default()
+                };
+                match &cap.operation {
+                    Operation::Comment => {
+                        json!({"comment_id": self.add_comment_tx(ctx, tx, on, id()?, text("body").unwrap_or_default(), &ids("mentions"), false).await?})
+                    }
+                    Operation::Assign => {
+                        let user: Uuid = text("user")
+                            .and_then(|s| s.parse().ok())
+                            .ok_or_else(|| refused(Code::SchemaInvalid, "user must be a person's id").into_pointer("/user"))?;
+                        let due = match text("due_date") {
+                            Some(d) => Some(
+                                d.parse::<chrono::NaiveDate>().map_err(|_| refused(Code::SchemaInvalid, "due_date is YYYY-MM-DD").into_pointer("/due_date"))?,
+                            ),
+                            None => None,
+                        };
+                        json!({"assignment_id": self.assign_tx(ctx, tx, on, id()?, user, text("note"), due, text("priority")).await?})
+                    }
+                    _ => {
+                        let tags: Vec<String> = input
+                            .get("tags")
+                            .and_then(Value::as_array)
+                            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                            .unwrap_or_default();
+                        json!({"tags": self.set_tags_tx(ctx, tx, on, id()?, &tags).await?})
+                    }
+                }
+            }
             Operation::Notify => {
                 let user: Uuid = input
                     .get("user")

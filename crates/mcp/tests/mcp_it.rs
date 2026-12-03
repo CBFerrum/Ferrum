@@ -554,3 +554,89 @@ fn results_are_marked_as_data() {
         }
     });
 }
+
+// ───────────── AG-8: amend, comment, assign and tags are operations ─────────────
+
+impl Shop {
+    /// Receipts kept under `capability` in this workspace.
+    async fn receipts(&self, capability: &str) -> i64 {
+        let mut tx = self.k.db.tenant_tx(self.a.ctx.tenant).await.unwrap();
+        let n: i64 = sqlx::query_scalar("select count(*) from logic_effect where tenant_id = $1 and capability = $2")
+            .bind(self.a.ctx.tenant)
+            .bind(capability)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        n
+    }
+}
+
+#[test]
+fn amend_comment_assign_tags_are_operations() {
+    run(async {
+        let mut s = shop("ag8-ops").await;
+        let invoice = s.draft_invoice("ag8-ops-invoice").await;
+        let on = |extra: Value, key: &str| {
+            let mut args = json!({"entity": "SalesInvoice", "id": invoice, "idempotency_key": key});
+            args.as_object_mut().unwrap().extend(extra.as_object().cloned().unwrap_or_default());
+            args
+        };
+        let c = s.a.tool("add_comment", on(json!({"body": "Checked the prices"}), "ag8-comment-1")).await;
+        assert_eq!(c["capability"], json!("ferrum.comment"), "{c}");
+        assert!(c["result"]["comment_id"].is_string(), "{c}");
+        assert_eq!(s.receipts("ferrum.comment").await, 1, "a receipt kept (guard: comment-through-gate)");
+        let me = s.a.ctx.user;
+        let a = s.a.tool("assign_record", on(json!({"user": me, "note": "Chase it"}), "ag8-assign-1")).await;
+        assert_eq!((a["capability"].clone(), a["result"]["assignment_id"].is_string()), (json!("ferrum.assign"), true), "{a}");
+        let t = s.a.tool("set_tags", on(json!({"tags": ["urgent"]}), "ag8-tags-01")).await;
+        assert_eq!((t["capability"].clone(), t["result"]["tags"].clone()), (json!("ferrum.tags"), json!(["urgent"])), "{t}");
+        s.a.tool("submit_record", on(json!({}), "ag8-submit-1")).await;
+        s.a.tool("cancel_record", on(json!({}), "ag8-cancel-1")).await;
+        let amended = s.a.tool("amend_record", on(json!({}), "ag8-amend-01")).await;
+        assert_eq!(amended["capability"], json!("selling.sales_invoice.amend"), "{amended}");
+        assert!(amended["result"]["id"].is_string() && amended["result"]["id"] != json!(invoice), "a new draft: {amended}");
+        assert_eq!((s.receipts("ferrum.assign").await, s.receipts("ferrum.tags").await, s.receipts("selling.sales_invoice.amend").await), (1, 1, 1));
+    });
+}
+
+#[test]
+fn the_old_functions_behave_as_before() {
+    run(async {
+        let mut s = shop("ag8-old").await;
+        let invoice = s.draft_invoice("ag8-old-invoice").await;
+        let id: uuid::Uuid = invoice.parse().unwrap();
+        let (k, ctx) = (s.k.clone(), s.a.ctx.clone());
+        k.add_comment(&ctx, "SalesInvoice", id, "As before", &[]).await.expect("a comment");
+        assert_eq!(k.comments(&ctx, "SalesInvoice", id).await.unwrap().len(), 1);
+        k.assign(&ctx, "SalesInvoice", id, ctx.user, Some("Mine"), None, None).await.expect("assigned");
+        assert_eq!(k.assignments(&ctx, "SalesInvoice", id).await.unwrap().len(), 1);
+        assert_eq!(
+            k.set_tags(&ctx, "SalesInvoice", id, &["Later".to_string(), "later".to_string()]).await.unwrap(),
+            vec!["Later".to_string()],
+            "normalised once"
+        );
+        k.submit(&ctx, "SalesInvoice", id, None).await.expect("submitted");
+        k.cancel(&ctx, "SalesInvoice", id, None).await.expect("cancelled");
+        let amended = k.amend(&ctx, "SalesInvoice", id).await.expect("amended");
+        assert_ne!(amended.get("id"), Some(&json!(invoice)));
+        assert_eq!(s.receipts("ferrum.comment").await + s.receipts("ferrum.tags").await, 0, "called directly they keep no receipt");
+    });
+}
+
+#[test]
+fn their_receipts_repeat_by_key() {
+    run(async {
+        let mut s = shop("ag8-repeat").await;
+        let invoice = s.draft_invoice("ag8-repeat-invoice").await;
+        let comment = json!({"entity": "SalesInvoice", "id": invoice, "body": "Once", "idempotency_key": "ag8-repeat-c1"});
+        let first = s.a.tool("add_comment", comment.clone()).await;
+        let again = s.a.tool("add_comment", comment).await;
+        assert_eq!((first["repeated"].clone(), again["repeated"].clone()), (json!(false), json!(true)));
+        let id: uuid::Uuid = invoice.parse().unwrap();
+        assert_eq!(s.k.comments(&s.a.ctx, "SalesInvoice", id).await.unwrap().len(), 1, "commented once");
+        s.a.tool("set_tags", json!({"entity": "SalesInvoice", "id": invoice, "tags": ["a"], "idempotency_key": "ag8-repeat-t1"})).await;
+        let other = s.a.tool_err("set_tags", json!({"entity": "SalesInvoice", "id": invoice, "tags": ["b"], "idempotency_key": "ag8-repeat-t1"})).await;
+        assert_eq!(other["error"], json!("input_changed"), "{other}");
+    });
+}

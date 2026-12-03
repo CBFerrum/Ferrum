@@ -234,6 +234,15 @@ impl Kernel {
     /// record's shared comments are then told. What an outside person writes is shared whatever they ask, needs their
     /// rule to say `add`, and tells the record's followers (its members).
     pub async fn add_comment_shared(&self, ctx: &Ctx, entity: &str, id: Uuid, body: &str, mentions: &[Uuid], shared: bool) -> Result<Uuid> {
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let cid = self.add_comment_tx(ctx, &mut tx, entity, id, body, mentions, shared).await?;
+        tx.commit().await?;
+        Ok(cid)
+    }
+
+    /// [`Kernel::add_comment_shared`] in the caller's transaction: what `ferrum.comment` carries out (AG-8).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn add_comment_tx(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, body: &str, mentions: &[Uuid], shared: bool) -> Result<Uuid> {
         let body = body.trim();
         if body.is_empty() || body.chars().count() > 20_000 {
             return Err(Error::field("body", "a comment needs 1 to 20000 characters"));
@@ -257,7 +266,6 @@ impl Kernel {
         let what = format!("{} {}", label(ctx, entity), title);
         let snippet: String = body.chars().take(200).collect();
         let cid = Uuid::now_v7();
-        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         sqlx::query("insert into record_comment (tenant_id, id, entity, record_id, body, created_by, shared) values ($1, $2, $3, $4, $5, $6, $7)")
             .bind(ctx.tenant)
             .bind(cid)
@@ -266,11 +274,11 @@ impl Kernel {
             .bind(body)
             .bind(ctx.user)
             .bind(shared)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         for &u in &notify_users {
             notify::send_kind(
-                &mut tx,
+                tx,
                 ctx.tenant,
                 u,
                 "mention",
@@ -282,10 +290,10 @@ impl Kernel {
             )
             .await?;
         }
-        for u in followers(&mut tx, ctx.tenant, entity, id, ctx.user).await? {
+        for u in followers(tx, ctx.tenant, entity, id, ctx.user).await? {
             if !notify_users.contains(&u) {
                 notify::send_kind(
-                    &mut tx,
+                    tx,
                     ctx.tenant,
                     u,
                     "comment",
@@ -301,13 +309,12 @@ impl Kernel {
         if ctx.outside {
             // What an outside person writes is for the record's members, who follow it; they follow nothing.
         } else {
-            follow_tx(&mut tx, ctx.tenant, entity, id, ctx.user).await?;
+            follow_tx(tx, ctx.tenant, entity, id, ctx.user).await?;
             if shared {
-                self.tell_outside(ctx, &mut tx, entity, id, &title, body).await?;
+                self.tell_outside(ctx, tx, entity, id, &title, body).await?;
             }
         }
-        announce(&mut tx, ctx.tenant, entity, id, "commented", ctx.user).await?;
-        tx.commit().await?;
+        announce(tx, ctx.tenant, entity, id, "commented", ctx.user).await?;
         Ok(cid)
     }
 
@@ -448,6 +455,25 @@ impl Kernel {
         due: Option<chrono::NaiveDate>,
         priority: Option<&str>,
     ) -> Result<Uuid> {
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let aid = self.assign_tx(ctx, &mut tx, entity, id, user, note, due, priority).await?;
+        tx.commit().await?;
+        Ok(aid)
+    }
+
+    /// [`Kernel::assign`] in the caller's transaction: what `ferrum.assign` carries out (AG-8).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn assign_tx(
+        &self,
+        ctx: &Ctx,
+        tx: &mut Tx,
+        entity: &str,
+        id: Uuid,
+        user: Uuid,
+        note: Option<&str>,
+        due: Option<chrono::NaiveDate>,
+        priority: Option<&str>,
+    ) -> Result<Uuid> {
         if ctx.user.is_nil() && !ctx.is_system {
             return Err(Error::Forbidden("assignments need a signed-in user".into()));
         }
@@ -464,7 +490,6 @@ impl Kernel {
         }
         let what = format!("{} {}", label(ctx, entity), record_title(ctx, entity, &doc));
         let aid = Uuid::now_v7();
-        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         let inserted = sqlx::query(
             "insert into record_assignment (tenant_id, id, entity, record_id, user_id, assigned_by, note, due_date, priority) \
              values ($1, $2, $3, $4, $5, $6, $7, $8, $9) on conflict do nothing",
@@ -478,7 +503,7 @@ impl Kernel {
         .bind(note)
         .bind(due)
         .bind(priority)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?
         .rows_affected();
         if inserted == 0 {
@@ -486,12 +511,11 @@ impl Kernel {
         }
         if user != ctx.user {
             let by = if ctx.full_name.is_empty() { "Someone".to_string() } else { ctx.full_name.clone() };
-            notify::send_kind(&mut tx, ctx.tenant, user, "assignment", "inapp", &format!("{by} assigned {what} to you"), note, Some(entity), Some(id)).await?;
+            notify::send_kind(tx, ctx.tenant, user, "assignment", "inapp", &format!("{by} assigned {what} to you"), note, Some(entity), Some(id)).await?;
         }
-        follow_tx(&mut tx, ctx.tenant, entity, id, user).await?;
-        crate::audit::record(&mut tx, ctx, entity, id, "assign", None, json!({"user": user, "assignment": aid})).await?;
-        announce(&mut tx, ctx.tenant, entity, id, "assigned", ctx.user).await?;
-        tx.commit().await?;
+        follow_tx(tx, ctx.tenant, entity, id, user).await?;
+        crate::audit::record(tx, ctx, entity, id, "assign", None, json!({"user": user, "assignment": aid})).await?;
+        announce(tx, ctx.tenant, entity, id, "assigned", ctx.user).await?;
         Ok(aid)
     }
 
@@ -696,6 +720,14 @@ impl Kernel {
 
     /// Replaces a record's tags (needs write access to the entity and the record).
     pub async fn set_tags(&self, ctx: &Ctx, entity: &str, id: Uuid, tags: &[String]) -> Result<Vec<String>> {
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let tags = self.set_tags_tx(ctx, &mut tx, entity, id, tags).await?;
+        tx.commit().await?;
+        Ok(tags)
+    }
+
+    /// [`Kernel::set_tags`] in the caller's transaction: what `ferrum.tags` carries out (AG-8).
+    pub(crate) async fn set_tags_tx(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, tags: &[String]) -> Result<Vec<String>> {
         ctx.require(entity, Action::Write)?;
         self.readable(ctx, entity, id).await?;
         let mut clean: Vec<String> = Vec::new();
@@ -708,13 +740,12 @@ impl Kernel {
         if clean.len() > MAX_TAGS {
             return Err(Error::field("tags", format!("at most {MAX_TAGS} tags per record")));
         }
-        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         sqlx::query("delete from record_tag where tenant_id = $1 and entity = $2 and record_id = $3 and not (tag = any($4))")
             .bind(ctx.tenant)
             .bind(entity)
             .bind(id)
             .bind(&clean)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         sqlx::query(
             "insert into record_tag (tenant_id, entity, record_id, tag, created_by) select $1, $2, $3, t, $5 from unnest($4::text[]) t on conflict do nothing",
@@ -724,12 +755,10 @@ impl Kernel {
         .bind(id)
         .bind(&clean)
         .bind(ctx.user)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        announce(&mut tx, ctx.tenant, entity, id, "tagged", ctx.user).await?;
-        let tags = tags_tx(&mut tx, ctx.tenant, entity, id).await?;
-        tx.commit().await?;
-        Ok(tags)
+        announce(tx, ctx.tenant, entity, id, "tagged", ctx.user).await?;
+        tags_tx(tx, ctx.tenant, entity, id).await
     }
 
     /// Adds and removes tags on a record in the caller's transaction (BD-43): an app tagging what it saves. Asked as

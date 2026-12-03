@@ -1043,17 +1043,22 @@ impl Kernel {
     pub async fn amend(&self, ctx: &Ctx, entity: &str, id: Uuid) -> Result<Doc> {
         with_retry(|| async {
             let mut tx = self.db.tenant_tx(ctx.tenant).await?;
-            let ent = self.entity(ctx, entity)?;
-            let src = self.get_tx(ctx, &mut tx, entity, id, true).await?;
-            if docstatus_of(&src) != 2 {
-                return Err(Error::invalid("only cancelled documents can be amended"));
-            }
-            let input = copy_for_new(&ent, &ctx.schema, &src);
-            let doc = self.insert_inner(ctx, &mut tx, entity, input, Some(id)).await?;
+            let doc = self.amend_tx(ctx, &mut tx, entity, id).await?;
             tx.commit().await?;
             Ok(doc)
         })
         .await
+    }
+
+    /// [`Kernel::amend`] in the caller's transaction: what `{pkg}.{entity}.amend` carries out (AG-8).
+    pub async fn amend_tx(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid) -> Result<Doc> {
+        let ent = self.entity(ctx, entity)?;
+        let src = self.get_tx(ctx, tx, entity, id, true).await?;
+        if docstatus_of(&src) != 2 {
+            return Err(Error::invalid("only cancelled documents can be amended"));
+        }
+        let input = copy_for_new(&ent, &ctx.schema, &src);
+        self.insert_inner(ctx, tx, entity, input, Some(id)).await
     }
 
     /// Runs a custom action declared in metadata: implemented by a hook, or set up by configuration (actions.rs).

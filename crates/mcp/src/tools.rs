@@ -187,8 +187,8 @@ pub(crate) fn tools(ctx: &Ctx) -> Vec<Value> {
             "amend_record",
             "Amend document",
             "Create an editable draft copy of a cancelled document.",
-            json!({"entity": entity_prop(), "id": id_prop()}),
-            &["entity", "id"],
+            json!({"entity": entity_prop(), "id": id_prop(), "idempotency_key": key_prop()}),
+            &["entity", "id", "idempotency_key"],
             false,
             false,
             false,
@@ -286,8 +286,8 @@ pub(crate) fn tools(ctx: &Ctx) -> Vec<Value> {
             "Comment on a record",
             "Adds a comment (markdown) to any record you can read. Mention people by user id in `mentions` to notify them; followers are notified too.",
             json!({"entity": entity_prop(), "id": id_prop(), "body": {"type": "string", "maxLength": 20000},
-                   "mentions": {"type": "array", "items": {"type": "string", "format": "uuid"}, "maxItems": 20}}),
-            &["entity", "id", "body"],
+                   "mentions": {"type": "array", "items": {"type": "string", "format": "uuid"}, "maxItems": 20}, "idempotency_key": key_prop()}),
+            &["entity", "id", "body", "idempotency_key"],
             false,
             false,
             false,
@@ -297,8 +297,9 @@ pub(crate) fn tools(ctx: &Ctx) -> Vec<Value> {
             "Assign a record",
             "Assigns a record to a user as a to-do (they must be able to open it); they are notified.",
             json!({"entity": entity_prop(), "id": id_prop(), "user": {"type": "string", "format": "uuid"}, "note": {"type": "string", "maxLength": 2000},
-                   "due_date": {"type": "string", "format": "date"}, "priority": {"type": "string", "enum": ["Low", "Medium", "High"]}}),
-            &["entity", "id", "user"],
+                   "due_date": {"type": "string", "format": "date"}, "priority": {"type": "string", "enum": ["Low", "Medium", "High"]},
+                   "idempotency_key": key_prop()}),
+            &["entity", "id", "user", "idempotency_key"],
             false,
             false,
             false,
@@ -317,8 +318,9 @@ pub(crate) fn tools(ctx: &Ctx) -> Vec<Value> {
             "set_tags",
             "Tag a record",
             "Replaces a record's tags (needs write access). List records by tag with the filter [\"_tag\", \"=\", \"name\"].",
-            json!({"entity": entity_prop(), "id": id_prop(), "tags": {"type": "array", "items": {"type": "string", "maxLength": 60}, "maxItems": 20}}),
-            &["entity", "id", "tags"],
+            json!({"entity": entity_prop(), "id": id_prop(), "tags": {"type": "array", "items": {"type": "string", "maxLength": 60}, "maxItems": 20},
+                   "idempotency_key": key_prop()}),
+            &["entity", "id", "tags", "idempotency_key"],
             false,
             false,
             true,
@@ -371,7 +373,11 @@ fn output_schema(tool: &str) -> Value {
         | "cancel_record"
         | "run_action"
         | "workflow_transition"
-        | "invoke_capability" => obj(
+        | "invoke_capability"
+        | "amend_record"
+        | "add_comment"
+        | "assign_record"
+        | "set_tags" => obj(
             json!({
                 "capability": {"type": "string"},
                 "version": {"type": "string"},
@@ -398,10 +404,7 @@ fn output_schema(tool: &str) -> Value {
         "get_collaboration" => {
             obj(json!({"comments": {"type": "array"}, "assignments": {"type": "array"}, "tags": {"type": "array"}}), &["comments", "assignments", "tags"])
         }
-        "add_comment" => obj(json!({"comment_id": {"type": "string", "format": "uuid"}}), &["comment_id"]),
-        "assign_record" => obj(json!({"assignment_id": {"type": "string", "format": "uuid"}}), &["assignment_id"]),
         "my_assignments" => obj(json!({"assignments": {"type": "array"}}), &["assignments"]),
-        "set_tags" => obj(json!({"tags": {"type": "array", "items": {"type": "string"}}}), &["tags"]),
         "customize_entity" => obj(json!({"customization_id": {"type": "string"}, "message": {"type": "string"}}), &["customization_id"]),
         // get_record, preview_record, amend_record (a record: describe_entity's output_schema), run_report, get_audit_trail.
         _ => object,
@@ -571,7 +574,7 @@ async fn run_tool(k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Result<Val
             let op = format!("transition.{}", arg(args, "action")?);
             write(k, ctx, args, &op, json!({"id": uuid_arg(args, "id")?, "expected_version": version_arg(args)})).await
         }
-        "amend_record" => Ok(record(k.amend(ctx, arg(args, "entity")?, uuid_arg(args, "id")?).await?)),
+        "amend_record" => write(k, ctx, args, "amend", json!({"id": uuid_arg(args, "id")?})).await,
         "run_action" => {
             let ent = entity_of(ctx, arg(args, "entity")?)?;
             let action = arg(args, "action")?;
@@ -617,28 +620,22 @@ async fn run_tool(k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Result<Val
                 json!({"comments": k.comments(ctx, entity, id).await?, "assignments": k.assignments(ctx, entity, id).await?, "tags": k.tags(ctx, entity, id).await?}),
             )
         }
-        "add_comment" => {
-            let mentions: Vec<Uuid> =
-                args.get("mentions").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str()?.parse().ok()).collect()).unwrap_or_default();
-            let id = k.add_comment(ctx, arg(args, "entity")?, uuid_arg(args, "id")?, arg(args, "body")?, &mentions).await?;
-            Ok(json!({"comment_id": id}))
-        }
-        "assign_record" => {
-            let due = match args.get("due_date").and_then(Value::as_str) {
-                Some(d) => Some(d.parse::<chrono::NaiveDate>().map_err(|_| Fail::Tool(Error::invalid("due_date must be YYYY-MM-DD")))?),
-                None => None,
+        // A record's comments, assignments and tags are operations too (AG-8): through the gate, under the key.
+        "add_comment" | "assign_record" | "set_tags" => {
+            let (capability, fields): (&str, &[&str]) = match name {
+                "add_comment" => ("ferrum.comment", &["body", "mentions"]),
+                "assign_record" => ("ferrum.assign", &["user", "note", "due_date", "priority"]),
+                _ => ("ferrum.tags", &["tags"]),
             };
-            let note = args.get("note").and_then(Value::as_str);
-            let priority = args.get("priority").and_then(Value::as_str);
-            let id = k.assign(ctx, arg(args, "entity")?, uuid_arg(args, "id")?, uuid_arg(args, "user")?, note, due, priority).await?;
-            Ok(json!({"assignment_id": id}))
+            let mut input = json!({"entity": entity_of(ctx, arg(args, "entity")?)?.def.name, "id": uuid_arg(args, "id")?});
+            for f in fields {
+                if let Some(v) = args.get(*f).filter(|v| !v.is_null()) {
+                    input[*f] = v.clone();
+                }
+            }
+            keyed(k, ctx, args, Invocation::new(capability, input)).await
         }
         "my_assignments" => Ok(json!({"assignments": k.my_assignments(ctx, args.get("status").and_then(Value::as_str)).await?})),
-        "set_tags" => {
-            let tags: Vec<String> =
-                args.get("tags").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
-            Ok(json!({"tags": k.set_tags(ctx, arg(args, "entity")?, uuid_arg(args, "id")?, &tags).await?}))
-        }
         "customize_entity" if ctx.is_admin => {
             let op: OverlayOp = serde_json::from_value(args.get("op").cloned().unwrap_or(Value::Null))
                 .map_err(|e| Fail::Tool(Error::invalid(format!("invalid customization op: {e}"))))?;
@@ -659,6 +656,15 @@ async fn write(k: &Kernel, ctx: &Ctx, args: &Value, op: &str, input: Value) -> R
     let ent = entity_of(ctx, arg(args, "entity")?)?;
     let inv = Invocation::new(format!("{}.{}.{op}", ent.package, snake(&ent.def.name)), input).key(key);
     gated(k, ctx, args, inv).await
+}
+
+/// `inv` through the gate under the required idempotency key.
+async fn keyed(k: &Kernel, ctx: &Ctx, args: &Value, inv: Invocation) -> Result<Value, Fail> {
+    let key = arg(args, "idempotency_key")?;
+    if !(8..=200).contains(&key.chars().count()) {
+        return Err(Fail::Tool(Error::invalid("idempotency_key must be 8 to 200 characters")));
+    }
+    receipt(k.invoke(ctx, inv.key(key)).await?)
 }
 
 /// `inv` through the gate, or tried when `dry_run` (A5.5): what it would change, kept nowhere.

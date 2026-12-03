@@ -548,6 +548,8 @@ fn own_classes<'a>(e: &'a EffEntity, op: &Operation, input: &Value) -> Option<(B
     let (name, events): (String, Vec<&str>) = match op {
         Operation::Create if submit => ("create".into(), vec!["created", "submitted"]),
         Operation::Create => ("create".into(), vec!["created"]),
+        // A new draft of a cancelled document, classed as its create and its submit (AG-8: the more cautious).
+        Operation::Amend => ("create".into(), vec!["created"]),
         Operation::Update => ("update".into(), vec!["updated"]),
         Operation::Delete => ("delete".into(), vec!["deleted"]),
         Operation::Submit => ("submit".into(), vec!["submitted"]),
@@ -561,7 +563,9 @@ fn own_classes<'a>(e: &'a EffEntity, op: &Operation, input: &Value) -> Option<(B
         _ => vec![],
     };
     let docstatus = |to: &str| wf.and_then(|w| w.states.iter().find(|s| s.name == to)).map(|s| s.docstatus);
-    let submits = matches!(op, Operation::Submit) || (matches!(op, Operation::Create) && submit) || transitions.iter().any(|t| docstatus(&t.to) == Some(1));
+    let submits = matches!(op, Operation::Submit | Operation::Amend)
+        || (matches!(op, Operation::Create) && submit)
+        || transitions.iter().any(|t| docstatus(&t.to) == Some(1));
     let cancels = matches!(op, Operation::Cancel) || transitions.iter().any(|t| docstatus(&t.to) == Some(2));
     if matches!(op, Operation::Delete) || cancels {
         out.insert(Class::Destructive);

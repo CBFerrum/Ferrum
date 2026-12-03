@@ -102,6 +102,14 @@ pub enum Operation {
     Message,
     /// An operation of one of the workspace's connections (the kernel's `connections`).
     Call,
+    /// A new draft amending a cancelled document (AG-8).
+    Amend,
+    /// A comment on a record (`ferrum.comment`).
+    Comment,
+    /// A record assigned to a person (`ferrum.assign`).
+    Assign,
+    /// A record's tags replaced (`ferrum.tags`).
+    Tags,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
