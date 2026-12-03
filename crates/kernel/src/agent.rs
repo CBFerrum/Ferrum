@@ -616,6 +616,10 @@ pub struct KernelConsumers {
     automations: Vec<(String, String, Vec<Value>)>,
     /// The capabilities an `invoke` effect names, where the workspace has them.
     capabilities: BTreeMap<String, ferrum_logic::capability::Capability>,
+    /// The automations' events being classed further up this question: an automation reacting to its own event (a
+    /// `set_fields` on `updated`) adds no class the first pass has not, so a cycle counts once rather than reaching the
+    /// depth limit (which stays for chains genuinely deeper than it).
+    on_path: std::sync::Mutex<BTreeSet<String>>,
 }
 
 impl std::fmt::Debug for KernelConsumers {
@@ -696,7 +700,7 @@ impl KernelConsumers {
         }
         let sys = Ctx::system(tenant, schema.clone());
         let capabilities = ids.into_iter().filter_map(|id| k.capability_as(&sys, &id, true).ok().map(|c| (id, c))).collect();
-        Ok(KernelConsumers { schema: schema.clone(), topics: answers, webhooks, automations, capabilities })
+        Ok(KernelConsumers { schema: schema.clone(), topics: answers, webhooks, automations, capabilities, on_path: Default::default() })
     }
 
     /// What consumes `topic` but the workspace's automations: the kernel's own topics as §2.3 says, its sinks and
@@ -729,11 +733,17 @@ impl KernelConsumers {
 
 impl ferrum_meta::agents::Consumers for KernelConsumers {
     fn of(&self, schema: &ferrum_meta::Schema, entity: &str, event: &str, depth: u8) -> BTreeSet<Class> {
-        let mut out = self.topic(&format!("{entity}.{event}"));
+        let topic = format!("{entity}.{event}");
+        let mut out = self.topic(&topic);
         if let Some(e) = schema.entity(entity) {
+            // Already being classed further up: its classes are counted there.
+            if !self.on_path.lock().unwrap_or_else(|p| p.into_inner()).insert(topic.clone()) {
+                return out;
+            }
             for (_, _, actions) in self.automations.iter().filter(|a| a.0 == entity && a.1 == event) {
                 out.extend(ferrum_meta::agents::effects_classes(schema, e, actions, self, depth));
             }
+            self.on_path.lock().unwrap_or_else(|p| p.into_inner()).remove(&topic);
         }
         out
     }

@@ -418,6 +418,7 @@ impl crate::Kernel {
         crate::registry::Registry::bump_version(&mut tx, ctx.tenant).await?;
         crate::audit::record_admin(&mut tx, ctx, "Tenant", ctx.tenant, "api_level", None, serde_json::json!({"app": app, "from": was, "to": level})).await?;
         tx.commit().await?;
+        self.registry.invalidate(ctx.tenant);
         Ok(serde_json::json!({"app": app, "level": level, "was": was}))
     }
 }

@@ -2197,6 +2197,18 @@ impl Kernel {
         let push = |errors: &mut Vec<FieldError>, f: &str, m: String| errors.push(FieldError::new(f, m).at(at));
         for f in ent.value_fields().filter(|f| f.ftype == FieldType::Link) {
             let Some((id, target)) = link_target(ctx, f, doc, old) else { continue };
+            // An identity field names a person of this workspace by id (APIQ-2): `User` is no package's entity.
+            if target.is_none() && f.identity.is_some() && f.to.as_deref() == Some("User") {
+                let person: bool = sqlx::query_scalar("select exists (select 1 from app_user where tenant_id = $1 and id = $2)")
+                    .bind(ctx.tenant)
+                    .bind(id)
+                    .fetch_one(&mut **tx)
+                    .await?;
+                if !person {
+                    push(errors, &f.name, "names no person of this workspace".into());
+                }
+                continue;
+            }
             let Some(target) = target else {
                 push(errors, &f.name, "links to an entity that is not installed".into());
                 continue;

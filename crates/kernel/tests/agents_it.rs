@@ -79,6 +79,11 @@ async fn make(k: &Kernel, ctx: &Ctx, v: Value) -> Uuid {
 }
 
 async fn settings(k: &Kernel, admin: &Ctx, agents: Value) {
+    // The patch replaces the whole setting: agents stay on (the suite's workspace has them on) unless it says otherwise.
+    let mut agents = agents;
+    if agents.get("enabled").is_none() {
+        agents["enabled"] = json!(true);
+    }
     let patch = json!({"agents": agents});
     k.update_tenant_settings(admin, patch.as_object().unwrap()).await.expect("the agents setting");
 }

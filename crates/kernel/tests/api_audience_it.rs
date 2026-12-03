@@ -39,6 +39,8 @@ const SHOP: &str = r#"
   title_field: title
   fields:
     - {name: title, type: data}
+    - {name: total, type: int}
+    - {name: note, type: data}
     - {name: email, type: data}
     - {name: caller, type: link, to: User, identity: {verified: true, address: email}}
   actions:

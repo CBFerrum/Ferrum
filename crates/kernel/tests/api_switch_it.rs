@@ -19,8 +19,10 @@ use uuid::Uuid;
 /// ERP's kind of base (`base`, app `erp`), CRM built on it (`sales`, app `crm`), and a floor package (`pay`, app
 /// `payments`, an internal entity) whose intents another app's work may read and refund for a record its caller holds.
 fn package(name: &str, manifest: &str, entities: &str) -> ferrum_meta::Package {
+    // A manifest naming its own version (an update) keeps it; any other is 0.1.0.
+    let version = if manifest.contains("version:") { "" } else { "version: 0.1.0\n" };
     let f: BTreeMap<String, String> =
-        [("package.yaml".to_string(), format!("package: {name}\nversion: 0.1.0\n{manifest}")), ("entities/e.yaml".to_string(), entities.to_string())]
+        [("package.yaml".to_string(), format!("package: {name}\n{version}{manifest}")), ("entities/e.yaml".to_string(), entities.to_string())]
             .into_iter()
             .collect();
     ferrum_meta::catalog::load_package_files(&f).expect(name)
@@ -87,7 +89,9 @@ impl World {
             .execute(&db.pool)
             .await
             .expect("reset");
-        let k = Kernel::boot(db, catalog(), hooks(), KernelSettings::default(), None).await.expect("boot");
+        // Webhooks to this machine (the off app's delivery test), as webhooks_it allows them.
+        let settings = KernelSettings { webhooks_allow_private: true, ..Default::default() };
+        let k = Kernel::boot(db, catalog(), hooks(), settings, None).await.expect("boot");
         let tenant = k
             .create_tenant(NewTenant {
                 slug: "sw".into(),
@@ -220,6 +224,9 @@ fn the_switch_reaches_another_replica_at_its_next_request() {
         // A second replica on the same database.
         let db = Db::connect(DbConfig { url: w.url.clone(), max_connections: 5, ..Default::default() }).await.unwrap();
         let other = Kernel::boot(db, catalog(), hooks(), KernelSettings::default(), None).await.expect("second replica");
+        // It hears the other replica's changes as a server's does.
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let _hears = other.spawn_listeners(stopped);
         assert_eq!(ferrum_kernel::api::levels(&other, &other.registry.schema(w.admin.tenant).await.unwrap()).get("erp"), Some(&Level::Server));
         w.set("erp", Level::Public).await;
         // Guard: Registry::bump_version in set_api_level.
@@ -390,7 +397,13 @@ where
             // What the caller's own work made is theirs in this request (the record pipeline holds it).
             let made = k
                 .insert(
-                    &ferrum_kernel::Ctx { is_system: true, made: ferrum_kernel::ctx::Made::System, ..me.clone() },
+                    &ferrum_kernel::Ctx {
+                        is_system: true,
+                        is_admin: true,
+                        perms: Arc::new(ferrum_kernel::PermSet { admin: true, ..Default::default() }),
+                        made: ferrum_kernel::ctx::Made::System,
+                        ..me.clone()
+                    },
                     &e,
                     obj(json!({"title": "held", "id": id})),
                 )

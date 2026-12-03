@@ -304,6 +304,8 @@ async fn scenario() {
     ])
     .await
     .expect("an action asking for a reason, approved first");
+    // The changer's context again: the one above holds the schema from before this customization.
+    let cc = as_(changer).await;
     let c9 = change("C9").await;
     let parked = |id: Uuid| {
         let k = k.clone();

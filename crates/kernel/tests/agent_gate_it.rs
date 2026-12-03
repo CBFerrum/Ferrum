@@ -209,7 +209,7 @@ fields:
   - {name: due_at, label: Due, type: datetime}
   - {name: reply_state, label: Reply, type: data}
 targets:
-  - {name: reply, label: Reply, within: PT8H, met_when: "false", due_field: due_at, state_field: reply_state}
+  - {name: reply, label: Reply, within: "'PT8H'", met_when: "false", due_field: due_at, state_field: reply_state}
 "#;
 
 /// A Commerce-like refund: approving it is a manager's decision (its transition names a role).
@@ -911,9 +911,9 @@ fn approval_refused_while_agents_are_off_or_the_class_is_forbidden_now() {
         let screen = at_screen(g.k(), &g.owner).await;
         refused(g.k().decide_agent_request(&screen, req, true, &g.digest(req).await, None).await, "conflict", "agents are off");
         assert_eq!(g.status(req).await, "pending", "it still waits");
-        g.k().update_tenant_settings(&g.admin, &switch(true)).await.expect("agents on");
-        let revision = g.k().agent(&g.admin, g.agent).await.unwrap()["revision"].clone();
-        g.k().update_agent(&g.admin, g.agent, &json!({"revision": revision, "classes": {"money": "forbidden"}})).await.expect("money forbidden");
+        // The workspace forbids money now (a change of the agent itself would make the request stale: review M2).
+        let forbid = obj(json!({"agents": {"enabled": true, "classes": {"money": "forbidden"}}}));
+        g.k().update_tenant_settings(&g.admin, &forbid).await.expect("agents on, money forbidden");
         failed_saying(&g.approve(req).await, "money is forbidden now");
         assert_eq!(g.docstatus(id).await, 0);
     });
@@ -946,7 +946,7 @@ fn a_role_approves_and_the_owner_cannot() {
         assert_eq!(g.status(req).await, "pending");
         let screen = at_screen(g.k(), &approver).await;
         let done = g.k().decide_agent_request(&screen, req, true, &shown, None).await.expect("the role decides");
-        assert_eq!((done["status"].clone(), done["decided_by"].clone()), (json!("done"), json!(approver.user)), "{done}");
+        assert_eq!((done["status"].clone(), done["decided_by"]["id"].clone()), (json!("done"), json!(approver.user)), "{done}");
     });
 }
 
@@ -1184,7 +1184,7 @@ fn approved_queued_work_is_narrowed_to_what_was_approved() {
         assert_eq!(g.approve(req).await["status"], json!("done"));
         // After the approval, before its event is delivered: an automation that approves an invoice (decides).
         let rule = json!({"name": "approve it", "entity": "Ticket", "event": "updated",
-            "actions": [{"type": "invoke", "capability": "gatetest.invoice.approve", "input": {"id": format!("'{invoice}'"), "params": {}}}]});
+            "actions": [{"type": "invoke", "capability": "gatetest.invoice.approve", "input": {"id": format!("'{invoice}'"), "params": "{}"}}]});
         ferrum_kernel::automation::save(g.k(), &g.admin, &obj(rule)).await.expect("an automation on Ticket's updates");
         let mut said = String::new();
         for _ in 0..40 {
@@ -1434,7 +1434,8 @@ fn an_approved_reactions_money_moves_and_is_counted() {
             .await
             .unwrap(),
         );
-        assert_eq!(g.approve(req).await["status"], json!("done"));
+        let done = g.approve(req).await;
+        assert_eq!(done["status"], json!("done"), "{done}");
         for _ in 0..40 {
             g.k().dispatch_outbox_once().await.unwrap();
             if g.docstatus(invoice).await == 1 {

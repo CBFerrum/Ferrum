@@ -957,7 +957,7 @@ fn effects_invoke_and_call_tx_are_classed() {
         // A workspace's button whose effect invokes a deciding action: the button is what it invokes.
         let admin = at_screen(k, &ws.admin).await;
         let button = json!({"entity": "Order", "op": {"op": "add_action", "action": {"name": "x_okay", "label": "Okay", "roles": ["Clerk"],
-            "effects": [{"type": "invoke", "capability": "origintest.order.approve", "input": {"id": "doc.id", "params": {}}}]}}});
+            "effects": [{"type": "invoke", "capability": "origintest.order.approve", "input": {"id": "doc.id", "params": "{}"}}]}}});
         k.batch_customizations(&admin, vec![serde_json::from_value(button).unwrap()], false).await.map_err(|(_, e)| e).expect("the button");
         let clerk = ws.user("clerk2@effects-invoke.test", &["Clerk"]).await;
         let agent = Uuid::now_v7();
@@ -1010,6 +1010,8 @@ fn every_kernel_entity_writer_is_guarded_or_fenced() {
         let define = json!({"entity": "XNote", "op": {"op": "define_entity", "entity": {"name": "XNote", "label": "Note", "kind": "master",
             "fields": [{"name": "body", "type": "data"}]}}});
         k.batch_customizations(&admin, vec![serde_json::from_value(define).unwrap()], false).await.map_err(|(_, e)| e).expect("a workspace entity");
+        // The administrator again: the context above holds the schema from before the entity.
+        let admin = at_screen(k, &ws.admin).await;
         let perm = ferrum_meta::PermissionDef { entity: "XNote".into(), read: true, write: true, create: true, ..Default::default() };
         k.set_role_permission(&admin, "Clerk", &perm).await.expect("clerks write notes");
         let clerk = ws.user("clerk2@fence-all.test", &["Clerk"]).await;
