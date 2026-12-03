@@ -1486,6 +1486,8 @@ pub(crate) mod tests {
             effect_key: None,
             reads: Default::default(),
             agent: None,
+            in_person: false,
+            keep_reach: None,
         }
     }
 

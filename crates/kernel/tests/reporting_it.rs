@@ -29,7 +29,7 @@ async fn walked(w: &s9w::W) -> BTreeMap<(Uuid, Uuid), i32> {
     tx.commit().await.unwrap();
     let up: BTreeMap<Uuid, Option<Uuid>> = links.into_iter().collect();
     let mut out = BTreeMap::new();
-    for (&p, _) in &up {
+    for &p in up.keys() {
         let (mut at, mut depth) = (up[&p], 1);
         while let Some(m) = at {
             out.insert((m, p), depth);
@@ -54,7 +54,7 @@ fn the_closure_matches_the_links_after_random_moves() {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             let p = people[(seed >> 33) as usize % people.len()];
             let m = people[(seed >> 17) as usize % people.len()];
-            let m = if (seed >> 9) % 5 == 0 || m == p { None } else { Some(m) };
+            let m = if (seed >> 9).is_multiple_of(5) || m == p { None } else { Some(m) };
             let mut tx = w.k.db.tenant_tx(w.tenant).await.unwrap();
             match w.k.manager_set_tx(&w.admin, &mut tx, p, m).await {
                 Ok(_) => tx.commit().await.unwrap(),
