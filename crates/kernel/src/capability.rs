@@ -692,9 +692,20 @@ impl Kernel {
         // A refusal takes back all the call wrote, its receipt too, and nothing the caller wrote before it: a caller that
         // carries on commits none of it. Savepoints nest, so a call made inside another's operation is undone alone.
         sqlx::query("savepoint app_call").execute(&mut **tx).await?;
-        // A query answers as the caller (the person, a records key, an agent): it never reads past their reach. What
-        // changes something runs as the system for the person, as approved at install.
-        let runner = if cap.effect.changes() { &system } else { ctx };
+        // A query answers as the caller (the person, a records key, an agent): it never reads past their reach, except
+        // the one action query the app declared and was granted, which the use itself grants (N2): the app's handler
+        // bounds its answer to its contract. A record's `list` or `get` stays the person's. What changes something runs
+        // as the system for the person, as approved at install.
+        let asking = match (&cap.operation, cap.effect.changes()) {
+            (Operation::Action(name), false) => Some(Ctx {
+                app: Some(app.to_string()),
+                perms: std::sync::Arc::new(ctx.perms.granting_action(cap.entity.as_deref().unwrap_or_default(), name)),
+                ..ctx.clone()
+            }),
+            (_, false) => Some(Ctx { app: Some(app.to_string()), ..ctx.clone() }),
+            _ => None,
+        };
+        let runner = asking.as_ref().unwrap_or(&system);
         let done = match self.run_capability(runner, tx, cap, &Invocation { effect_key: key, ..inv.clone() }, Some(app)).await {
             Ok(done) if done.result.get("_approval").is_some() => {
                 Err(refused(Code::PermissionDenied, format!("{} waits for an approval here, and a call from {app} does it or fails", done.capability)))

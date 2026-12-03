@@ -442,6 +442,19 @@ impl PermSet {
         Some(out)
     }
 
+    /// This set with one more unconditional grant of action `action` of `entity`, exactly what a packaged rule
+    /// `{entity, actions: [action]}` loads to (N2: an app's declared, granted use of another app's query). `narrowed`,
+    /// the zone's limit and everything else as they were.
+    pub(crate) fn granting_action(&self, entity: &str, action: &str) -> PermSet {
+        let mut set = self.clone();
+        let whole = Grant { owner: false, condition: Vec::new(), ranges: Vec::new(), via: None };
+        let named = set.entities.entry(entity.to_string()).or_default().actions.entry(action.to_string()).or_default();
+        if !named.contains(&whole) {
+            named.push(whole);
+        }
+        set
+    }
+
     /// The grants of the rules naming action `action` of `entity` (`None`: none names it).
     pub fn action_grants(&self, entity: &str, action: &str) -> Option<Vec<Grant>> {
         if !self.sees(entity) {

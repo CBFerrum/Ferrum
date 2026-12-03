@@ -103,6 +103,15 @@ extends, with a contract: `hidden`, so that it is no button, and in the catalog 
 An action a package adds to another package's entity is the adding package's: `{adder}.{entity}.{action}`, at the
 adder's version. Its `permission` is for whoever reaches it directly: a person through the API, an agent, a process.
 
+**A question the app asked for (N2).** A query ACTION (record or collection, `read_only`, effect `query`) that the
+calling app declares in `uses` is answered for the app: through `call_tx` with the person's own context (no
+`Ctx::elevated`), the gate lets that one action through as a rule `{entity, actions: [action]}` would, and the handler
+runs with `hc.ctx.app` naming the caller, `hc.ctx.is_system == false` and `hc.ctx.user` the person. The handler bounds
+its answer to its contract (quantities, never rows the person may not read) and reads its own tables as the system
+(`ferrum_kernel::actions::system(hc.ctx)`) where the person holds no right. An entity's `list` or `get` through
+`call_tx` still reads as the person; an action not in `uses` is refused ("does not use"); a change runs as the system
+for the person, as before. A caller that passes an elevated context keeps working: it is the system's.
+
 **Callers outside the workspace.** An operation is staff only unless the package declares an `audience` and what
 goes with it (BD-88, `docs/guides/21-apis-and-docs.md`); a package holding an `internal` entity never does, and only
 such a package may declare `called_for_outside: {via: [<entity-name field>, <id field>], operations}` on its own
