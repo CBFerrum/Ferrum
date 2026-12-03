@@ -1366,6 +1366,21 @@ names a workspace and gives nothing by itself: a visitor reaches the `anyone` op
   quarter of the server's connections for all doors, half a workspace's share for its door, two turns for anonymous reads,
   one turn per network (429 `busy`, 503 `unavailable`).
 
+### Customers signing in through a key (A11 2.7; API-5)
+
+- Hosted: send the browser to `https://{portal host}/oauth/pk/{key}/authorize?response_type=code&redirect_uri=…&code_challenge=…&code_challenge_method=S256&state=…`
+  (the workspace's portal host only; `redirect_uri` one of the key's exactly). A portal person gets the code at once, a
+  member after one click. Then `POST /api/pk/{key}/token` (form) `grant_type=authorization_code&code&redirect_uri&code_verifier`
+  → `{access_token, token_type: "Bearer", expires_in: 600, refresh_token, customer: {email, name}}`; `grant_type=refresh_token`
+  rotates (a reused refresh token ends that device's session).
+- Headless, portal people: `POST /api/pk/{key}/customer/code {email}` with `Ferrum-Guard` (scope `customer.code`) →
+  `{sent: true}` whatever the address; `POST …/customer/token {email, code}` → the same tokens; every failure 400
+  `invalid_grant`.
+- `GET …/customer/me`, `POST …/customer/logout` (this device), `POST …/customer/logout_all` (every customer session; the
+  person's screens stay signed in).
+- A customer token works only at its own key's door; every other route refuses it (401), and the generic OAuth routes
+  refuse a `pk_` client.
+
 ## SCIM 2.0 — `/api/scim/v2` ([identity lifecycle](identity-lifecycle.md))
 
 For identity providers, with an API key of scope `scim`, which opens nothing else: `Users` and

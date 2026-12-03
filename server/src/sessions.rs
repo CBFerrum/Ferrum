@@ -187,7 +187,20 @@ impl Sessions {
     /// What `token` says, when a key this server holds signed it and it has not run out. A token that names a key this
     /// replica does not hold has the vault read again first (once a second for each id, a few ids a second at most:
     /// [`Reads`]), so that one signed a moment ago by another replica's new key is taken at once.
+    ///
+    /// A token with an `aud` claim (a customer's, A11 2.7, R12) is none of these routes': only
+    /// [`Sessions::validate_customer`], which the customer door alone calls, takes one.
     pub async fn validate(&self, token: &str) -> Option<UserClaims> {
+        self.validate_any(token).await.filter(|c| !c.claims.contains_key("aud"))
+    }
+
+    /// A customer's access token (A11 2.14.8): signed, unexpired, `aud: "customer"` and naming its session. The customer
+    /// door (crate::controllers::client_api) alone calls it.
+    pub async fn validate_customer(&self, token: &str) -> Option<UserClaims> {
+        self.validate_any(token).await.filter(|c| c.claims.get("aud").and_then(Value::as_str) == Some("customer") && c.claims.contains_key("csid"))
+    }
+
+    async fn validate_any(&self, token: &str) -> Option<UserClaims> {
         match self.check(token) {
             Checked::Unknown => {
                 self.read_again(key_id(token).flatten()).await;
@@ -204,7 +217,7 @@ impl Sessions {
     /// [`Sessions::validate`] with the keys held now, without reading the vault (where nothing may wait for it).
     pub fn validate_held(&self, token: &str) -> Option<UserClaims> {
         match self.check(token) {
-            Checked::Good(c) => Some(c),
+            Checked::Good(c) if !c.claims.contains_key("aud") => Some(c),
             _ => None,
         }
     }

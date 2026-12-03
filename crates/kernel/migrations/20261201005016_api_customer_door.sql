@@ -48,7 +48,8 @@ create index record_handle_key on record_handle (tenant_id, key_id) where revoke
 create index record_handle_expiry on record_handle (expires_at);
 
 alter table role add column visitor boolean not null default false;
-alter table role add constraint role_visitor_not_portal check (not (visitor and portal)) not valid;
+alter table role add constraint role_visitor_not_portal -- window: safe, an older build writes no visitor column: its rows hold the default false
+  check (not (visitor and portal)) not valid;
 
 do $$
 declare t text;

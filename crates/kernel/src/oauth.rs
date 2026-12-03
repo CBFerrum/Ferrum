@@ -215,8 +215,54 @@ impl Kernel {
         Ok(code)
     }
 
+    /// A one-time code for the person of `ctx` (a portal person, or a member's customer self) to customer sign-in key
+    /// `key` (A11 2.7 step 4): ten minutes, once, bound to the key, `redirect_uri` (one of the key's own, exactly) and the
+    /// PKCE challenge. Only the key's door turns it into a token, and only into a customer token.
+    pub async fn issue_customer_code(&self, ctx: &Ctx, key: &crate::door::PublishableKey, redirect_uri: &str, challenge: &str, method: &str) -> Result<String> {
+        if method != "S256" || !(43..=128).contains(&challenge.len()) || !challenge.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
+            return Err(Error::invalid("code_challenge must be an S256 digest"));
+        }
+        // R16: a code goes only to an address the key registered.
+        if !key.redirect_uris.iter().any(|r| r == redirect_uri) || ctx.tenant != key.tenant_id {
+            return Err(Error::invalid("redirect_uri is not registered for this key"));
+        }
+        self.oauth_ensure_client(&key.key, &key.name, &key.redirect_uris).await?;
+        let mut tx = self.db.system_tenant_tx(ctx.tenant).await?;
+        let code = insert_code(&mut tx, ctx, &key.key, redirect_uri, challenge, None).await?;
+        tx.commit().await?;
+        Ok(code)
+    }
+
+    /// Code `code` of key `key` redeemed at its door (A11 2.7 step 5): once, for that key, address and verifier. The
+    /// person it names: `(user, token version)`.
+    pub async fn redeem_customer_code(&self, key: &crate::door::PublishableKey, code: &str, redirect_uri: &str, verifier: &str) -> Result<(Uuid, i32)> {
+        let invalid = || Error::Invalid("invalid_grant".into());
+        let mut tx = self.db.system_tx().await?;
+        #[allow(clippy::type_complexity)]
+        let row: Option<(String, Uuid, Uuid, String, String, bool, bool, Option<i32>)> = sqlx::query_as(
+            "select x.client_id, x.tenant_id, x.user_id, x.redirect_uri, x.code_challenge, x.expires_at < now(), x.used_at is not null, \
+               (select u.token_version from app_user u where u.tenant_id = x.tenant_id and u.id = x.user_id and u.is_active) \
+             from oauth_code x where x.code_hash = $1 for update",
+        )
+        .bind(hash(code))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (cid, tenant, user, redirect, challenge, expired, used, tv) = row.ok_or_else(invalid)?;
+        if cid != key.key || tenant != key.tenant_id || redirect != redirect_uri || expired || used || !pkce_matches(verifier, &challenge) {
+            return Err(invalid());
+        }
+        let tv = tv.ok_or_else(invalid)?;
+        sqlx::query("update oauth_code set used_at = now() where code_hash = $1").bind(hash(code)).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok((user, tv))
+    }
+
     /// Client `client_id`, when a code may be issued for it to `redirect_uri` with this challenge.
     async fn code_client(&self, client_id: &str, redirect_uri: &str, challenge: &str, method: &str) -> Result<OAuthClient> {
+        // A publishable key is never a third-party client (A11 2.7, R12): its sign-in is its own route's.
+        if client_id.starts_with("pk_") {
+            return Err(Error::invalid("invalid_client"));
+        }
         if method != "S256" {
             return Err(Error::invalid("code_challenge_method must be S256"));
         }
@@ -264,6 +310,10 @@ impl Kernel {
         };
         let row = row.filter(|_| !refused);
         let (cid, tenant, user, redirect, challenge, scope, expired, used, _, agent, stands) = row.ok_or_else(invalid)?;
+        // A publishable key's code is redeemed at its key's door only (A11 2.7, R12): here it is no code at all.
+        if cid.starts_with("pk_") {
+            return Err(invalid());
+        }
         if used {
             // A replayed code means it leaked: revoke what it produced.
             sqlx::query("update oauth_refresh set revoked_at = now() where client_id = $1 and tenant_id = $2 and user_id = $3 and revoked_at is null")
@@ -314,7 +364,8 @@ impl Kernel {
         };
         let row = row.filter(|_| !refused);
         let (cid, tenant, user, scope, expired, revoked, ended, _, agent, stands) = row.ok_or_else(invalid)?;
-        if cid != client_id {
+        // A customer's refresh token rotates at its key's door only (A11 2.7, R12).
+        if cid != client_id || cid.starts_with("pk_") {
             return Err(invalid());
         }
         // Its agent revoked or expired: the whole family goes, as for a reused token.

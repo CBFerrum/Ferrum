@@ -271,7 +271,20 @@ impl World {
 
     /// `method path` on [`HOST`] from `203.0.113.5`, with `cred`, `extra` headers and a JSON body.
     pub async fn call(&self, method: Method, path: &str, cred: Cred<'_>, extra: &[(&str, &str)], body: Option<Value>) -> (StatusCode, HeaderMap, Value) {
-        let mut req = Request::builder().method(method).uri(path).header(header::HOST, HOST).header("x-forwarded-for", "203.0.113.5");
+        self.call_on(HOST, method, path, cred, extra, body).await
+    }
+
+    /// [`World::call`] on host `host`.
+    pub async fn call_on(
+        &self,
+        host: &str,
+        method: Method,
+        path: &str,
+        cred: Cred<'_>,
+        extra: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let mut req = Request::builder().method(method).uri(path).header(header::HOST, host).header("x-forwarded-for", "203.0.113.5");
         match cred {
             Cred::None => {}
             Cred::Bearer(t) => req = req.header(header::AUTHORIZATION, format!("Bearer {t}")),
@@ -279,7 +292,7 @@ impl World {
                 req = req
                     .header(header::COOKIE, format!("{}={c}", ferrum_server::shell::cookie_name(false)))
                     .header("sec-fetch-site", "same-origin")
-                    .header(header::ORIGIN, format!("http://{HOST}"))
+                    .header(header::ORIGIN, format!("http://{host}"))
             }
         }
         for (k, v) in extra {
@@ -381,6 +394,21 @@ impl World {
         let (status, r) = self.invoke(pk, "shop.cart.start", json!({"params": {"note": note}}), &[("ferrum-guard", &guard), ("idempotency-key", &key)]).await;
         assert_eq!(status, StatusCode::OK, "a cart: {r}");
         (r["result"]["cart"].as_str().unwrap().to_string(), r["handle"]["token"].as_str().unwrap().to_string())
+    }
+
+    /// A customer session of `user` through key `pk`, opened as the door opens one: `(access token, refresh token)`.
+    pub async fn customer(&self, pk: &str, user: uuid::Uuid) -> (String, String) {
+        let key = self.k.publishable_key(pk).await.unwrap().expect("the key");
+        let s = self.k.open_customer_session(&key, user, "test", "203.0.113.5").await.expect("a session");
+        let access = ferrum_server::controllers::client_api::customer_token(&self.st, &key, &s).expect("a token");
+        (access, s.refresh_token)
+    }
+
+    /// A portal person `email` of acme: their id.
+    pub async fn portal_person(&self, email: &str) -> uuid::Uuid {
+        let id = self.k.create_user(&self.admin, email, email, Some(PASSWORD), &[], false).await.unwrap();
+        self.k.set_user_kind(&self.admin, id, "portal").await.unwrap();
+        id
     }
 
     /// Sets `app` at `level` through API access (confirmed when a raise).

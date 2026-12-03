@@ -137,6 +137,9 @@ fn s256() -> String {
 /// The signed-in user approved the client: returns where to send the browser.
 async fn authorize(Auth(ctx): Auth, State(app): State<AppContext>, headers: HeaderMap, Json(req): Json<AuthorizeReq>) -> ApiResult<Response> {
     let st = app_state(&app)?;
+    if req.client_id.starts_with("pk_") {
+        return Err(ApiError(Error::invalid("invalid_client")));
+    }
     let code = st.kernel.oauth_issue_code(&ctx, &req.client_id, &req.redirect_uri, &req.code_challenge, &req.code_challenge_method).await?;
     let url = back_to(&req.redirect_uri, &[("code", &code), ("state", req.state.as_deref().unwrap_or_default()), ("iss", &base_url(&st, &headers))]);
     Ok(no_store(Json(json!({"redirect_to": url})).into_response()))
@@ -414,6 +417,10 @@ async fn consent(State(app): State<AppContext>, headers: HeaderMap, uri: Uri, Qu
     if super::oidc::on(&st) && req.client_id.starts_with(ferrum_kernel::oidc::CLIENT_PREFIX) {
         return super::oidc::authorize(&st, &headers, &uri, &req.client_id).await;
     }
+    // A publishable key signs its customers in on its own route (A11 2.7, R12): it is no client here.
+    if req.client_id.starts_with("pk_") {
+        return Ok(refused("invalid_client"));
+    }
     let Some(ctx) = signed_in(&st, &Method::GET, &headers).await? else {
         let here = uri.path_and_query().map_or("/oauth/authorize", |p| p.as_str());
         return Ok(Redirect::to(&format!("/login?next={}", urlencode(here))).into_response());
@@ -475,6 +482,9 @@ async fn consent(State(app): State<AppContext>, headers: HeaderMap, uri: Uri, Qu
 async fn consent_answer(State(app): State<AppContext>, headers: HeaderMap, Form(mut req): Form<ConsentReq>) -> ApiResult<Response> {
     let st = app_state(&app)?;
     req.response_type = "code".into();
+    if req.client_id.starts_with("pk_") {
+        return Ok(refused("invalid_client"));
+    }
     let Some(ctx) = signed_in(&st, &Method::POST, &headers).await? else {
         return Ok(Redirect::to(&format!("/login?next={}", urlencode(&req.query()))).into_response());
     };
@@ -555,6 +565,10 @@ async fn token(State(app): State<AppContext>, headers: HeaderMap, Form(req): For
     let Some(client_id) = req.client_id.as_deref().filter(|c| !c.is_empty()) else {
         return oauth_error(StatusCode::UNAUTHORIZED, "invalid_client", "client_id is required");
     };
+    // A publishable key's code and refresh token are its door's (A11 2.7, R12).
+    if client_id.starts_with("pk_") {
+        return oauth_error(StatusCode::UNAUTHORIZED, "invalid_client", "this client signs in at its own door");
+    }
     // Where staff are refused, a staff person's code or token is an unknown one, and is left unused.
     let from = crate::zone::arrival(&st, &headers).await;
     let grant = match req.grant_type.as_str() {
@@ -651,6 +665,74 @@ async fn revoke(State(app): State<AppContext>, Form(req): Form<RevokeReq>) -> Re
     }
 }
 
+#[derive(Deserialize)]
+struct CustomerAuthorize {
+    #[serde(default)]
+    response_type: String,
+    #[serde(default)]
+    redirect_uri: String,
+    #[serde(default)]
+    code_challenge: String,
+    #[serde(default = "s256")]
+    code_challenge_method: String,
+    #[serde(default)]
+    state: String,
+}
+
+/// `GET|POST /oauth/pk/{key}/authorize` (A11 2.7 "Hosted sign-in", R16): a customer-facing app's hosted sign-in, on the
+/// key's workspace's portal host only. Anything wrong before the address is known good is a page, and nothing is sent
+/// anywhere. Signed out: a page with the portal's sign-in. A portal person's session: the code at once. A member's
+/// session: one click first (`POST`, from the page itself), so a member's browser never hands a code over unasked.
+async fn customer_authorize(
+    State(app): State<AppContext>,
+    Path(value): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+    uri: Uri,
+    Query(req): Query<CustomerAuthorize>,
+) -> ApiResult<Response> {
+    let st = app_state(&app)?;
+    let Some(key) = st.kernel.publishable_key(&value).await? else { return Ok(refused("This sign-in link is not known here.")) };
+    // The key's workspace's portal host, and no other: never a shell host, where staff sessions live.
+    match st.shell.place(&headers).await {
+        Ok(crate::shell::Place::Portal(t)) if t == key.tenant_id => {}
+        _ => return Ok(refused("Sign in from the shop's own sign-in page.")),
+    }
+    if req.response_type != "code" || !key.redirect_uris.iter().any(|r| r == &req.redirect_uri) {
+        return Ok(refused("This sign-in link is not set up for this app."));
+    }
+    let Some(ctx) = signed_in(&st, &method, &headers).await? else {
+        let here = uri.path_and_query().map_or("/", |p| p.as_str());
+        let lang = crate::shell_words::page_language(None);
+        let first = key.origins.first().cloned().unwrap_or_default();
+        let body = format!(
+            r#"<p>{}</p><p><a href="/login?next={}">{}</a></p>"#,
+            crate::shell::esc(&format!("Sign in to continue to {} ({first})", key.name)),
+            urlencode(here),
+            crate::shell::esc(&crate::shell_words::tr(&lang, "Sign in"))
+        );
+        return Ok(consent_page(StatusCode::OK, &body, &lang));
+    };
+    // A member: one click, a POST from this page.
+    if !ctx.outside && !(method == Method::POST && crate::shell::may_change(&method, &headers)) {
+        let lang = crate::shell_words::page_language(None);
+        let body = format!(
+            r#"<form method="post"><p>{}</p><button type="submit">{}</button></form>"#,
+            crate::shell::esc(&format!("Continue to {} as a customer ({})", key.name, ctx.email)),
+            crate::shell::esc(&crate::shell_words::tr(&lang, "Continue"))
+        );
+        return Ok(consent_page(StatusCode::OK, &body, &lang));
+    }
+    let code = match st.kernel.issue_customer_code(&ctx, &key, &req.redirect_uri, &req.code_challenge, &req.code_challenge_method).await {
+        Ok(c) => c,
+        Err(_) => return Ok(refused("This sign-in link is not set up for this app.")),
+    };
+    let iss = crate::shell::request_host(&headers).map(|h| format!("https://{h}")).unwrap_or_default();
+    let sep = if req.redirect_uri.contains('?') { '&' } else { '?' };
+    let to = format!("{}{sep}code={}&state={}&iss={}", req.redirect_uri, urlencode(&code), urlencode(&req.state), urlencode(&iss));
+    Ok(no_store((StatusCode::SEE_OTHER, [(axum::http::header::LOCATION, to)]).into_response()))
+}
+
 pub fn routes() -> Routes {
     use axum::routing::{get, post};
     Routes::new()
@@ -658,6 +740,7 @@ pub fn routes() -> Routes {
         .add("/.well-known/oauth-protected-resource/mcp", get(protected_resource))
         .add("/.well-known/oauth-authorization-server", get(authorization_server))
         .add("/oauth/authorize", get(consent).post(consent_answer))
+        .add("/oauth/pk/{key}/authorize", get(customer_authorize).post(customer_authorize))
         .add("/oauth/register", post(register))
         .add("/oauth/token", post(token))
         .add("/oauth/revoke", post(revoke))

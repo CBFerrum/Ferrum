@@ -266,13 +266,173 @@ async fn front(st: &AppState, value: &str, method: &Method, headers: &HeaderMap)
     Ok(Front { key, ip, net, origin, version })
 }
 
-/// The signed-in customer of the request (API-5's customer token, at this key's door only), or none for a visitor.
-/// A credential this door does not take is 401, never read as another.
+/// The signed-in customer of the request (A11 2.7 "Tokens"), or none for a visitor: a customer access token of this key's
+/// (`validate_customer`: never a staff token, a cookie or another key's), its session read on every request. A credential
+/// this door does not take is 401, never read as another.
 pub(crate) async fn customer_of(st: &AppState, headers: &HeaderMap, key: &PublishableKey) -> ApiResult<Option<ferrum_kernel::Ctx>> {
     let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else { return Ok(None) };
-    let _ = (st, key, auth);
-    // Customer sign-in is API-5's: until then no bearer is taken here.
-    Err(ApiError(Error::Unauthorized("this door takes a customer's token only".into())))
+    let unauthorized = || ApiError(Error::Unauthorized("sign in again".into()));
+    let token = auth.strip_prefix("Bearer ").ok_or_else(unauthorized)?;
+    let claims = st.sessions.validate_customer(token).await.ok_or_else(unauthorized)?;
+    let text = |k: &str| claims.claims.get(k).and_then(Value::as_str).map(str::to_string);
+    let user: Uuid = claims.pid.parse().map_err(|_| unauthorized())?;
+    let tenant: Uuid = text("tenant").and_then(|t| t.parse().ok()).ok_or_else(unauthorized)?;
+    let sid: Uuid = text("csid").and_then(|t| t.parse().ok()).ok_or_else(unauthorized)?;
+    let tv = claims.claims.get("tv").and_then(Value::as_i64).ok_or_else(unauthorized)? as i32;
+    // Its own key's door only (R12).
+    if text("client_id").as_deref() != Some(key.key.as_str()) || tenant != key.tenant_id {
+        return Err(unauthorized());
+    }
+    st.kernel.customer_session_holds(key, user, sid, tv).await?;
+    let ctx = st.kernel.customer_ctx(tenant, user, Some(tv), format!("door-{sid}"), None).await?;
+    Ok(Some(ctx))
+}
+
+/// The session `csid` of the request's customer token (for sign-out), after [`customer_of`] admitted it.
+fn session_of_token(st: &AppState, headers: &HeaderMap) -> Option<Uuid> {
+    let token = headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")?;
+    let _ = st;
+    let body = token.split('.').nth(1)?;
+    let raw = base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, body).ok()?;
+    serde_json::from_slice::<Value>(&raw).ok()?.get("csid")?.as_str()?.parse().ok()
+}
+
+/// A customer's access token for session `s` of key `key` (A11 2.14.8): 600 seconds, `aud: "customer"`.
+pub fn customer_token(st: &AppState, key: &PublishableKey, s: &ferrum_kernel::customer::CustomerSession) -> ApiResult<String> {
+    let mut claims = serde_json::Map::new();
+    claims.insert("tenant".into(), json!(key.tenant_id));
+    claims.insert("tv".into(), json!(s.token_version));
+    claims.insert("aud".into(), json!("customer"));
+    claims.insert("client_id".into(), json!(key.key));
+    claims.insert("csid".into(), json!(s.session));
+    Ok(st.sessions.sign(600, s.user.to_string(), claims)?)
+}
+
+/// The token answer (A11 2.7 step 5), never cached.
+fn tokens(st: &AppState, key: &PublishableKey, s: &ferrum_kernel::customer::CustomerSession, email: &str, name: &str) -> ApiResult<Response> {
+    let access = customer_token(st, key, s)?;
+    let mut res = Json(json!({"access_token": access, "token_type": "Bearer", "expires_in": 600, "refresh_token": s.refresh_token, "customer": {"email": email, "name": name}}))
+        .into_response();
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(res)
+}
+
+/// One answer for every failure of a code or a token (A11 2.7): 400 `invalid_grant`.
+fn invalid_grant() -> ApiError {
+    refused("invalid_grant", 400, "that code is wrong or has expired; ask for a new one")
+}
+
+#[derive(serde::Deserialize)]
+struct TokenForm {
+    grant_type: String,
+    code: Option<String>,
+    redirect_uri: Option<String>,
+    code_verifier: Option<String>,
+    refresh_token: Option<String>,
+}
+
+/// `POST /api/pk/{key}/token` (form): a hosted sign-in's code, or a refresh token, of this key only (R12).
+async fn token(State(app): State<AppContext>, Path(value): Path<String>, headers: HeaderMap, axum::Form(form): axum::Form<TokenForm>) -> ApiResult<Response> {
+    let st = app_state(&app)?;
+    let f = front(&st, &value, &Method::POST, &headers).await?;
+    st.login_limiter.check(&f.net, &format!("{}|pk-token", f.net)).await?;
+    let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let session = match form.grant_type.as_str() {
+        "authorization_code" => {
+            let (Some(code), Some(redirect), Some(verifier)) = (form.code.as_deref(), form.redirect_uri.as_deref(), form.code_verifier.as_deref()) else {
+                return Err(invalid_grant());
+            };
+            let (user, _) = st.kernel.redeem_customer_code(&f.key, code, redirect, verifier).await.map_err(|_| invalid_grant())?;
+            st.kernel.open_customer_session(&f.key, user, ua, &f.ip).await?
+        }
+        "refresh_token" => st.kernel.customer_refresh(&f.key, form.refresh_token.as_deref().unwrap_or_default()).await.map_err(|_| invalid_grant())?,
+        _ => return Err(refused("unsupported_grant_type", 400, "authorization_code or refresh_token")),
+    };
+    let me = st.kernel.customer_ctx(f.key.tenant_id, session.user, None, "door".into(), None).await?;
+    Ok(with_cors(tokens(&st, &f.key, &session, &me.email, &me.full_name)?, f.origin.as_deref()))
+}
+
+#[derive(serde::Deserialize)]
+struct CodeAsk {
+    email: String,
+    name: Option<String>,
+}
+
+/// `POST /api/pk/{key}/customer/code {email, name?}` with `Ferrum-Guard` (A11 2.7 "Headless sign-in by code"): a portal
+/// person is sent the sign-in code, anyone else nothing; always `{sent: true}` after at least 600 ms.
+async fn customer_code(State(app): State<AppContext>, Path(value): Path<String>, headers: HeaderMap, Json(ask): Json<CodeAsk>) -> ApiResult<Response> {
+    let started = Instant::now();
+    let st = app_state(&app)?;
+    let f = front(&st, &value, &Method::POST, &headers).await?;
+    let (token, nonce) = headers
+        .get("ferrum-guard")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit_once(':'))
+        .ok_or_else(|| refused("guard", 422, "solve the page's challenge and send it with Ferrum-Guard"))?;
+    let email = crate::extract::named_address(&ask.email);
+    let s = ferrum_kernel::guard::Submission { token, nonce, honeypot: None, client_ip: &f.ip, address: Some(&email) };
+    st.kernel.guard_check(f.key.tenant_id, "customer.code", &s).await?;
+    let _ = ask.name;
+    if !email.is_empty() {
+        let slug = st.shell.workspace(f.key.tenant_id).await?.slug.clone();
+        // Whatever happened (an unknown address, a member, a limit): the same answer, in the same time.
+        // ponytail: sign-up by code from a door (a portal role's public sign-up) is not offered yet; a new address gets nothing.
+        let _ = st.kernel.send_sign_in_code_guarded(&slug, &email, true).await;
+    }
+    if let Some(left) = Duration::from_millis(600).checked_sub(started.elapsed()) {
+        tokio::time::sleep(left).await;
+    }
+    Ok(with_cors(Json(json!({"sent": true})).into_response(), f.origin.as_deref()))
+}
+
+#[derive(serde::Deserialize)]
+struct CodeAnswer {
+    email: String,
+    code: String,
+}
+
+/// `POST /api/pk/{key}/customer/token {email, code}`: a portal person's code sign-in, as tokens; every failure one answer.
+async fn customer_token_route(State(app): State<AppContext>, Path(value): Path<String>, headers: HeaderMap, Json(a): Json<CodeAnswer>) -> ApiResult<Response> {
+    let st = app_state(&app)?;
+    let f = front(&st, &value, &Method::POST, &headers).await?;
+    st.login_limiter.check(&f.net, &format!("{}|pk-code", f.net)).await?;
+    let slug = st.shell.workspace(f.key.tenant_id).await?.slug.clone();
+    let signed = st.kernel.sign_in_with_code(&slug, &crate::extract::named_address(&a.email), &a.code).await.map_err(|_| invalid_grant())?;
+    let user = match signed {
+        ferrum_kernel::auth::SignIn::Session(s) | ferrum_kernel::auth::SignIn::SetupRequired(s) => s.user,
+        _ => return Err(invalid_grant()),
+    };
+    let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let session = st.kernel.open_customer_session(&f.key, user, ua, &f.ip).await?;
+    let me = st.kernel.customer_ctx(f.key.tenant_id, user, None, "door".into(), None).await?;
+    Ok(with_cors(tokens(&st, &f.key, &session, &me.email, &me.full_name)?, f.origin.as_deref()))
+}
+
+/// `GET /api/pk/{key}/customer/me` → `{email, name}`.
+async fn customer_me(State(app): State<AppContext>, Path(value): Path<String>, headers: HeaderMap) -> ApiResult<Response> {
+    let st = app_state(&app)?;
+    let f = front(&st, &value, &Method::GET, &headers).await?;
+    let me = customer_of(&st, &headers, &f.key).await?.ok_or_else(|| ApiError(Error::Unauthorized("sign in first".into())))?;
+    Ok(with_cors(Json(json!({"email": me.email, "name": me.full_name})).into_response(), f.origin.as_deref()))
+}
+
+/// `POST /api/pk/{key}/customer/logout`: this session and its refresh family.
+async fn customer_logout(State(app): State<AppContext>, Path(value): Path<String>, headers: HeaderMap) -> ApiResult<Response> {
+    let st = app_state(&app)?;
+    let f = front(&st, &value, &Method::POST, &headers).await?;
+    let me = customer_of(&st, &headers, &f.key).await?.ok_or_else(|| ApiError(Error::Unauthorized("sign in first".into())))?;
+    let sid = session_of_token(&st, &headers).ok_or_else(|| ApiError(Error::Unauthorized("sign in first".into())))?;
+    st.kernel.logout_customer(me.tenant, me.user, sid).await?;
+    Ok(with_cors(StatusCode::NO_CONTENT.into_response(), f.origin.as_deref()))
+}
+
+/// `POST /api/pk/{key}/customer/logout_all`: every customer session of the person; their screens stay signed in.
+async fn customer_logout_all(State(app): State<AppContext>, Path(value): Path<String>, headers: HeaderMap) -> ApiResult<Response> {
+    let st = app_state(&app)?;
+    let f = front(&st, &value, &Method::POST, &headers).await?;
+    let me = customer_of(&st, &headers, &f.key).await?.ok_or_else(|| ApiError(Error::Unauthorized("sign in first".into())))?;
+    st.kernel.logout_customer_everywhere(me.tenant, me.user).await?;
+    Ok(with_cors(StatusCode::NO_CONTENT.into_response(), f.origin.as_deref()))
 }
 
 /// The body, within the workspace's, the network's and the replica's bytes in flight, at its pace (A11 2.8 "Budgets").
@@ -524,11 +684,17 @@ async fn guard(
 }
 
 pub fn routes() -> Routes {
-    use axum::routing::get;
+    use axum::routing::{get, post};
     Routes::new()
         .prefix("/api/pk")
         .add("/{key}/capabilities", get(list).options(preflight))
         .add("/{key}/capabilities/{id}", get(describe).options(preflight))
         .add("/{key}/capabilities/{id}/invoke", get(invoke).post(invoke).options(preflight))
         .add("/{key}/guard", get(guard).options(preflight))
+        .add("/{key}/token", post(token).options(preflight))
+        .add("/{key}/customer/code", post(customer_code).options(preflight))
+        .add("/{key}/customer/token", post(customer_token_route).options(preflight))
+        .add("/{key}/customer/me", get(customer_me).options(preflight))
+        .add("/{key}/customer/logout", post(customer_logout).options(preflight))
+        .add("/{key}/customer/logout_all", post(customer_logout_all).options(preflight))
 }

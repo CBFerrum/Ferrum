@@ -29,6 +29,7 @@ pub mod connect;
 pub mod connections;
 pub mod controls;
 pub mod ctx;
+pub mod customer;
 pub mod customize;
 pub mod db;
 pub mod ddl;
