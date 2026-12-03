@@ -242,7 +242,6 @@ pub(crate) async fn invoke(k: &Kernel, ctx: &Ctx, inv: Invocation, granted: bool
                 let amount = money.and_then(|m| m.ok());
                 let out = ask(k, ctx, &mut tx, Asked { a, cap, input, key: &key, environment: &inv.environment, digest: &digest, classes: &classes, amount, record, why }).await?;
                 tx.commit().await?;
-                tally(k, ctx, a, "asked").await?;
                 Ok(out)
             }
             Decision::Allowed => {
@@ -315,6 +314,9 @@ struct Asked<'a> {
 /// once in ten minutes; its receipt says `pending`.
 async fn ask(k: &Kernel, ctx: &Ctx, tx: &mut Tx, q: Asked<'_>) -> Result<Receipt> {
     let a = q.a;
+    // One ask of an agent at a time (review L6): the agent's row locked, its waiting requests counted and its day's asks
+    // added in this transaction, so two asks at once cannot pass the limits between them.
+    sqlx::query("select 1 from agent where tenant_id = $1 and id = $2 for update").bind(ctx.tenant).bind(a.id).execute(&mut **tx).await?;
     let (waiting, asked): (i64, i64) = sqlx::query_as(
         "select (select count(*) from agent_request where tenant_id = $1 and agent_id = $2 and status = 'pending'), \
                 coalesce((select asked from agent_day where tenant_id = $1 and agent_id = $2 and day = $3), 0)::bigint",
@@ -409,6 +411,15 @@ async fn ask(k: &Kernel, ctx: &Ctx, tx: &mut Tx, q: Asked<'_>) -> Result<Receipt
         Ok(r) if r.rows_affected() == 0 => return Err(Error::Retryable("an identical request was made at the same moment".into())),
         Ok(_) => {}
     }
+    sqlx::query(
+        "insert into agent_day (tenant_id, agent_id, day, asked) values ($1, $2, $3, 1) \
+         on conflict (tenant_id, agent_id, day) do update set asked = agent_day.asked + 1",
+    )
+    .bind(ctx.tenant)
+    .bind(a.id)
+    .bind(day)
+    .execute(&mut **tx)
+    .await?;
     // Approvers told once in ten minutes, however many requests (2.7.5).
     let tell: bool = sqlx::query_scalar(
         "update agent set last_notice_at = now() where tenant_id = $1 and id = $2 \
@@ -698,6 +709,8 @@ impl Kernel {
             let allow: BTreeSet<Class> = a.table.iter().filter(|(_, d)| **d == Decision::Allowed).map(|(c, _)| *c).chain(classes.iter().copied()).collect();
             let run = Arc::new(AgentRun::new(r.agent_id, allow, Some(r.id), false));
             let _ = run.money.set(RunMoney { tenant: ctx.tenant, day: ctx.today(), ceilings: a.limits.money.clone() });
+            // What reacts to its events, read now: the events it raises are checked as the gate checks them (review L5).
+            let _ = run.consumers.set(Arc::new(KernelConsumers::load(self, tx, &agent_ctx.schema, ctx.tenant, None).await?));
             sqlx::query("select set_config('ferrum.agent', $1, true), set_config('ferrum.agent_run', $2, true)")
                 .bind(r.agent_id.to_string())
                 .bind(run.setting())

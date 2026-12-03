@@ -773,7 +773,10 @@ impl Kernel {
                         }
                         Err(e) => Err(e),
                     },
-                    crate::agent::Stop::Wait(why) | crate::agent::Stop::End(why) => Err(Error::Forbidden(why)),
+                    // Waiting (paused, agents off, its approver gone): nothing is decided, the approval stays pending and
+                    // its approver decides again later; unavailable passes on and rolls the decision back (review L10).
+                    crate::agent::Stop::Wait(why) => Err(Error::Unavailable(format!("{why}: nothing was decided; decide again once it is resumed"))),
+                    crate::agent::Stop::End(why) => Err(Error::Forbidden(why)),
                 }
             }
             (who, _, _) => who,

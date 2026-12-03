@@ -439,10 +439,13 @@ async fn count(tx: &mut Tx, run: &AgentRun, v: Decimal, code: &str) -> Result<()
         return Ok(());
     }
     let over = |why: String| refused("agent_step", 403, why);
+    // Held to the agent's ceilings: a call alone, or an approved request that showed no amount (review L7: the person saw
+    // its input, not a total, so what it moves is bounded as if the agent had run it).
+    let mut ceilings = run.request.is_none();
     if let Some(request) = run.request {
-        let ok: Option<Decimal> = sqlx::query_scalar(
+        let unshown: Option<bool> = sqlx::query_scalar(
             "update agent_request set spent = spent + $3 where tenant_id = $1 and id = $2 \
-             and (amount is null or (currency = $4 and spent + $3 <= amount)) returning spent",
+             and (amount is null or (currency = $4 and spent + $3 <= amount)) returning amount is null",
         )
         .bind(m.tenant)
         .bind(request)
@@ -450,11 +453,10 @@ async fn count(tx: &mut Tx, run: &AgentRun, v: Decimal, code: &str) -> Result<()
         .bind(code)
         .fetch_optional(&mut **tx)
         .await?;
-        if ok.is_none() {
-            return Err(over("this would move more than was approved".into()));
-        }
-    } else {
-        let c = m.ceilings.get(code).ok_or_else(|| over(format!("this agent has no ceiling in {code}")))?;
+        ceilings = unshown.ok_or_else(|| over("this would move more than was approved".into()))?;
+    }
+    if ceilings {
+        let c = m.ceilings.get(code).ok_or_else(|| over(format!("this agent has no ceiling in {code}: a person approves a known amount")))?;
         let spent = {
             let mut s = run.spent.lock().unwrap_or_else(|e| e.into_inner());
             *s.entry(code.to_string()).or_default() += v;
@@ -475,7 +477,7 @@ async fn count(tx: &mut Tx, run: &AgentRun, v: Decimal, code: &str) -> Result<()
     .bind(v)
     .fetch_one(&mut **tx)
     .await?;
-    if run.request.is_none()
+    if ceilings
         && let Some(c) = m.ceilings.get(code)
         && day > c.per_day
     {
@@ -591,7 +593,8 @@ pub(crate) fn on_event(topic: &str, entity: Option<&str>) -> Result<()> {
     if let Some(c) = classes.iter().find(|c| !run.allow.contains(c)) {
         return Err(refused("agent_step", 403, format!("it queues the event {topic}, which would be {}: this call was not allowed that", c.as_str())));
     }
-    if classes.contains(&Class::Money) {
+    // Unless a person approved money for this very call (review L5): its queued work keeps to the request's budget.
+    if classes.contains(&Class::Money) && !(run.request.is_some() && run.allow.contains(&Class::Money)) {
         return Err(refused("agent_step", 403, format!("it queues the event {topic}, which moves money known only when it runs")));
     }
     if classes.contains(&Class::External) {

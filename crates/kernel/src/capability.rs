@@ -770,6 +770,17 @@ impl Kernel {
         // Inside an agent's run the first call's transaction is the run's own (A2-A3 2.4): the gate's, until AG-7 opens
         // runs itself.
         let run = cap.effect.changes().then(crate::agent::claim_run).flatten();
+        // A change inside a call's run that is not the call (a hook's own `invoke`): it would commit apart from the call,
+        // in tables the fence does not hold (comments, tags, effects). It runs in the call's transaction (`invoke_tx`) or
+        // not at all (review L4). Queued work's transactions are each the work's own.
+        if cap.effect.changes() && run.is_none() && crate::db::Trace::run().is_some_and(|r| !r.queued) {
+            return Err(Error::Refused {
+                code: "agent_step",
+                status: 403,
+                message: "inside an agent's call a change runs in the call's own transaction (invoke_tx), not in another".into(),
+                pointer: None,
+            });
+        }
         let run = &run;
         let out = with_retry(|| async {
             let mut tx = self.db.tenant_tx(ctx.tenant).await?;

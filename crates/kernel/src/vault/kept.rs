@@ -344,7 +344,13 @@ const HELD: &[(Store, &str)] = &[
     (Store::Sso, "select tenant_id, id::text from sso_provider where has_client_secret"),
     (Store::SamlSp, "select tenant_id, 'sp' from saml_sp_key"),
     (Store::SamlEnc, "select tenant_id, id::text from saml_enc_key"),
-    (Store::Approval, "select tenant_id, id || '/' || p from approval_request, unnest(secret_params) p where status = 'pending'"),
+    // An agent's waiting request seals in the same store (review H1, L9): held while it waits, swept once it ended,
+    // however it ended (the hourly expiry, an erasure, a revocation).
+    (
+        Store::Approval,
+        "select tenant_id, id || '/' || p from approval_request, unnest(secret_params) p where status = 'pending' \
+         union all select tenant_id, id || '/' || p from agent_request, unnest(secret_params) p where status = 'pending'",
+    ),
     (Store::Push, "select '00000000-0000-0000-0000-000000000000'::uuid, name from server_key"),
 ];
 

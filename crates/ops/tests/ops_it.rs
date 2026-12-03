@@ -1234,8 +1234,12 @@ async fn ops_propose_needs_the_grant_and_the_class(t: &T, dispatcher: &Ctx, bot:
     let (id, actx) = agent(json!({"classes": {"transactional": "needs_person"}})).await;
     let asked = propose(id, actx, "agent-propose-3").await.expect("asked");
     assert_eq!((asked["request"]["status"].clone(), asked["result"].clone()), (json!("pending"), Value::Null), "a person decides first: {asked}");
-    // Granted and allowed: a proposal, never more, with the gate's receipt.
+    // An envelope in force sends it to the device at once: external, which a workspace's default asks a person for (L11).
     let (id, actx) = agent(json!({})).await;
+    let asked = propose(id, actx, "agent-propose-5").await.expect("asked");
+    assert!(asked["request"]["reason"].as_str().is_some_and(|r| r.contains("external")), "external needs a person by default: {asked}");
+    // Granted and allowed: a proposal, never more, with the gate's receipt.
+    let (id, actx) = agent(json!({"classes": {"external": "allowed"}})).await;
     let done = propose(id, actx, "agent-propose-4").await.expect("proposed");
     assert_eq!(
         (done["capability"].clone(), done["result"]["state"].clone(), done["request"].clone()),

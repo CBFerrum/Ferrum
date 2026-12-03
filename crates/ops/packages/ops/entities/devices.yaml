@@ -99,4 +99,5 @@
         effect: transactional_action
         returns: {type: object}
         completion: A proposal is recorded for a person or an approved envelope to decide; nothing has happened
-        agent: {money: false, destructive: false, decides: false}
+        # An envelope in force queues it to the device at once (commands::issue): it reaches outside (review L11).
+        agent: {money: false, destructive: false, decides: false, external: true}

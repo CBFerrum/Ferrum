@@ -98,6 +98,7 @@ actions:
     params:
       - {name: amount, label: Amount, type: decimal}
       - {name: moved, label: Moved, type: decimal}
+      - {name: currency_to, label: Then booked in}
     contract:
       effect: transactional_action
       returns: {type: object}
@@ -278,13 +279,23 @@ impl ferrum_kernel::DocHook for Invoices {
                 Ok(Some(json!({"bumped": true})))
             }
             "credit" => {
+                let row = Uuid::now_v7();
                 sqlx::query("insert into gatetest_credit (tenant_id, id, amount, currency) values ($1, $2, $3::numeric, $4)")
                     .bind(hc.ctx.tenant)
-                    .bind(Uuid::now_v7())
+                    .bind(row)
                     .bind(params["moved"].as_str().map(str::to_string).unwrap_or_else(|| params["moved"].to_string()))
                     .bind(doc["currency"].as_str().unwrap_or("EUR"))
                     .execute(&mut **hc.tx)
                     .await?;
+                // The same amount moved to another currency (review L3).
+                if let Some(to) = params.get("currency_to").and_then(Value::as_str) {
+                    sqlx::query("update gatetest_credit set currency = $3 where tenant_id = $1 and id = $2")
+                        .bind(hc.ctx.tenant)
+                        .bind(row)
+                        .bind(to)
+                        .execute(&mut **hc.tx)
+                        .await?;
+                }
                 Ok(Some(json!({"credited": true})))
             }
             _ => Ok(None),
@@ -1352,5 +1363,116 @@ fn inner_money_over_one_calls_ceiling_refuses_the_call() {
         let other = g.invoice("Another order's refund", "30.00").await;
         refused(g.call("gatetest.invoice.settle", json!({"id": sale, "params": {"other": other}}), "inner-call-01").await, "agent step", "a call");
         assert_eq!((g.docstatus(sale).await, g.docstatus(other).await, g.spent("EUR").await), (0, 0, 0.0), "nothing of it stayed");
+    });
+}
+
+// ── Review lows (L3, L4 in agent_origin_it, L5, L6, L7, L9, L10; L11 in ops_it) ──
+
+/// L3: a row of an app's money table moved to another currency is counted in both: what left the old one, what came to
+/// the new one (not the difference of two amounts in different currencies, 0).
+#[test]
+fn a_currency_changed_in_an_app_table_counts_in_both() {
+    run(async {
+        let limits = json!({"money": {"EUR": {"per_call": "100", "per_day": "1000"}, "USD": {"per_call": "100", "per_day": "1000"}}});
+        let g = gate("gate-currency-moved", json!({"money": "allowed"}), limits).await;
+        let id = g.invoice("Rebooked", "10.00").await;
+        let input = json!({"id": id, "params": {"amount": "5", "moved": "40", "currency_to": "USD"}});
+        g.call("gatetest.invoice.credit", input, "rebooked-001").await.expect("credited, then rebooked");
+        assert_eq!(g.spent("USD").await, 40.0, "the 40 that came to USD is counted");
+    });
+}
+
+/// L5: money in a reaction a person approved runs as the approved request, not refused after the approval.
+#[test]
+fn an_approved_reaction_that_moves_money_runs() {
+    run(async {
+        let g = gate("gate-approved-reaction", json!({}), eur("1000", "1000")).await;
+        let rule = json!({"name": "bill it", "entity": "GateNote", "event": "created",
+            "actions": [{"type": "invoke", "capability": "gatetest.invoice.submit", "input": {"id": "doc.body"}}]});
+        ferrum_kernel::automation::save(g.k(), &g.admin, &obj(rule)).await.expect("an automation that moves money");
+        let req = pending(&g.call("gatetest.gate_note.create", json!({"values": {"body": "x"}}), "approved-react").await.unwrap());
+        let out = g.approve(req).await;
+        assert_eq!(out["status"], json!("done"), "approved money in a reaction is queued as the request: {out}");
+    });
+}
+
+/// L6: asks at once cannot pass the day's asks between them: the agent's row is locked while one asks.
+#[test]
+fn asks_at_once_keep_to_the_days_asks() {
+    run(async {
+        let g = gate("gate-asks-race", json!({}), json!({"asks_per_day": 2})).await;
+        let ask = |n: u32| g.call("gatetest.memo.create", json!({"values": {"body": format!("race {n}")}}), format!("asks-race-{n}").leak());
+        let (a, b, c) = tokio::join!(ask(1), ask(2), ask(3));
+        let asked = [&a, &b, &c].iter().filter(|r| r.as_ref().is_ok_and(|r| r.request.is_some())).count();
+        assert_eq!(asked, 2, "two asked, the third refused: {a:?} {b:?} {c:?}");
+        let n: i64 = g.scalar("select count(*) from agent_request where tenant_id = $1").await;
+        assert_eq!(n, 2);
+    });
+}
+
+/// L7: a request that showed no amount (created and submitted in one call) moves, once approved, no more than the agent's
+/// ceilings let it.
+#[test]
+fn an_approved_request_with_no_amount_shown_keeps_to_the_ceilings() {
+    run(async {
+        let g = gate("gate-unshown", json!({}), eur("100", "1000")).await;
+        let values = json!({"values": {"title": "Large", "currency": "EUR", "total": "500.00"}, "submit": true});
+        let req = pending(&g.call("gatetest.invoice.create", values, "unshown-0001").await.unwrap());
+        failed_saying(&g.approve(req).await, "a call");
+        assert_eq!(g.spent("EUR").await, 0.0, "nothing of it stayed");
+    });
+}
+
+/// L9: a waiting request's sealed values stay through the hourly sweep of the vault, and go once it ended (here expired).
+#[test]
+fn ended_requests_leave_nothing_in_the_vault() {
+    run(async {
+        let g = gate("gate-vault-sweep", json!({}), json!({})).await;
+        let memo = uid(&g.k().insert(&g.owner, "Memo", obj(json!({"body": "locked"}))).await.unwrap());
+        let at = (g.k(), g.ws.tenant);
+        let kept = |req: Uuid| async move {
+            let mut tx = at.0.db.system_tx().await.unwrap();
+            sqlx::query("select set_config('ferrum.vault', 'on', true)").execute(&mut *tx).await.unwrap();
+            let n: i64 = sqlx::query_scalar(
+                "select count(*) from vault.secret where scope = $1 and name = 'approval.' || left(encode(sha256(convert_to($2, 'UTF8')), 'hex'), 40)",
+            )
+            .bind(at.1)
+            .bind(format!("{req}/pin"))
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            tx.rollback().await.unwrap();
+            n
+        };
+        let waits = pending(&g.call("gatetest.memo.unlock", json!({"id": memo, "params": {"pin": PIN}}), "sweep-wait-01").await.unwrap());
+        let ends = pending(&g.call("gatetest.memo.unlock", json!({"id": memo, "params": {"pin": "pin-0002"}}), "sweep-end-001").await.unwrap());
+        assert_eq!((kept(waits).await, kept(ends).await), (1, 1), "both sealed");
+        g.exec(&format!("update agent_request set expires_at = now() - interval '1 second' where tenant_id = $1 and id = '{ends}'")).await;
+        // Twice: the sweep may come before the expiry within one upkeep.
+        g.k().maintenance().await.expect("maintenance");
+        g.k().maintenance().await.expect("maintenance");
+        assert_eq!(g.status(ends).await, "expired");
+        assert_eq!((kept(waits).await, kept(ends).await), (1, 0), "the waiting one's PIN kept, the expired one's gone");
+        assert_eq!(g.approve(waits).await["status"], json!("done"), "its PIN was there to unseal");
+    });
+}
+
+/// L10: a business approval asked by an agent that is paused when its approver decides is not failed: nothing is decided,
+/// it stays pending, and is decided once the agent is resumed.
+#[test]
+fn a_paused_agents_business_approval_waits() {
+    run(async {
+        let g = gate("gate-business-wait", json!({}), json!({})).await;
+        let lead = g.ws.user("lead@gate-business-wait.test", &["Lead"]).await;
+        let note = uid(&g.k().insert(&g.owner, "GateNote", obj(json!({"body": "to stamp"}))).await.unwrap());
+        g.call("gatetest.gate_note.stamp", json!({"id": note, "params": {}}), "business-wait1").await.expect("parked for the lead");
+        g.k().set_agent_state(&g.admin, g.agent, "pause").await.expect("paused");
+        let lead = at_screen(g.k(), &lead).await;
+        refused(g.k().decide_approval(&lead, "GateNote", note, true, Some("fine")).await, "unavailable", "is paused");
+        let status: String =
+            g.scalar(&format!("select status from approval_request where tenant_id = $1 and record_id = '{note}' order by created_at desc limit 1")).await;
+        assert_eq!(status, "pending", "nothing decided");
+        g.k().set_agent_state(&g.admin, g.agent, "resume").await.expect("resumed");
+        g.k().decide_approval(&lead, "GateNote", note, true, Some("fine")).await.expect("decided once it is resumed");
     });
 }

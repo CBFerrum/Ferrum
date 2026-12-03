@@ -326,8 +326,9 @@ fn only_the_kernels_writers_write_in_an_agents_call_and_only_in_its_own_transact
         let agent = Uuid::now_v7();
         let id = agent_run(agent, &[Class::Transactional], false, async {
             let made = k.invoke(&clerk, create("One", "fence-1")).await.expect("the call writes through the kernel's writers");
-            // Anything else the call opens is not the call: it writes nothing (a hook's own `invoke`, a task it spawns).
-            refused(k.invoke(&clerk, create("Two", "fence-2")).await, "agent fence", "only in its own transaction");
+            // Anything else the call opens is not the call: it writes nothing (a hook's own `invoke`, a task it spawns),
+            // refused before it opens a transaction (review L4; the fence holds its entity tables beneath).
+            refused(k.invoke(&clerk, create("Two", "fence-2")).await, "agent step", "not in another");
             uid(&made.result)
         })
         .await;
