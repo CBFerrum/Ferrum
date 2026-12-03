@@ -648,3 +648,45 @@ mod tests {
         assert_eq!(backoff(30), 3600.0);
     }
 }
+
+impl Kernel {
+    /// Job `id` as a task its caller follows (A4-A5-A10 A5.7, A2-A3 8): a person's own (`created_by`); for an agent only
+    /// what its own calls queued for its owner (`agent_id` too), so a system job its call set going is not its to read.
+    /// `{status, progress, result, last_error, created_at, updated_at}`; none for anyone else's.
+    pub async fn task_job(&self, ctx: &Ctx, id: Uuid) -> Result<Option<Value>> {
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let row: Option<Value> = sqlx::query_scalar(
+            "select jsonb_build_object('status', status, 'progress', progress, 'result', result, 'last_error', last_error, \
+               'created_at', created_at, 'updated_at', coalesce(finished_at, started_at, created_at)) \
+             from job where tenant_id = $1 and id = $2 and created_by = $3 and ($4::uuid is null or agent_id = $4)",
+        )
+        .bind(ctx.tenant)
+        .bind(id)
+        .bind(ctx.user)
+        .bind(ctx.agent.as_ref().map(|a| a.id))
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    /// Asks job `id` to stop (the job system's cooperative cancel; a saga undoes its steps), when it is the caller's as
+    /// [`Kernel::task_job`] reads it and still queued or running: whether it was asked.
+    pub async fn cancel_task_job(&self, ctx: &Ctx, id: Uuid) -> Result<bool> {
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let asked = sqlx::query(
+            "update job set cancel_requested = true where tenant_id = $1 and id = $2 and created_by = $3 \
+             and ($4::uuid is null or agent_id = $4) and status in ('queued', 'running')",
+        )
+        .bind(ctx.tenant)
+        .bind(id)
+        .bind(ctx.user)
+        .bind(ctx.agent.as_ref().map(|a| a.id))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        tx.commit().await?;
+        Ok(asked)
+    }
+}

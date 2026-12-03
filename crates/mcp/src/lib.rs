@@ -15,6 +15,7 @@
 mod events;
 mod provider;
 mod resources;
+mod tasks;
 mod tools;
 
 pub use provider::{ToolProvider, tool_definition};
@@ -229,6 +230,20 @@ async fn dispatch(k: &Kernel, ctx: &Ctx, msg: Value, providers: &[&dyn ToolProvi
         "resources/read" => resources::read_resource(k, ctx, &params, providers).await,
         "prompts/list" => Ok(resources::prompts(k, ctx, providers).await),
         "prompts/get" => resources::get_prompt(k, ctx, &params, providers).await,
+        // Tasks (A5.7): the caller's own only; another's is "no such task". Ferrum never asks the client for input.
+        "tasks/get" | "tasks/cancel" => {
+            let handle = params.get("taskId").and_then(Value::as_str).unwrap_or_default();
+            let found = match method {
+                "tasks/get" => tasks::get(k, ctx, handle).await,
+                _ => tasks::cancel(k, ctx, handle).await,
+            };
+            match found {
+                Ok(Some(task)) => Ok(task),
+                Ok(None) => Err(Fail::Rpc(-32602, "no such task".into())),
+                Err(e) => Err(e),
+            }
+        }
+        "tasks/update" => Err(Fail::Rpc(-32602, "Ferrum asks the client for nothing: a task takes no input".into())),
         // No logging and no completions are declared, so `logging/setLevel` and `completion/complete` are not served.
         other => Err(Fail::Rpc(-32601, format!("method not found: {other}"))),
     };
@@ -238,7 +253,10 @@ async fn dispatch(k: &Kernel, ctx: &Ctx, msg: Value, providers: &[&dyn ToolProvi
         Err(Fail::Tool(e)) => tools::tool_result(&tools::error_json(&e), true),
     };
     if era == Era::Modern {
-        result["resultType"] = json!("complete");
+        // A task created answers `task`; everything else is complete.
+        if result.get("resultType").is_none() {
+            result["resultType"] = json!("complete");
+        }
         result["_meta"]["io.modelcontextprotocol/serverInfo"] = server_info();
         // How long a client may keep a result: lists and reads vary by credential, so they are private.
         let cache = match method {

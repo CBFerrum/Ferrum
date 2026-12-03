@@ -326,6 +326,27 @@ pub(crate) fn tools(ctx: &Ctx) -> Vec<Value> {
             true,
         ),
         tool(
+            "bulk_records",
+            "Change many records",
+            "One change to many records of an entity (by ids, or by filters as search_records takes them), done in the background: answers a task to follow with get_task (or tasks/get). op is {\"op\": \"update\", \"values\": {...}}, {\"op\": \"delete\"}, {\"op\": \"submit\"}, {\"op\": \"cancel\"}, {\"op\": \"workflow\", \"action\"}, {\"op\": \"action\", \"action\", \"params\"} or {\"op\": \"assign\", \"user\"}.",
+            json!({"entity": entity_prop(), "ids": {"type": "array", "items": {"type": "string", "format": "uuid"}, "maxItems": 500},
+                   "filters": {"type": "array"}, "op": {"type": "object"}, "idempotency_key": key_prop()}),
+            &["entity", "op", "idempotency_key"],
+            false,
+            true,
+            true,
+        ),
+        tool(
+            "get_task",
+            "Follow a task",
+            "Where long work stands: job:<id> from bulk_records (or a capability answering {job}), request:<id> for a call waiting for a person. working, completed (with its result), failed (with why) or cancelled.",
+            json!({"task": s("The task's handle")}),
+            &["task"],
+            true,
+            false,
+            true,
+        ),
+        tool(
             "invoke_batch",
             "Run steps together",
             "Up to 50 capability calls in one transaction under one idempotency_key: all of them or none. The same key with the same steps answers what was done; with other steps it is refused. A step that would wait for an approval refuses the batch. dry_run tries them and keeps nothing.",
@@ -487,6 +508,19 @@ pub(crate) async fn call_tool(k: &Kernel, ctx: &Ctx, params: &Value, providers: 
         }
         other => other?,
     };
+    // Long work answers with a handle (A5.7): a task for a client that declared the extension, and for a tool whose
+    // answer is a task of its own; a pending request stays a receipt for any other client.
+    if let Some(handle) = crate::tasks::handle_in(&value) {
+        let declared = crate::tasks::declared(params);
+        if (declared || value.get("task").is_some())
+            && let Some(task) = crate::tasks::get(k, ctx, &handle).await?
+        {
+            return Ok(match declared {
+                true => crate::tasks::created(task, true),
+                false => tool_result(&crate::tasks::created(task, false), false),
+            });
+        }
+    }
     Ok(tool_result(&value, false))
 }
 
@@ -584,6 +618,30 @@ async fn run_tool(k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Result<Val
             let mut inv = Invocation::new(format!("{origin}.{}.{action}", snake(&ent.def.name)), json!({"id": uuid_arg(args, "id")?, "params": params}));
             inv.effect_key = args.get("idempotency_key").and_then(Value::as_str).map(str::to_string);
             gated(k, ctx, args, inv).await
+        }
+        "bulk_records" => {
+            // An agent changes records one call at a time, each through the gate (A2-A3 8).
+            if ctx.agent.is_some() {
+                return Err(Fail::Tool(Error::Forbidden("bulk_records is not for agents: change records one at a time".into())));
+            }
+            let key = arg(args, "idempotency_key")?;
+            if !(8..=200).contains(&key.chars().count()) {
+                return Err(Fail::Tool(Error::invalid("idempotency_key must be 8 to 200 characters")));
+            }
+            let entity = entity_of(ctx, arg(args, "entity")?)?.def.name.clone();
+            let ids = match args.get("ids") {
+                Some(Value::Array(a)) => Some(a.iter().filter_map(|v| v.as_str()?.parse().ok()).collect()),
+                _ => None,
+            };
+            let filters = args.get("filters").cloned().filter(|f| !f.is_null());
+            let op: ferrum_kernel::bulk::BulkOp =
+                serde_json::from_value(args.get("op").cloned().unwrap_or(Value::Null)).map_err(|e| Fail::Tool(Error::invalid(format!("op: {e}"))))?;
+            let job = k.bulk_job_keyed(ctx, &entity, ids, filters, &op, Some(key)).await?;
+            Ok(json!({"task": format!("job:{job}")}))
+        }
+        "get_task" => {
+            let handle = arg(args, "task")?;
+            crate::tasks::get(k, ctx, handle).await?.ok_or_else(|| Fail::Tool(Error::NotFound("no such task".into())))
         }
         "invoke_batch" => {
             let steps: Vec<(String, Value)> = args
@@ -684,8 +742,9 @@ async fn gated(k: &Kernel, ctx: &Ctx, args: &Value, inv: Invocation) -> Result<V
 
 /// The gate's receipt as a write tool answers it.
 fn receipt(r: Receipt) -> Result<Value, Fail> {
+    // A call waiting for a person says so (A2-A3 2.5); what it set going outside is named (A2-A3 8, A5.2 receipts).
     Ok(json!({"capability": r.capability, "version": r.version, "idempotency_key": r.effect_key, "repeated": r.repeated, "result": r.result,
-              "answered_once": r.answered_once}))
+              "answered_once": r.answered_once, "request": r.request, "queued": r.queued}))
 }
 
 pub(crate) fn overview(ctx: &Ctx) -> Value {
