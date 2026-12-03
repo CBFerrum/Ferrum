@@ -173,7 +173,7 @@ async fn insert_refresh(tx: &mut crate::db::Tx, key: &PublishableKey, user: Uuid
 }
 
 /// Session `sid` revoked with every refresh token of its family, in `tx`.
-async fn end_session(tx: &mut crate::db::Tx, tenant: Uuid, sid: Uuid) -> Result<()> {
+pub(crate) async fn end_session(tx: &mut crate::db::Tx, tenant: Uuid, sid: Uuid) -> Result<()> {
     sqlx::query("update user_session set revoked_at = now() where tenant_id = $1 and id = $2 and revoked_at is null")
         .bind(tenant)
         .bind(sid)

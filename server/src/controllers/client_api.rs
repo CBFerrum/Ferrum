@@ -424,7 +424,9 @@ async fn token(State(app): State<AppContext>, Path(value): Path<String>, headers
                         return Err(invalid_grant());
                     };
                     let (user, _) = st.kernel.redeem_customer_code(&f.key, code, redirect, verifier).await.map_err(|_| invalid_grant())?;
-                    st.kernel.open_customer_session(&f.key, user, ua, &f.ip).await?
+                    let session = st.kernel.open_customer_session(&f.key, user, ua, &f.ip).await?;
+                    st.kernel.customer_code_opened(code, session.session).await?;
+                    session
                 }
                 "refresh_token" => st.kernel.customer_refresh(&f.key, form.refresh_token.as_deref().unwrap_or_default()).await.map_err(|_| invalid_grant())?,
                 _ => return Err(refused("unsupported_grant_type", 400, "authorization_code or refresh_token")),

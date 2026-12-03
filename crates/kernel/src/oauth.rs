@@ -239,22 +239,38 @@ impl Kernel {
         let invalid = || Error::Invalid("invalid_grant".into());
         let mut tx = self.db.system_tx().await?;
         #[allow(clippy::type_complexity)]
-        let row: Option<(String, Uuid, Uuid, String, String, bool, bool, Option<i32>)> = sqlx::query_as(
+        let row: Option<(String, Uuid, Uuid, String, String, bool, bool, Option<i32>, Option<Uuid>)> = sqlx::query_as(
             "select x.client_id, x.tenant_id, x.user_id, x.redirect_uri, x.code_challenge, x.expires_at < now(), x.used_at is not null, \
-               (select u.token_version from app_user u where u.tenant_id = x.tenant_id and u.id = x.user_id and u.is_active) \
+               (select u.token_version from app_user u where u.tenant_id = x.tenant_id and u.id = x.user_id and u.is_active), x.session \
              from oauth_code x where x.code_hash = $1 for update",
         )
         .bind(hash(code))
         .fetch_optional(&mut *tx)
         .await?;
-        let (cid, tenant, user, redirect, challenge, expired, used, tv) = row.ok_or_else(invalid)?;
-        if cid != key.key || tenant != key.tenant_id || redirect != redirect_uri || expired || used || !pkce_matches(verifier, &challenge) {
+        let (cid, tenant, user, redirect, challenge, expired, used, tv, opened) = row.ok_or_else(invalid)?;
+        // A replayed code of this key means it leaked: the session its first redemption opened ends (review L11).
+        if used && cid == key.key && tenant == key.tenant_id {
+            if let Some(sid) = opened {
+                crate::customer::end_session(&mut tx, tenant, sid).await?;
+            }
+            tx.commit().await?;
+            return Err(invalid());
+        }
+        if cid != key.key || tenant != key.tenant_id || redirect != redirect_uri || expired || !pkce_matches(verifier, &challenge) {
             return Err(invalid());
         }
         let tv = tv.ok_or_else(invalid)?;
         sqlx::query("update oauth_code set used_at = now() where code_hash = $1").bind(hash(code)).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok((user, tv))
+    }
+
+    /// Notes the customer session code `code`'s redemption opened (review L11), so a replay of the code ends it.
+    pub async fn customer_code_opened(&self, code: &str, session: Uuid) -> Result<()> {
+        let mut tx = self.db.system_tx().await?;
+        sqlx::query("update oauth_code set session = $2 where code_hash = $1").bind(hash(code)).bind(session).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Client `client_id`, when a code may be issued for it to `redirect_uri` with this challenge.

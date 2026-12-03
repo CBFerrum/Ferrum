@@ -149,6 +149,10 @@ fn a_code_is_good_once_for_its_key_address_and_verifier() {
         assert_eq!(tokens["customer"]["email"], "pat@acme.test");
         // Guard: `used` in redeem_customer_code.
         assert_eq!(redeem(&w, &pk, &code, VERIFIER).await.0, StatusCode::BAD_REQUEST, "once");
+        // Guard: a replayed code ends the session its first redemption opened (review L11): the code leaked.
+        let bearer = format!("Bearer {}", tokens["access_token"].as_str().unwrap());
+        let (status, _, _) = w.door(Method::GET, &pk, "/customer/me", &[("authorization", &bearer)], None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "a leaked code's session lives on");
     });
 }
 
