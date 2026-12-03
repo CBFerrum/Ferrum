@@ -268,6 +268,35 @@ pub(crate) async fn invoke(k: &Kernel, ctx: &Ctx, inv: Invocation, granted: bool
     .await
 }
 
+/// For an agent's batch step or dry run, what the gate decides for a call must be "runs at once" (review M5): the same
+/// classes, the same money pre-checks (an amount read before it runs, in a currency with a ceiling, within one call's);
+/// anything a person would decide, or that is forbidden, refuses it: such a call is made alone, and then asks.
+pub(crate) async fn precheck(k: &Kernel, ctx: &Ctx, tx: &mut Tx, cap: &Capability, input: &Value) -> Result<()> {
+    let Some(a) = &ctx.agent else { return Ok(()) };
+    let consumers = KernelConsumers::load(k, tx, &ctx.schema, ctx.tenant, None).await?;
+    let record = record_of(k, tx, ctx, cap, input).await?;
+    let classes = ferrum_meta::agents::classes(&ctx.schema, cap, input, &consumers);
+    let mut why = match ferrum_meta::agents::decide(&a.table, &classes) {
+        Decision::Allowed => None,
+        Decision::Forbidden => Some("it is forbidden for this agent".to_string()),
+        Decision::NeedsPerson => Some(reason(&a.table, &classes)),
+    };
+    if why.is_none() && classes.contains(&Class::Money) {
+        why = match amount(ctx, cap, input, record.as_ref().map(|r| &r.2), &consumers) {
+            Err(e) => Some(format!("money: {e}")),
+            Ok((v, code)) => match a.limits.money.get(&code) {
+                None => Some(format!("money: this agent has no ceiling in {code}")),
+                Some(c) if v > c.per_call => Some(format!("money: {v} {code} is over this agent's ceiling of {} a call", c.per_call)),
+                Some(_) => None,
+            },
+        };
+    }
+    match why {
+        None => Ok(()),
+        Some(w) => Err(refused("agent_step", 403, format!("{} needs a person ({w}): call it on its own, not in a batch or a dry run", cap.label))),
+    }
+}
+
 /// What an agent asks a person for.
 struct Asked<'a> {
     a: &'a AgentCtx,

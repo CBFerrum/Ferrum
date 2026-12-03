@@ -1356,6 +1356,7 @@ impl Kernel {
                     return Err(refused(Code::PermissionDenied, format!("{} is forbidden for this agent", cap.label)));
                 }
             }
+            crate::agent_gate::precheck(self, ctx, &mut tx, &cap, &inv.input).await?;
             classes.insert(ferrum_meta::agents::Class::Transactional);
             let run = agent_run_on(self, ctx, &mut tx, |_| classes).await?;
             let key = scoped_key(ctx, inv.effect_key.as_deref().filter(|k| !k.trim().is_empty()).unwrap_or("dry-run"));
@@ -1430,6 +1431,8 @@ impl Kernel {
                 let mut receipts = Vec::with_capacity(steps.len());
                 for (n, (capability, input)) in steps.iter().enumerate() {
                     let cap = self.capability_as(ctx, capability, false)?;
+                    // An agent's step: the gate's own pre-checks, as a call alone (review M5).
+                    crate::agent_gate::precheck(self, ctx, &mut tx, &cap, input).await?;
                     let step = Invocation { effect_key: Some(format!("{scoped}#{n}")), ..Invocation::new(capability, input.clone()) };
                     let r = in_run(run.clone(), self.run_capability(ctx, &mut tx, cap, &step, None)).await?;
                     if r.result.get("_approval").is_some() {

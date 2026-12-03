@@ -1201,3 +1201,31 @@ fn a_request_made_before_its_agent_changed_is_stale() {
         assert_eq!(g.status(req).await, "pending");
     });
 }
+
+/// M5: a batch step the gate would ask a person for refuses the batch; nothing of it is written.
+#[test]
+fn agent_batch_step_needing_a_person_refuses() {
+    run(async {
+        let g = gate("gate-batch", json!({}), json!({})).await;
+        let id = g.invoice("Batched", "10.00").await;
+        let trace = Trace { agent: Arc::new(std::sync::OnceLock::from(g.agent)), ..Default::default() };
+        let steps = vec![("gatetest.invoice.submit".to_string(), json!({"id": id}))];
+        let r = trace.scope(g.k().invoke_batch(&g.actx, "batch-money-1", &steps, false)).await;
+        refused(r, "agent step", "needs a person");
+        assert_eq!(g.docstatus(id).await, 0, "not submitted (guard: batch-precheck)");
+    });
+}
+
+/// M5, M10: a dry run of what is forbidden for the agent is refused, and of what needs a person too.
+#[test]
+fn agent_dry_run_of_forbidden_is_refused() {
+    run(async {
+        let g = gate("gate-dry", json!({"money": "forbidden"}), json!({})).await;
+        let id = g.invoice("Dry", "10.00").await;
+        let trace = Trace { agent: Arc::new(std::sync::OnceLock::from(g.agent)), ..Default::default() };
+        let dry = Invocation::new("gatetest.invoice.submit", json!({"id": id})).key("dry-forbid-1");
+        refused(trace.clone().scope(g.k().invoke_dry(&g.actx, dry)).await.map(|d| d.result), "forbidden", "is forbidden for this agent");
+        let unclassified = Invocation::new("gatetest.memo.create", json!({"values": {"body": "dry"}})).key("dry-person-1");
+        refused(trace.scope(g.k().invoke_dry(&g.actx, unclassified)).await.map(|d| d.result), "agent step", "needs a person");
+    });
+}
