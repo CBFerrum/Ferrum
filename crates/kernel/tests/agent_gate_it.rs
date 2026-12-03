@@ -1588,3 +1588,24 @@ fn only_members_are_listed_requests_to_decide() {
         assert_eq!(listed().await.expect("its list").len(), 0, "not a member: none to decide (guard: decide-list-members)");
     });
 }
+
+/// Re-read (low): an administrator who owns the agent does not take over approved work its approver role decided, even
+/// when that approver has left: another administrator does.
+#[test]
+fn an_owning_administrator_does_not_take_over_a_roles_work() {
+    run(async {
+        let g = gate("gate-take-over-own", json!({}), json!({})).await;
+        let approver = g.ws.user("approver@gate-take-over-own.test", &["Approver"]).await;
+        let fields = json!({"name": "Admin's own", "owner": g.admin.user, "approver_role": "Approver",
+                            "grants": {"entities": {"*": ["read", "write", "create", "submit"]}}});
+        let agent = uid(&g.k().create_agent(&g.admin, &fields).await.expect("the administrator's own agent"));
+        let actx = g.k().agent_ctx(&g.admin, agent).await.expect("its context");
+        let id = g.invoice("Taken over", "10.00").await;
+        let req = pending(&agent_call(g.k(), &actx, "gatetest.invoice.submit", json!({"id": id}), "take-own-001").await.unwrap());
+        let shown = g.k().agent_request(&g.admin, req).await.expect("the request")["digest"].as_str().unwrap().to_string();
+        let screen = at_screen(g.k(), &approver).await;
+        assert_eq!(g.k().decide_agent_request(&screen, req, true, &shown, None).await.expect("the role decides")["status"], json!("done"));
+        g.exec(&format!("update app_user set is_active = false where tenant_id = $1 and id = '{}'", approver.user)).await;
+        refused(g.k().take_over_agent_request(&g.admin, req, "the approver left").await, "forbidden", "another administrator does");
+    });
+}

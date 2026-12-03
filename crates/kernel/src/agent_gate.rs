@@ -902,15 +902,20 @@ impl Kernel {
             return Err(Error::field("comment", "say why you take it over"));
         }
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
-        let row: Option<(String, Option<Uuid>, Option<bool>)> = sqlx::query_as(
-            "select r.status, r.decided_by, (select u.is_active and u.kind = 'member' from app_user u where u.tenant_id = r.tenant_id and u.id = r.decided_by) \
+        let row: Option<(String, Option<Uuid>, Option<bool>, Uuid, Option<String>)> = sqlx::query_as(
+            "select r.status, r.decided_by, (select u.is_active and u.kind = 'member' from app_user u where u.tenant_id = r.tenant_id and u.id = r.decided_by), \
+                    r.owner_id, r.approver_role \
              from agent_request r where r.tenant_id = $1 and r.id = $2 for update",
         )
         .bind(ctx.tenant)
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?;
-        let (status, was, active) = row.ok_or_else(|| Error::NotFound("agent request".into()))?;
+        let (status, was, active, owner, role) = row.ok_or_else(|| Error::NotFound("agent request".into()))?;
+        // Work a role was meant to approve is not its agent's owner's to take over, an administrator or not (re-read).
+        if role.is_some() && owner == ctx.user {
+            return Err(Error::Forbidden("its agent's owner does not take over work its approver role decides: another administrator does".into()));
+        }
         if status != "done" {
             return Err(Error::Conflict(format!("this request is {status}: only approved work is taken over")));
         }
