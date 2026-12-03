@@ -215,6 +215,14 @@ pub trait DocHost: Send + Sync {
     /// What `ctx` may do with document `doc`; [`DocAccess::None`] also for one that does not exist.
     async fn access(&self, kernel: &Kernel, ctx: &Ctx, doc: Uuid) -> Result<DocAccess>;
 
+    /// [`DocHost::access`], asked inside the caller's transaction where the document is changed for `ctx`
+    /// ([`Kernel::replace_document`]): a host whose rights live in its own tables reads them on `tx`, so the check and
+    /// the change are one transaction. The default asks [`DocHost::access`], on reads of its own.
+    async fn access_in(&self, kernel: &Kernel, ctx: &Ctx, tx: &mut crate::Tx, doc: Uuid) -> Result<DocAccess> {
+        let _ = tx;
+        self.access(kernel, ctx, doc).await
+    }
+
     /// The entity its documents are records of, if any: a workspace's step-up rule on it, or a zone's, is asked of each
     /// change a person sends (crates/kernel/src/controls.rs). None: documents of no entity, asked nothing more.
     fn entity(&self) -> Option<&str> {

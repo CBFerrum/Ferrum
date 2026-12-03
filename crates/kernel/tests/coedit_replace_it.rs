@@ -49,7 +49,7 @@ async fn scenario() {
     let (writer, hidden) = (Arc::new(std::sync::Mutex::new(Uuid::nil())), Uuid::now_v7());
     let mut hooks = HookRegistry::default();
     hooks.add_doc_host(PKG, Arc::new(Host { writer: writer.clone(), hidden }));
-    let k = Kernel::boot(db, catalog, hooks, KernelSettings::default(), None).await.expect("boot");
+    let k = Kernel::boot(db, catalog, hooks, KernelSettings::default(), 0).await.expect("boot");
     let tenant = k
         .create_tenant(NewTenant {
             slug: "acme".into(),
@@ -83,12 +83,12 @@ async fn scenario() {
     // Someone who may only read it, a document they do not find, and a change newer than the one shown: refused.
     let mut reader = admin.clone();
     reader.user = Uuid::now_v7();
-    assert!(matches!(k.replace_document(&reader, &mut tx, PKG, id, None, &version, None).await, Err(Error::Forbidden(_))), "a reader");
-    assert!(matches!(k.replace_document(&admin, &mut tx, PKG, hidden, None, &version, None).await, Err(Error::NotFound(_))), "not theirs to find");
-    assert!(matches!(k.replace_document(&admin, &mut tx, "other", id, None, &version, None).await, Err(Error::NotFound(_))), "no such package");
-    let stale = k.replace_document(&admin, &mut tx, PKG, id, None, &version, Some(last - 1)).await;
+    assert!(matches!(k.replace_document(&reader, &mut tx, PKG, id, None, &version, 0).await, Err(Error::Forbidden(_))), "a reader");
+    assert!(matches!(k.replace_document(&admin, &mut tx, PKG, hidden, None, &version, 0).await, Err(Error::NotFound(_))), "not theirs to find");
+    assert!(matches!(k.replace_document(&admin, &mut tx, "other", id, None, &version, 0).await, Err(Error::NotFound(_))), "no such package");
+    let stale = k.replace_document(&admin, &mut tx, PKG, id, None, &version, last - 1).await;
     assert!(matches!(stale, Err(Error::Conflict(_))), "over a change they were not shown: {stale:?}");
-    let (seq, before) = k.replace_document(&admin, &mut tx, PKG, id, None, &version, Some(last)).await.unwrap();
+    let (seq, before) = k.replace_document(&admin, &mut tx, PKG, id, None, &version, last).await.unwrap();
     tx.commit().await.unwrap();
 
     assert_eq!(seq, last + 1, "one change of its own, next in the sequence");
@@ -104,8 +104,8 @@ async fn scenario() {
     // Nobody opened it live yet: it starts from its package's copy, which the version then replaces.
     let fresh = Uuid::now_v7();
     let initial = coedit::encode(&coedit::from_markdown("Package copy."));
-    let (_, before) = k.replace_document(&admin, &mut tx, PKG, fresh, Some(&initial), &version, None).await.unwrap();
+    let (_, before) = k.replace_document(&admin, &mut tx, PKG, fresh, Some(&initial), &version, 0).await.unwrap();
     assert_eq!(coedit::markdown(&coedit::decode(&before)).trim(), "Package copy.");
-    assert!(k.replace_document(&admin, &mut tx, PKG, fresh, None, b"not a document", None).await.is_err(), "only a document's state");
+    assert!(k.replace_document(&admin, &mut tx, PKG, fresh, None, b"not a document", 0).await.is_err(), "only a document's state");
     tx.commit().await.unwrap();
 }
