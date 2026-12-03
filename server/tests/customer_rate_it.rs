@@ -9,7 +9,7 @@ mod common;
 
 use apiworld::{Cred, World, run};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
-use ferrum_server::controllers::client_api::{address, read_body, turns};
+use ferrum_server::controllers::client_api::{Lane, address, read_body, turns};
 use serde_json::json;
 use serial_test::serial;
 
@@ -134,7 +134,7 @@ fn a_flood_on_the_door_leaves_staff_turns_free() {
         // Every turn of acme's door held, from as many networks.
         let mut held = vec![];
         for i in 0..w.st.door.workspace_turns() {
-            held.push(turns(&w.st, w.tenant, &format!("10.0.{i}.0/24"), false).await.expect("a turn"));
+            held.push(turns(&w.st, w.tenant, &format!("10.0.{i}.0/24"), Lane::Customer).await.expect("a turn"));
         }
         let (status, body) = w.invoke(&pk, "shop.item.list", json!({}), &[]).await;
         assert_eq!((status, body["error"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("busy")), "the door is full: {body}");
@@ -150,20 +150,41 @@ fn a_handful_of_networks_cannot_hold_a_storefronts_turns() {
     run(|| async {
         let w = World::new().await;
         let pk = w.storefront().await;
-        // One network: a second request at once is refused.
-        let _one = turns(&w.st, w.tenant, "10.2.0.0/24", false).await.expect("a turn");
-        let second = turns(&w.st, w.tenant, "10.2.0.0/24", false).await.err().expect("a second at once");
-        assert!(said(&second).contains("busy"), "{}", said(&second));
-        // Two networks hold the anonymous-read pair: a third visitor waits and is told busy, a customer is served.
-        let _a = turns(&w.st, w.tenant, "10.2.1.0/24", true).await.expect("a read turn");
-        let _b = turns(&w.st, w.tenant, "10.2.2.0/24", true).await.expect("a read turn");
-        let (status, body) = w.invoke(&pk, "shop.item.list", json!({}), &[]).await;
+        // One network: its next request waits briefly for the one before, and is served once that one is answered.
+        let one = turns(&w.st, w.tenant, "10.2.0.0/24", Lane::Customer).await.expect("a turn");
+        let (second, _) = tokio::join!(turns(&w.st, w.tenant, "10.2.0.0/24", Lane::Customer), async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            drop(one);
+        });
+        // Guard: the network's turn is waited for (`NETWORK_WAIT` in `turns`).
+        let _second = second.expect("the network's next request was served once the one before was answered");
+        let third = turns(&w.st, w.tenant, "10.2.0.0/24", Lane::Customer).await.err().expect("held past the wait");
+        assert!(said(&third).contains("busy"), "{}", said(&third));
+        // Two networks hold the anonymous-read pair: a third visitor's read waits and is told busy.
+        let i = item(&w, "Bolt").await;
+        let read = format!("/capabilities/shop.item.quote/invoke?id={i}&qty=2");
+        let a = turns(&w.st, w.tenant, "10.2.1.0/24", Lane::Read).await.expect("a read turn");
+        let b = turns(&w.st, w.tenant, "10.2.2.0/24", Lane::Read).await.expect("a read turn");
+        let (status, _, body) = w.door(Method::GET, &pk, &read, &[], None).await;
         // Guard: the pair (`reads`, 2 turns) in `turns`.
         assert_eq!((status, body["error"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("busy")), "a third stranger's read: {body}");
+        // Guard: visitors' POSTs have turns of their own (`posts`, review M6): strangers' reads do not hold them.
+        let (status, body) = w.invoke(&pk, "shop.item.list", json!({}), &[]).await;
+        assert_eq!(status, StatusCode::OK, "a visitor's POST beside strangers' reads: {body}");
         let ann = w.portal_person("ann@acme.test").await;
         let (token, _) = w.customer(&pk, ann).await;
         let (status, body) = w.invoke(&pk, "shop.item.list", json!({}), &[("authorization", &format!("Bearer {token}"))]).await;
         assert_eq!(status, StatusCode::OK, "a customer is not held by strangers' reads: {body}");
+        // And the other way: networks holding every visitors' POST turn leave reads their pair.
+        drop((a, b));
+        let mut posts = vec![];
+        for n in 0..(w.st.door.workspace_turns() / 4).max(2) {
+            posts.push(turns(&w.st, w.tenant, &format!("10.2.{}.0/24", 10 + n), Lane::Post).await.expect("a POST turn"));
+        }
+        let (status, body) = w.invoke(&pk, "shop.item.list", json!({}), &[]).await;
+        assert_eq!((status, body["error"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("busy")), "every POST turn held: {body}");
+        let (status, _, body) = w.door(Method::GET, &pk, &read, &[], None).await;
+        assert_eq!(status, StatusCode::OK, "a read beside held POSTs: {body}");
     });
 }
 
@@ -174,16 +195,18 @@ fn flooded_doors_leave_other_workspaces_their_connections() {
         let w = World::new().await;
         let mut held = vec![];
         for i in 0..w.st.door.workspace_turns() {
-            held.push(turns(&w.st, w.tenant, &format!("10.3.{i}.0/24"), false).await.expect("a turn"));
+            held.push(turns(&w.st, w.tenant, &format!("10.3.{i}.0/24"), Lane::Customer).await.expect("a turn"));
         }
         // Guard: each workspace's pool is its own (`Door::pools` keyed by the workspace).
         let other = uuid::Uuid::now_v7();
-        held.push(turns(&w.st, other, "10.3.200.0/24", false).await.expect("another workspace's door is open"));
+        held.push(turns(&w.st, other, "10.3.200.0/24", Lane::Customer).await.expect("another workspace's door is open"));
         // All doors together hold at most the replica's share: past it, 503 at once.
         for i in 0..w.st.door.replica_turns() {
-            held.push(turns(&w.st, uuid::Uuid::now_v7(), &format!("10.4.{}.{}/24", i / 250, i % 250), false).await.expect("within the replica's share"));
+            held.push(
+                turns(&w.st, uuid::Uuid::now_v7(), &format!("10.4.{}.{}/24", i / 250, i % 250), Lane::Customer).await.expect("within the replica's share"),
+            );
         }
-        let past = turns(&w.st, uuid::Uuid::now_v7(), "10.5.0.0/24", false).await.err().expect("past the replica's share");
+        let past = turns(&w.st, uuid::Uuid::now_v7(), "10.5.0.0/24", Lane::Customer).await.err().expect("past the replica's share");
         assert!(said(&past).contains("Unavailable"), "{}", said(&past));
     });
 }
@@ -221,6 +244,15 @@ fn slow_bodies_hold_only_their_workspaces_share() {
             started.elapsed()
         );
         assert!(read_body(&w.st, w.tenant, "10.6.96.0/24", &h, body()).await.is_ok(), "the slow body's bytes were released");
+        // A body that names no length holds what it sent, not 64 KiB (review M6): with acme's megabyte all but full, small
+        // bodies without a length still pass, from as many networks.
+        drop(holds.pop());
+        let mut small = vec![];
+        for i in 0..20 {
+            let tiny = axum::body::Body::from_stream(futures_util::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"{}"))]));
+            // Guard: the reservation on bytes read (`told.unwrap_or(0)` in `read_body`).
+            small.push(read_body(&w.st, w.tenant, &format!("10.7.{i}.0/24"), &HeaderMap::new(), tiny).await.expect("a small body without a length").1);
+        }
     });
 }
 

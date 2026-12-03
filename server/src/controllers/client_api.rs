@@ -17,7 +17,7 @@ use ferrum_kernel::door::{DoorRequest, PublishableKey, key_shaped};
 use loco_rs::app::AppContext;
 use loco_rs::controller::Routes;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -37,6 +37,8 @@ const BODY_SECS: u64 = 10;
 const MIN_PACE: usize = 8 * 1024;
 /// How long a workspace's door turn is waited for.
 const TURN_WAIT: Duration = Duration::from_secs(2);
+/// How long a network's next request waits for its one turn (review M6): a shared address queues, briefly.
+const NETWORK_WAIT: Duration = Duration::from_secs(1);
 /// How long the replica remembers a key, found or not.
 const KEY_TTL: Duration = Duration::from_secs(30);
 /// Keys the replica remembers at most; past it the cache starts again (a flood of unknown keys cannot grow it).
@@ -53,13 +55,32 @@ pub struct Door {
     replica: Arc<Semaphore>,
     /// One workspace's door: half its requests' share, apart from its staff's turns.
     each: usize,
-    workspaces: Mutex<HashMap<Uuid, (Arc<Semaphore>, Arc<Semaphore>)>>,
-    /// One turn at a time per (workspace, network).
-    networks: Arc<Mutex<HashSet<(Uuid, String)>>>,
+    /// Per workspace: its pool, its two anonymous-read turns, and its visitors' changes' turns (review M6).
+    workspaces: Mutex<HashMap<Uuid, Pools>>,
+    /// One turn at a time per (workspace, network), waited for briefly.
+    networks: Mutex<HashMap<(Uuid, String), Arc<Semaphore>>>,
     /// Body bytes in flight per workspace, per network bodies, and the replica's.
     bodies: Arc<Mutex<Bodies>>,
     /// Requests shed, by bound (`ferrum_api_door_shed_total{bound}`).
     pub shed: Mutex<HashMap<&'static str, u64>>,
+}
+
+#[derive(Clone)]
+struct Pools {
+    pool: Arc<Semaphore>,
+    reads: Arc<Semaphore>,
+    posts: Arc<Semaphore>,
+}
+
+/// Which of a workspace's door turns a request takes beside its pool (A11 2.11, review M6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    /// A visitor's uncached read (`GET`): the workspace's two anonymous-read turns.
+    Read,
+    /// A visitor's `POST` (a change, or a query no cache answers): turns of their own, so reads cannot hold them.
+    Post,
+    /// A signed-in customer: the pool alone.
+    Customer,
 }
 
 #[derive(Default)]
@@ -78,7 +99,7 @@ impl Door {
             replica: Arc::new(Semaphore::new((db_max_connections / 4).max(1) as usize)),
             each: (tenant_requests / 2).max(2) as usize,
             workspaces: Mutex::new(HashMap::new()),
-            networks: Arc::new(Mutex::new(HashSet::new())),
+            networks: Mutex::new(HashMap::new()),
             bodies: Arc::new(Mutex::new(Bodies::default())),
             shed: Mutex::new(HashMap::new()),
         }
@@ -98,28 +119,39 @@ impl Door {
         *self.shed.lock().unwrap_or_else(|e| e.into_inner()).entry(bound).or_default() += 1;
     }
 
-    /// The workspace's door pool and its two anonymous-read turns.
-    fn pools(&self, tenant: Uuid) -> (Arc<Semaphore>, Arc<Semaphore>) {
+    /// The workspace's door pool, its two anonymous-read turns and its visitors' changes' turns (a quarter of the pool,
+    /// at least two).
+    fn pools(&self, tenant: Uuid) -> Pools {
         let mut w = self.workspaces.lock().unwrap_or_else(|e| e.into_inner());
         if w.len() > 10_000 {
-            w.retain(|_, (pool, _)| pool.available_permits() < self.each);
+            w.retain(|_, p| p.pool.available_permits() < self.each);
         }
-        w.entry(tenant).or_insert_with(|| (Arc::new(Semaphore::new(self.each)), Arc::new(Semaphore::new(2)))).clone()
+        w.entry(tenant)
+            .or_insert_with(|| Pools {
+                pool: Arc::new(Semaphore::new(self.each)),
+                reads: Arc::new(Semaphore::new(2)),
+                posts: Arc::new(Semaphore::new((self.each / 4).max(2))),
+            })
+            .clone()
+    }
+
+    /// The one turn of (workspace, network).
+    fn network(&self, tenant: Uuid, net: &str) -> Arc<Semaphore> {
+        let mut n = self.networks.lock().unwrap_or_else(|e| e.into_inner());
+        if n.len() > 10_000 {
+            // Held or waited for: a permit or a waiter keeps another reference.
+            n.retain(|_, s| Arc::strong_count(s) > 1);
+        }
+        n.entry((tenant, net.to_string())).or_insert_with(|| Arc::new(Semaphore::new(1))).clone()
     }
 }
 
 /// The turns a request holds while it works, given back when it is answered.
 pub struct Turns {
     _replica: OwnedSemaphorePermit,
+    _network: OwnedSemaphorePermit,
     _pool: OwnedSemaphorePermit,
-    _read: Option<OwnedSemaphorePermit>,
-    network: (Arc<Mutex<HashSet<(Uuid, String)>>>, (Uuid, String)),
-}
-
-impl Drop for Turns {
-    fn drop(&mut self) {
-        self.network.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.network.1);
-    }
+    _lane: Option<OwnedSemaphorePermit>,
 }
 
 /// Body bytes held while a body is read and worked on.
@@ -128,6 +160,28 @@ pub struct BodyHold {
     tenant: Uuid,
     net: String,
     bytes: usize,
+}
+
+impl BodyHold {
+    /// Holds `n` more bytes of the workspace's and the replica's in flight: 429 past the workspace's, 503 past the
+    /// replica's (the hold keeps what it had; it is released when the refusal drops it).
+    fn reserve(&mut self, st: &AppState, n: usize) -> ApiResult<()> {
+        let mut b = self.bodies.lock().unwrap_or_else(|e| e.into_inner());
+        if b.workspace.get(&self.tenant).copied().unwrap_or(0) + n > WORKSPACE_BODY_BYTES {
+            drop(b);
+            st.door.shed("bodies");
+            return Err(refused("busy", 429, "too many requests in flight here; try again in a moment"));
+        }
+        if b.replica + n > REPLICA_BODY_BYTES {
+            drop(b);
+            st.door.shed("replica_bodies");
+            return Err(ApiError(Error::Unavailable("this server is busy; try again in a moment".into())));
+        }
+        b.replica += n;
+        *b.workspace.entry(self.tenant).or_default() += n;
+        self.bytes += n;
+        Ok(())
+    }
 }
 
 impl Drop for BodyHold {
@@ -467,25 +521,21 @@ pub async fn read_body(st: &AppState, tenant: Uuid, net: &str, headers: &HeaderM
     if told.is_some_and(|n| n > MAX_BODY) {
         return Err(ApiError(crate::error::too_large("a door's body is at most 64 KiB")));
     }
-    let bytes = told.unwrap_or(MAX_BODY);
-    let hold = {
+    // The bytes it holds: what it says it holds, at once; with no length said, what has come so far (review M6), so a
+    // body that names no length holds no more than it sent.
+    let bytes = told.unwrap_or(0);
+    let mut hold = {
         let mut b = st.door.bodies.lock().unwrap_or_else(|e| e.into_inner());
-        let in_network = b.network.get(net).copied().unwrap_or(0);
-        if in_network >= NETWORK_BODIES || b.workspace.get(&tenant).copied().unwrap_or(0) + bytes > WORKSPACE_BODY_BYTES {
+        if b.network.get(net).copied().unwrap_or(0) >= NETWORK_BODIES {
             drop(b);
             st.door.shed("bodies");
             return Err(refused("busy", 429, "too many requests in flight here; try again in a moment"));
         }
-        if b.replica + bytes > REPLICA_BODY_BYTES {
-            drop(b);
-            st.door.shed("replica_bodies");
-            return Err(ApiError(Error::Unavailable("this server is busy; try again in a moment".into())));
-        }
-        b.replica += bytes;
-        *b.workspace.entry(tenant).or_default() += bytes;
         *b.network.entry(net.to_string()).or_default() += 1;
-        BodyHold { bodies: st.door.bodies.clone(), tenant, net: net.to_string(), bytes }
+        BodyHold { bodies: st.door.bodies.clone(), tenant, net: net.to_string(), bytes: 0 }
     };
+    hold.reserve(st, bytes)?;
+    let bytes = told.unwrap_or(MAX_BODY);
     // All of it within 10 s, and once begun at no less than 8 KiB a second (one second's grace), never more than the body
     // said it holds: a slow body is cut and its bytes released at once (the hold drops with the refusal).
     use futures_util::StreamExt;
@@ -506,6 +556,9 @@ pub async fn read_body(st: &AppState, tenant: Uuid, net: &str, headers: &HeaderM
                 if out.len() > MAX_BODY {
                     return Err(ApiError(crate::error::too_large("a door's body is at most 64 KiB")));
                 }
+                if told.is_none() {
+                    hold.reserve(st, chunk.len())?;
+                }
             }
             Ok(Some(Err(_))) => return Err(refused("schema_invalid", 400, "the body could not be read")),
             Ok(None) => return Ok((out, hold)),
@@ -516,41 +569,39 @@ pub async fn read_body(st: &AppState, tenant: Uuid, net: &str, headers: &HeaderM
 
 /// The turns (A11 2.14.10 step 9): the replica's door (only if free), the workspace's pool (2 s), its two anonymous
 /// reads for an uncached anonymous query, one per network.
-pub async fn turns(st: &AppState, tenant: Uuid, net: &str, anonymous_read: bool) -> ApiResult<Turns> {
+pub async fn turns(st: &AppState, tenant: Uuid, net: &str, lane: Lane) -> ApiResult<Turns> {
     let busy = || refused("busy", 429, "this workspace's door is busy; try again in a moment");
+    // A network's requests one at a time: the next waits briefly for the one before (a carrier's shared address serves
+    // its shoppers in turn), and is told busy past that. Taken before the replica's turn, so a queue holds none.
+    let Ok(Ok(network)) = tokio::time::timeout(NETWORK_WAIT, st.door.network(tenant, net).acquire_owned()).await else {
+        st.door.shed("network");
+        return Err(busy());
+    };
     let replica = st.door.replica.clone().try_acquire_owned().map_err(|_| {
         st.door.shed("replica");
         ApiError(Error::Unavailable("this server is busy; try again in a moment".into()))
     })?;
-    {
-        let mut nets = st.door.networks.lock().unwrap_or_else(|e| e.into_inner());
-        if !nets.insert((tenant, net.to_string())) {
-            st.door.shed("network");
-            return Err(busy());
-        }
-    }
-    let network = (st.door.networks.clone(), (tenant, net.to_string()));
-    let release = |n: &(Arc<Mutex<HashSet<(Uuid, String)>>>, (Uuid, String))| {
-        n.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&n.1);
-    };
-    let (pool, reads) = st.door.pools(tenant);
-    let Ok(Ok(pool)) = tokio::time::timeout(TURN_WAIT, pool.acquire_owned()).await else {
-        release(&network);
+    let p = st.door.pools(tenant);
+    let Ok(Ok(pool)) = tokio::time::timeout(TURN_WAIT, p.pool.acquire_owned()).await else {
         st.door.shed("workspace");
         return Err(busy());
     };
-    let read = match anonymous_read {
-        true => match tokio::time::timeout(TURN_WAIT, reads.acquire_owned()).await {
-            Ok(Ok(r)) => Some(r),
+    let (turn, bound) = match lane {
+        Lane::Read => (Some(p.reads), "anonymous_reads"),
+        Lane::Post => (Some(p.posts), "visitor_posts"),
+        Lane::Customer => (None, ""),
+    };
+    let lane = match turn {
+        Some(s) => match tokio::time::timeout(TURN_WAIT, s.acquire_owned()).await {
+            Ok(Ok(t)) => Some(t),
             _ => {
-                release(&network);
-                st.door.shed("anonymous_reads");
+                st.door.shed(bound);
                 return Err(busy());
             }
         },
-        false => None,
+        None => None,
     };
-    Ok(Turns { _replica: replica, _pool: pool, _read: read, network })
+    Ok(Turns { _replica: replica, _network: network, _pool: pool, _lane: lane })
 }
 
 /// `GET` input (A11 2.4): `id` and the action's params by name, typed as declared, in their one canonical form: `id`
@@ -644,8 +695,12 @@ async fn invoke_with(st: &AppState, f: Front, id: &str, method: Method, query: V
             }
         }
     };
-    let anonymous_read = customer.is_none() && method == Method::GET;
-    let _turns = turns(st, f.key.tenant_id, &f.net, anonymous_read || customer.is_none()).await?;
+    let lane = match (customer.is_some(), method == Method::GET) {
+        (true, _) => Lane::Customer,
+        (false, true) => Lane::Read,
+        (false, false) => Lane::Post,
+    };
+    let _turns = turns(st, f.key.tenant_id, &f.net, lane).await?;
     // Step 10: the exact (key, network) count, written only now that memory admitted it.
     if st.kernel.db.count_hit(&format!("pk|{}|{}", f.key.id, f.net), Duration::from_secs(60)).await? > i64::from(f.key.per_minute) {
         return Err(ApiError(Error::TooManyRequests("too many calls from here with this key; slow down".into())));
