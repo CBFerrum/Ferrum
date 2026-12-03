@@ -561,3 +561,33 @@ fn an_apps_hook_never_writes_an_identity_field_on_any_path() {
         *STEAL.lock().unwrap() = None;
     });
 }
+
+/// Review N7: a try is counted without a second connection from the requests' pool, so callers that each hold one
+/// cannot starve it; and the count still survives the caller's rollback (the side pool commits it).
+#[test]
+fn a_codes_try_is_counted_while_every_request_connection_is_held() {
+    run(async {
+        let w = World::new().await;
+        let ann = w.customer("ann@x.test").await;
+        let cart = id_of(&w.k.insert(&w.admin, "Cart", obj(json!({"title": "A", "email": "ann@x.test"}))).await.unwrap());
+        let code = w.invite("Cart", cart, "shopper", None, "ann@x.test").await;
+        let wrong = if code == "000000" { "111111" } else { "000000" };
+        let purpose = identity_purpose("Cart", cart, "shopper", None);
+        let to = Recipient { email: Some("ann@x.test".into()), ..Default::default() };
+        // Every connection of the requests' pool held by an open transaction.
+        let mut held = Vec::new();
+        while let Ok(Ok(tx)) = tokio::time::timeout(std::time::Duration::from_millis(500), w.k.db.tenant_tx(ann.tenant)).await {
+            held.push(tx);
+        }
+        let mut tx = held.pop().expect("a held transaction");
+        // Guard: the try is counted on the side pool (`verify_code`).
+        let tried = tokio::time::timeout(std::time::Duration::from_secs(10), w.k.verify_code(&mut tx, &ann, &purpose, &to, wrong)).await;
+        assert!(matches!(tried, Ok(Ok(false))), "the pool starved: {tried:?}");
+        drop(tx);
+        drop(held);
+        let mut sys = w.k.db.system_tx().await.unwrap();
+        let attempts: i32 = sqlx::query_scalar("select attempts from message_code where purpose = $1").bind(&purpose).fetch_one(&mut *sys).await.unwrap();
+        sys.commit().await.unwrap();
+        assert_eq!(attempts, 1, "the try outlived the caller's rollback");
+    });
+}

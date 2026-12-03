@@ -2807,22 +2807,52 @@ impl Kernel {
     pub async fn verify_code(&self, tx: &mut Tx, ctx: &Ctx, purpose: &str, to: &Recipient, code: &str) -> Result<bool> {
         let (cfg, _) = workspace(tx, ctx.tenant).await?;
         let key = code_recipient(to, &cfg)?;
-        // The try is counted in a transaction of its own, committed whatever the caller's transaction then does (review
-        // M7): an app that answers a wrong code with an error cannot roll the count back.
-        let mut own = self.db.tenant_tx(ctx.tenant).await?;
-        let found: Option<(Uuid, String)> = sqlx::query_as(
-            "update message_code set attempts = attempts + 1 where id = (select id from message_code where tenant_id = $1 and purpose = $2 \
-               and recipient = $3 and used_at is null and expires_at > now() order by created_at desc limit 1 for update) and attempts < $4 \
-             returning id, digest",
+        // The code this try is for, as the caller's transaction sees it (one it made itself, not yet committed, too).
+        let target: Option<Uuid> = sqlx::query_scalar(
+            "select id from message_code where tenant_id = $1 and purpose = $2 and recipient = $3 and used_at is null and expires_at > now() \
+             order by created_at desc limit 1",
         )
         .bind(ctx.tenant)
         .bind(purpose)
         .bind(&key)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some(target) = target else { return Ok(false) };
+        // The try is counted on the side pool (review M7, N7), committed whatever the caller's transaction then does, so an
+        // app that answers a wrong code with an error cannot roll the count back. The side pool is the one kept for short
+        // writes made while a request's transaction is open (crate::db `Db::side`): its connection is held for these two
+        // statements and never waits for a request's, so callers holding one each cannot starve the pool.
+        let mut own = self.db.side_tenant_tx(ctx.tenant).await?;
+        let seen: bool = sqlx::query_scalar("select exists (select 1 from message_code where tenant_id = $1 and id = $2)")
+            .bind(ctx.tenant)
+            .bind(target)
+            .fetch_one(&mut *own)
+            .await?;
+        let counted: Option<String> = sqlx::query_scalar(
+            "update message_code set attempts = attempts + 1 where tenant_id = $1 and id = $2 and used_at is null and expires_at > now() \
+               and attempts < $3 returning digest",
+        )
+        .bind(ctx.tenant)
+        .bind(target)
         .bind(CODE_TRIES)
         .fetch_optional(&mut *own)
         .await?;
         own.commit().await?;
-        let Some((id, digest)) = found else { return Ok(false) };
+        // A code the caller's own open transaction made is not seen there: its try is counted with it, in the caller's
+        // transaction (a rollback takes the code away too).
+        let counted = match (seen, counted) {
+            (true, c) => c,
+            (false, _) => {
+                sqlx::query_scalar("update message_code set attempts = attempts + 1 where tenant_id = $1 and id = $2 and attempts < $3 returning digest")
+                    .bind(ctx.tenant)
+                    .bind(target)
+                    .bind(CODE_TRIES)
+                    .fetch_optional(&mut **tx)
+                    .await?
+            }
+        };
+        let Some(digest) = counted else { return Ok(false) };
+        let id = target;
         if !subtle_eq(code_digest(id, code.trim()).as_bytes(), digest.as_bytes()) {
             return Ok(false);
         }
