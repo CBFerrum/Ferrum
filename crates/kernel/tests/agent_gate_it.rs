@@ -1288,6 +1288,7 @@ fn not_people(g: &Gate, screen: &Ctx) -> Vec<(&'static str, Ctx)> {
         ("an automation", Ctx { made: Made::Automation, ..screen.clone() }),
         ("the system", raised.clone()),
         ("a job run as the workspace", Ctx { made: Made::Job, ..raised }),
+        ("a person's own queued job", Ctx { made: Made::Queued, ..screen.clone() }),
     ]
 }
 

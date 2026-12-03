@@ -192,7 +192,7 @@ impl Job {
         })?;
         // As the request stood: a person who had not stepped up has not, however long the job waited (crate::controls).
         let staff = !ctx.outside && !ctx.is_system;
-        let ctx = crate::Ctx { proof: crate::controls::Proof::of_mark(self.step_up.as_deref(), staff), made: crate::ctx::Made::Job, ..ctx };
+        let ctx = crate::Ctx { proof: crate::controls::Proof::of_mark(self.step_up.as_deref(), staff), made: crate::ctx::Made::Queued, ..ctx };
         // An agent's queued job acts as the agent: its owner narrowed by its grants as they stand now (A2-A3 2.7.7).
         match self.agent_id {
             Some(agent) => k.agent_work_ctx(&ctx, agent).await,
@@ -202,7 +202,7 @@ impl Job {
 
     /// The system, for this job: within the zone of the request that queued it (crate::zones, level 2).
     pub async fn system(&self, k: &Kernel) -> Result<Ctx> {
-        Ok(Ctx { made: crate::ctx::Made::Job, ..k.system_in(self.tenant_id, self.zone.as_deref()).await? })
+        Ok(Ctx { made: crate::ctx::Made::Queued, ..k.system_in(self.tenant_id, self.zone.as_deref()).await? })
     }
 }
 

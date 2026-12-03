@@ -680,8 +680,10 @@ pub enum Made {
     Key,
     /// An automation, as the administrator who saved it.
     Automation,
-    /// Work queued earlier, as its creator or the system; also any context loaded outside a request.
+    /// A context loaded outside a request (`Kernel::load_ctx`): schedules, tasks, tests.
     Job,
+    /// Work queued earlier, run as its creator or the system (a job): never a person deciding (review M4).
+    Queued,
     /// An approved action completing, as its requester.
     Approval,
     /// The assistant or an MCP client acting for a person.
@@ -740,10 +742,10 @@ impl Ctx {
 
     /// Refused (403 `at_screen`) when no person decides (A2-A3 2.3, AG-7): an agent (by its context or its request's trace),
     /// a program with a person's key (the owner's own included), the assistant, an automation or an approval completing.
-    // ponytail: a context loaded outside a request (`Made::Job`, what suites and the kernel's own work use) still passes;
-    // `person_only` replaces this once the suites decide through `testkit::at_screen`.
+    // ponytail: a context loaded outside a request (`Made::Job`, what suites decide with) still passes; `person_only`
+    // replaces this once the suites decide through `testkit::at_screen`. Queued work, a person's own job included, never.
     pub fn decides_as_person(&self, what: &str) -> Result<()> {
-        let program = matches!(self.made, Made::Key | Made::Assistant | Made::Automation | Made::Approval | Made::Agent);
+        let program = matches!(self.made, Made::Key | Made::Assistant | Made::Automation | Made::Approval | Made::Agent | Made::Queued);
         // Nor the system, an app's own context, or one under a data policy (review M4): what `at_screen` ignores too.
         let raised = self.is_system || self.app.is_some() || self.egress.is_some();
         match program || raised || self.agent.is_some() || crate::db::Trace::agent().is_some() {
@@ -1624,7 +1626,8 @@ mod tests {
         assert!(system.decides_as_person("x").is_err(), "the system (guard: decides-raised)");
         assert!(Ctx { app: Some("crm".into()), ..job.clone() }.decides_as_person("x").is_err(), "an app's own context");
         assert!(job.for_provider(Egress::default()).decides_as_person("x").is_err(), "the assistant");
-        assert!(Ctx { made: Made::Key, ..job }.decides_as_person("x").is_err(), "a key");
+        assert!(Ctx { made: Made::Key, ..job.clone() }.decides_as_person("x").is_err(), "a key");
+        assert!(Ctx { made: Made::Queued, ..job }.decides_as_person("x").is_err(), "a person's own queued job (guard: decides-queued)");
     }
 
     fn decl(items: &[(&str, &[&str])]) -> BTreeMap<String, BTreeSet<String>> {

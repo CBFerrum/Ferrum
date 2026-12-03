@@ -127,7 +127,7 @@ async fn scenario() {
     let job: ferrum_kernel::jobs::Job = sqlx::query_as("select tenant_id, id, kind, payload, priority, attempts, max_attempts, created_by, correlation_id, depth, lease_token, progress as resumed, undo_on_cancel, zone, step_up from job where id = $1").bind(job).fetch_one(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
     let (creator, sys) = (job.creator(&k).await.unwrap(), job.system(&k).await.unwrap());
-    assert!(creator.made == Made::Job && !creator.at_screen() && sys.made == Made::Job && !sys.at_screen(), "queued work, as its creator or the system");
+    assert!(creator.made == Made::Queued && !creator.at_screen() && sys.made == Made::Queued && !sys.at_screen(), "queued work, as its creator or the system");
 
     // ── people_at_screens_refuses_an_asker_or_decider_not_at_a_screen ──
     let payout = |title: &'static str| {

@@ -213,7 +213,9 @@ An app keeps to these so that an agent's work cannot slip past the gate:
   declares `external` (guide [06](06-events-jobs-and-logic.md), *What an app declares for agents*).
 - **A person decides at a screen.** A guard that means "a person decides" asks `Ctx::at_screen()` (or `person_only`),
   which no key, agent, job, automation, assistant or app context passes; the kernel's own decisions (approvals, tasks,
-  device commands) ask `decides_as_person`.
+  device commands) ask `decides_as_person`, which refuses the same and queued work. Known gap: it still admits a
+  person's context loaded outside a request (`Kernel::load_ctx`), until the suites that decide with one move to
+  `testkit::at_screen` and `person_only` replaces it.
 
 Checked: the fence and the stamp in the database (triggers ddl.rs installs); `scripts/agent_parity.py --app .` (doors:
 SQL writing an entity's table, a spawned task, a client of the app's own, a table in neither list); the platform's
