@@ -19,11 +19,9 @@ async fn callback(State(app): State<AppContext>, Path((package, name)): Path<(St
     let st = app_state(&app)?;
     st.public_limiter.check_from(&headers, "connections").await?;
     let names: BTreeMap<String, String> = headers.iter().filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string()))).collect();
-    // Unknown: refused as any other, without reading what was sent.
-    let Some(limit) = st.kernel.callback_max_body(&package, &name) else {
-        st.kernel.installation_callback(&package, &name, &names, &[]).await?;
-        return Ok(Json(json!({"accepted": true})).into_response());
-    };
+    // Unknown: read as a callback's body would be and refused as any other, so that a larger body tells nothing of
+    // which names there are (each callback's own cap answers 413 past it).
+    let limit = st.kernel.callback_max_body(&package, &name).unwrap_or(64 << 10);
     let body = crate::controllers::sites::read_body(&headers, body, limit).await?;
     st.kernel.installation_callback(&package, &name, &names, &body).await?;
     Ok(Json(json!({"accepted": true})).into_response())

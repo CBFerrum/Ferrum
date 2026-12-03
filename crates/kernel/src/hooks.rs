@@ -147,7 +147,10 @@ impl Kernel {
             CALLBACKS_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             crate::error::Error::Unauthorized("this call was not accepted".into())
         };
-        let Some(cb) = self.hooks.callback(package, name).cloned() else { return Err(refused()) };
+        let Some(cb) = self.hooks.callback(package, name).cloned() else {
+            tracing::info!(package, name, "a call to an installation-wide callback no one registered was refused");
+            return Err(refused());
+        };
         if body.len() > cb.max_body() {
             return Err(refused());
         }
