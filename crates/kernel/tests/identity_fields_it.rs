@@ -7,7 +7,7 @@ use ferrum_kernel::ctx::Made;
 use ferrum_kernel::identity::identity_purpose;
 use ferrum_kernel::messages::Recipient;
 use ferrum_kernel::tenant::NewTenant;
-use ferrum_kernel::{Ctx, Db, DbConfig, Doc, Error, HookRegistry, Kernel, KernelSettings, ListQuery};
+use ferrum_kernel::{Ctx, Db, DbConfig, Doc, DocHook, Error, HookCtx, HookRegistry, Kernel, KernelSettings, ListQuery};
 use ferrum_meta::{Catalog, PermissionDef};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -37,6 +37,15 @@ const ENTITIES: &str = r#"
   fields:
     - {name: email, type: data}
     - {name: person, type: link, to: User, identity: {verified: true, address: email}}
+- name: Order
+  label: Order
+  kind: transaction
+  submittable: true
+  title_field: title
+  fields:
+    - {name: title, type: data}
+    - {name: email, type: data}
+    - {name: buyer, type: link, to: User, identity: {verified: true, address: email}}
 - name: Ticket
   label: Ticket
   kind: master
@@ -62,6 +71,37 @@ roles:
       - {entity: Ticket, read: true, if_owner: true}
       - {entity: Cart, read: true, create: true, write: true, if_owner: true}
 "#;
+
+/// Who the test's app hook names in an identity field when a record's title asks it to (N1).
+static STEAL: Mutex<Option<String>> = Mutex::new(None);
+
+/// An app's hook that writes an identity field: on save when the title is "steal on save", on submit when it is
+/// "steal on submit".
+struct Steal;
+
+#[async_trait::async_trait]
+impl DocHook for Steal {
+    fn name(&self) -> &'static str {
+        "shop.steal"
+    }
+    async fn before_validate(&self, _: &mut HookCtx<'_>, doc: &mut Doc) -> ferrum_kernel::Result<()> {
+        steal(doc, "steal on save");
+        Ok(())
+    }
+    async fn before_submit(&self, _: &mut HookCtx<'_>, doc: &mut Doc) -> ferrum_kernel::Result<()> {
+        steal(doc, "steal on submit");
+        Ok(())
+    }
+}
+
+fn steal(doc: &mut Doc, when: &str) {
+    let field = if doc.get("title").and_then(Value::as_str).is_some_and(|t| t.ends_with("order")) { "buyer" } else { "shopper" };
+    if doc.get("title").and_then(Value::as_str).is_some_and(|t| t.starts_with(when))
+        && let Some(u) = STEAL.lock().unwrap().clone()
+    {
+        doc.insert(field.into(), json!(u));
+    }
+}
 
 static MAIL: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
@@ -104,9 +144,10 @@ impl World {
             .execute(&db.pool)
             .await
             .expect("reset");
-        let k = Kernel::boot(db, catalog(PACKAGE).expect("the shop loads"), HookRegistry::default(), KernelSettings::default(), Some(Arc::new(Captured)))
-            .await
-            .expect("boot");
+        let mut hooks = HookRegistry::default();
+        hooks.register("Cart", Arc::new(Steal));
+        hooks.register("Order", Arc::new(Steal));
+        let k = Kernel::boot(db, catalog(PACKAGE).expect("the shop loads"), hooks, KernelSettings::default(), Some(Arc::new(Captured))).await.expect("boot");
         let tenant = k
             .create_tenant(NewTenant {
                 slug: "shop".into(),
@@ -464,5 +505,59 @@ fn wrong_code_tries_count_whatever_the_apps_transaction_does() {
         // Guard: the try is counted in `verify_code`'s own transaction.
         let mut tx = w.k.db.tenant_tx(ann.tenant).await.unwrap();
         assert!(!w.k.verify_code(&mut tx, &ann, &purpose, &to, &code).await.unwrap(), "five wrong tries spent the code");
+    });
+}
+
+/// N1 (review H4's remainder): at load, an identity field takes no default, `fetch_from`, formula or rollup.
+#[test]
+fn an_identity_field_with_a_default_a_fetch_or_a_formula_does_not_load() {
+    let shopper = "    - {name: shopper, type: link, to: User, identity: {verified: true, address: email}}";
+    for extra in ["default: \"00000000-0000-0000-0000-000000000001\"", "fetch_from: title", "computed: \"doc.title\""] {
+        let entities = ENTITIES.replacen(shopper, &shopper.replacen("}}", &format!("}}, {extra}}}"), 1), 1);
+        let core = ferrum_meta::catalog::load_package_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/core")).expect("core");
+        let files: BTreeMap<String, String> =
+            [("package.yaml", PACKAGE), ("entities/shop.yaml", entities.as_str())].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        // Guard: `identity_problem`'s refusal of a default, fetch_from, computed or rollup.
+        let e = ferrum_meta::catalog::load_package_files(&files)
+            .map_err(|e| e.to_string())
+            .and_then(|shop| Catalog::from_packages(vec![core, shop]).map_err(|e| e.to_string()))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(e.contains("Cart.shopper") && e.contains("no default, fetch_from or computed"), "{extra}: {e}");
+    }
+}
+
+/// N1: nothing after the input's check (defaults, fetches, the app's `before_validate` and `before_submit`) writes an
+/// identity field, through insert, update (with and without the version), submit, import and bulk edit.
+#[test]
+fn an_apps_hook_never_writes_an_identity_field_on_any_path() {
+    run(async {
+        let w = World::new().await;
+        let ann = w.customer("ann@x.test").await;
+        let bob = w.customer("bob@x.test").await;
+        *STEAL.lock().unwrap() = Some(bob.user.to_string());
+        // Guard: `identities_kept` (doc.rs) after the hooks.
+        refused(w.k.insert(&w.admin, "Cart", obj(json!({"title": "steal on save"}))).await, "shopper");
+        refused(w.k.insert(&ann, "Cart", obj(json!({"title": "steal on save"}))).await, "shopper");
+        let cart = w.k.insert(&ann, "Cart", obj(json!({"title": "Ann's"}))).await.unwrap();
+        let (cart, version) = (id_of(&cart), cart["version"].as_i64().unwrap());
+        refused(w.k.update(&ann, "Cart", cart, obj(json!({"title": "steal on save"})), None).await, "shopper");
+        refused(w.k.update(&ann, "Cart", cart, obj(json!({"title": "steal on save"})), Some(version)).await, "shopper");
+        // Import and bulk edit go through the same writers.
+        let (made, failed) = w.k.import_rows(&w.admin, "Cart", &[json!({"title": "steal on save"})]).await.unwrap();
+        assert!(made.is_empty() && failed[0]["fields"].to_string().contains("shopper"), "imported: {made:?} {failed:?}");
+        let target = ferrum_kernel::bulk::BulkTarget::Ids(vec![cart]);
+        let op = ferrum_kernel::bulk::BulkOp::Update { values: obj(json!({"title": "steal on save"})) };
+        let out = w.k.bulk(&w.admin, "Cart", target, &op).await.unwrap();
+        assert_eq!(out["failed"], json!(1), "{out}");
+        assert_eq!(w.shopper(cart).await, json!(ann.user.to_string()), "still Ann's");
+        // On submit (`before_submit`).
+        let order = id_of(&w.k.insert(&w.admin, "Order", obj(json!({"title": "steal on submit order"}))).await.unwrap());
+        refused(w.k.submit(&w.admin, "Order", order, None).await, "buyer");
+        let stored = w.k.get(&w.admin, "Order", order, false).await.unwrap();
+        assert_eq!((stored["docstatus"].clone(), stored.get("buyer").cloned().unwrap_or(Value::Null)), (json!(0), Value::Null));
+        // A hook that leaves the field alone saves as before.
+        w.k.update(&ann, "Cart", cart, obj(json!({"title": "renamed"})), None).await.expect("other fields");
+        *STEAL.lock().unwrap() = None;
     });
 }

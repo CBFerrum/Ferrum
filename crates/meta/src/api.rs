@@ -189,6 +189,13 @@ fn identity_problem(e: &EntityDef, f: &crate::FieldDef, i: &Identity) -> Option<
     if !e.fields.iter().any(|a| a.name == i.address && matches!(a.ftype, FieldType::Data | FieldType::Email)) {
         return Some(format!("{}.{}: identity address {} is no data or email field of {}", e.name, f.name, i.address, e.name));
     }
+    // Nothing but its person, a member at a screen or a code sets it (N1): no default, fetch or formula.
+    if f.default.is_some() || f.fetch_from.is_some() || f.computed.is_some() || f.rollup.is_some() {
+        return Some(format!(
+            "{}.{}: an identity field has no default, fetch_from or computed: only its person, a member at a screen or a code sets it",
+            e.name, f.name
+        ));
+    }
     None
 }
 

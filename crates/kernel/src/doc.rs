@@ -555,6 +555,8 @@ impl Kernel {
                 }
             }
         }
+        // Whose record it is, as the checked input left it: nothing after this sets or changes it (N1).
+        let whose = identities(&ent, &doc, &ctx.schema);
         let actor = if !ctx.user.is_nil() { Value::String(ctx.user.to_string()) } else { Value::Null };
         doc.insert("id".into(), json!(id.to_string()));
         doc.insert("docstatus".into(), json!(0));
@@ -584,6 +586,7 @@ impl Kernel {
         if ctx.is_system && ent.def.called_for_outside.is_some() {
             crate::api::reach_record(&ent, &doc)?;
         }
+        identities_kept(&ent, &ctx.schema, &whose, &doc)?;
         store::insert_row(tx, &ctx.schema, &ent, ctx.tenant, &doc).await?;
         // What a marked request's work makes, its outside caller holds in it.
         crate::api::hold_made(&ent.def.name, id);
@@ -651,6 +654,7 @@ impl Kernel {
         if !errors.is_empty() {
             return Err(Error::Validation(errors));
         }
+        let whose = identities(&ent, &doc, &ctx.schema);
         check_state_edit(ctx, &ent, &old, &doc, &patch)?;
         self.fill_new_row_defaults(ctx, &ent, &mut doc, &old)?;
         self.fetch_links(ctx, tx, &ent, &mut doc, Some(&old)).await?;
@@ -666,6 +670,7 @@ impl Kernel {
         let version = version_of(&old) + 1;
         doc.insert("version".into(), json!(version));
         doc.insert("updated_by".into(), if !ctx.user.is_nil() { json!(ctx.user.to_string()) } else { Value::Null });
+        identities_kept(&ent, &ctx.schema, &whose, &doc)?;
         store::update_row(tx, &ctx.schema, &ent, ctx.tenant, &doc, &old).await?;
         self.claim_files(ctx, tx, &ent, id, &doc, Some(&old)).await?;
         self.write_secrets(ctx, tx, &ent, id, &secrets).await?;
@@ -867,6 +872,7 @@ impl Kernel {
             return Err(Error::invalid("only draft documents can be submitted"));
         }
         let mut doc = old.clone();
+        let whose = identities(&ent, &doc, &ctx.schema);
         self.hook_before_validate(ctx, tx, &ent, &mut doc).await?;
         self.compute(ctx, &ent, &mut doc)?;
         self.validate(ctx, tx, &ent, &doc, Some(&old), RuleOn::Submit).await?;
@@ -887,6 +893,7 @@ impl Kernel {
         doc.insert("version".into(), json!(version));
         doc.insert("updated_by".into(), if !ctx.user.is_nil() { json!(ctx.user.to_string()) } else { Value::Null });
         crate::targets::keep(self, ctx, tx, &ent, id, &mut doc).await?;
+        identities_kept(&ent, &ctx.schema, &whose, &doc)?;
         store::update_row(tx, &ctx.schema, &ent, ctx.tenant, &doc, &old).await?;
         let stored = self.load_marked(tx, ctx, &ent, id, false).await?.ok_or_else(|| Error::internal("submit vanished"))?;
         for h in self.hooks.for_tenant(&ent.def.name, &ctx.schema.packages) {
@@ -2053,6 +2060,43 @@ fn identity_refusal(ctx: &Ctx, f: &FieldDef, v: &Value, old: Option<&Value>, cre
         return None;
     }
     Some("this field says whose record it is: it is set when its person makes the record, by a member at a screen, or by a code its address answers")
+}
+
+/// Identity values of a record and of its lines at any depth, by (line id, or "" for the record; field), each as
+/// [`identity_refusal`] compares them (N1).
+type Whose = BTreeMap<(String, String), Option<String>>;
+
+fn identities(ent: &EffEntity, doc: &Map<String, Value>, schema: &ferrum_meta::Schema) -> Whose {
+    fn walk(ent: &EffEntity, doc: &Map<String, Value>, schema: &ferrum_meta::Schema, row: &str, out: &mut Whose) {
+        for f in ent.def.fields.iter().filter(|f| f.identity.is_some()) {
+            let v = doc.get(&f.name).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
+            out.insert((row.to_string(), f.name.clone()), v);
+        }
+        for (field, info) in &ent.children {
+            let Some(cent) = schema.entity(&info.entity) else { continue };
+            for r in doc.get(field).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object) {
+                if let Some(id) = r.get("id").and_then(Value::as_str) {
+                    walk(cent, r, schema, id, out);
+                }
+            }
+        }
+    }
+    let mut out = Whose::new();
+    walk(ent, doc, schema, "", &mut out);
+    out
+}
+
+/// Refuses an identity value that differs from what the checked input left (`before`, taken right after
+/// `apply_input`; review H4's remainder, N1): defaults, `fetch_from`, computed values, `targets` and the app's hooks
+/// (`before_validate`, `before_submit`) never set or change whose record it is. A line that is removed takes its value
+/// with it; a line added after the check may carry none.
+fn identities_kept(ent: &EffEntity, schema: &ferrum_meta::Schema, before: &Whose, doc: &Doc) -> Result<()> {
+    let errors: Vec<FieldError> = identities(ent, doc, schema)
+        .into_iter()
+        .filter(|(k, v)| before.get(k).cloned().flatten() != *v)
+        .map(|((_, f), _)| FieldError::new(&f, "this field says whose record it is: nothing the record's own work does sets or changes it"))
+        .collect();
+    if errors.is_empty() { Ok(()) } else { Err(Error::Validation(errors)) }
 }
 
 fn refusal<'a>(f: &'a FieldDef, sent: &Value, stored: Option<&Value>) -> Option<&'a str> {
