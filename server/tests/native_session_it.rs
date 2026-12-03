@@ -1,0 +1,268 @@
+//! The native shell's browser session (S13 P2), against a real PostgreSQL (`FERRUM_TEST_DATABASE_URL`, reset first): the
+//! whole server behind its own router. An OAuth access token of the operator's first-party client (`app:mobile`) gets a
+//! cookie session on the workspace's host that opens its home, recorded as a `native` sign-in, listed and revocable;
+//! API keys, app tokens, agents' tokens, support keys, a leaving host and staff where the zone admits none get nothing;
+//! repeats are slowed.
+
+mod common;
+
+use axum::body::Body;
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use ferrum_kernel::tenant::NewTenant;
+use ferrum_server::app::App;
+use ferrum_server::state::AppState;
+use loco_rs::app::{AppContext, Hooks};
+use loco_rs::environment::Environment;
+use serde_json::{Map, Value, json};
+use std::sync::Arc;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const PASSWORD: &str = "Correct-Horse-9";
+const HOST: &str = "acme.native.test";
+const SESSION: &str = "/api/auth/native/session";
+
+struct World {
+    base: AppContext,
+    r: axum::Router,
+    st: AppState,
+    k: Arc<ferrum_kernel::Kernel>,
+    tenant: Uuid,
+    admin: ferrum_kernel::Ctx,
+    /// The administrator's token version, as a token names it.
+    tv: i32,
+}
+
+fn router(base: &AppContext, st: &AppState) -> axum::Router {
+    let ctx = AppContext::builder(Environment::Test, base.config.clone()).build();
+    ctx.shared_store.insert(st.clone());
+    App::routes(&ctx).to_router::<App>(ctx.clone(), axum::Router::new()).expect("router")
+}
+
+async fn world() -> World {
+    let url = std::env::var("FERRUM_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_test".into());
+    {
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+        common::reset(&pool).await;
+    }
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut config = Environment::Test.load_from_folder(&dir.join("config")).expect("config/test.yaml");
+    ferrum_server::settings::set_database_url(&mut config, url);
+    if let Some(s) = config.settings.as_mut() {
+        s["packages_dir"] = json!(dir.join("../packages").to_string_lossy());
+    }
+    let base = <App as Hooks>::after_context(AppContext::builder(Environment::Test, config).build()).await.expect("boot");
+    let st = base.shared_store.get::<AppState>().expect("state");
+    let k = st.kernel.clone();
+    let r = App::after_routes(router(&base, &st), &AppContext::builder(Environment::Test, base.config.clone()).build()).await.expect("layers");
+    let tenant = k
+        .create_tenant(NewTenant {
+            slug: "acme".into(),
+            name: "Acme".into(),
+            admin_email: "admin@acme.test".into(),
+            admin_password: PASSWORD.into(),
+            admin_name: None,
+            packages: vec![],
+            settings: None,
+        })
+        .await
+        .unwrap();
+    k.add_operator_host("acme", HOST, "shell", None).await.unwrap();
+    let root = k.login("acme", "admin@acme.test", PASSWORD).await.unwrap();
+    let admin = k.load_ctx(tenant, root.user, None, "it".into()).await.unwrap();
+    World { base, r, st, k, tenant, admin, tv: root.token_version }
+}
+
+/// An access token as the token endpoint mints it for `client_id`, with `extra` claims.
+fn token(w: &World, client_id: &str, extra: &[(&str, Value)]) -> String {
+    let mut claims = Map::new();
+    claims.insert("tenant".into(), json!(w.tenant.to_string()));
+    claims.insert("tv".into(), json!(w.tv));
+    claims.insert("client_id".into(), json!(client_id));
+    claims.insert("scope".into(), json!("openid"));
+    for (k, v) in extra {
+        claims.insert(k.to_string(), v.clone());
+    }
+    w.st.sessions.sign(3600, w.admin.user.to_string(), claims).unwrap()
+}
+
+async fn post(r: &axum::Router, host: &str, bearer: Option<&str>, ip: &str) -> (StatusCode, HeaderMap, Value) {
+    let mut req = Request::builder().method(Method::POST).uri(SESSION).header(header::HOST, host).header("x-forwarded-for", ip);
+    if let Some(b) = bearer {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {b}"));
+    }
+    let res = r.clone().oneshot(req.header(header::USER_AGENT, "Ferrum for iOS 1.0").body(Body::empty()).unwrap()).await.unwrap();
+    let (status, headers) = (res.status(), res.headers().clone());
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    (status, headers, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// The session cookie a response set.
+fn cookie_of(headers: &HeaderMap) -> Option<String> {
+    let name = format!("{}=", ferrum_server::shell::cookie_name(false));
+    headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|c| c.strip_prefix(&name).map(|rest| rest.split(';').next().unwrap_or_default().to_string()))
+}
+
+async fn get(r: &axum::Router, path: &str, cookie: &str) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header(header::HOST, HOST)
+        .header(header::COOKIE, format!("{}={cookie}", ferrum_server::shell::cookie_name(false)))
+        .header("sec-fetch-site", "same-origin")
+        .body(Body::empty())
+        .unwrap();
+    let res = r.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+fn run<F: std::future::Future<Output = ()> + Send + 'static>(f: impl FnOnce() -> F) {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap();
+    rt.block_on(async { tokio::spawn(f()).await.unwrap() });
+}
+
+const IP: &str = "10.1.2.3";
+
+#[test]
+#[serial_test::serial]
+fn an_oauth_token_gets_a_cookie_session_that_opens_home() {
+    run(|| async {
+        let w = world().await;
+        let (status, headers, body) = post(&w.r, HOST, Some(&token(&w, "app:mobile", &[])), IP).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["home"], json!("/"));
+        assert_eq!(headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("no-store"));
+        let cookie = cookie_of(&headers).expect("the session cookie");
+        let (status, me) = get(&w.r, "/api/auth/me", &cookie).await;
+        assert_eq!(status, StatusCode::OK, "{me}");
+        let (status, _) = get(&w.r, "/", &cookie).await;
+        assert!(status.is_success() || status.is_redirection(), "home opens: {status}");
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn an_api_key_is_refused() {
+    run(|| async {
+        let w = world().await;
+        let key = w.k.create_api_key(&w.admin, w.admin.user, "a script", None, None).await.unwrap().1;
+        let (status, headers, _) = post(&w.r, HOST, Some(&key), IP).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(cookie_of(&headers).is_none());
+        let (status, ..) = post(&w.r, HOST, None, IP).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "nothing but a bearer token");
+        let (status, ..) = post(&w.r, HOST, Some(&token(&w, "claude-desktop", &[("agent", json!(Uuid::now_v7().to_string()))])), IP).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "an agent's token");
+        let (status, ..) = post(&w.r, HOST, Some(&token(&w, "app:crm:acme", &[])), IP).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "an app page's client is no first-party client");
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn an_app_token_is_refused() {
+    run(|| async {
+        let w = world().await;
+        let (status, headers, _) = post(&w.r, HOST, Some(&token(&w, "app:mobile", &[("app", json!("crm"))])), IP).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(cookie_of(&headers).is_none());
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn someone_acting_as_another_is_refused() {
+    run(|| async {
+        let w = world().await;
+        // Support access is a key of scope `support` acting as the person.
+        let support = w.k.create_api_key(&w.admin, w.admin.user, "Support 1", None, Some("support")).await.unwrap().1;
+        let (status, headers, _) = post(&w.r, HOST, Some(&support), IP).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(cookie_of(&headers).is_none());
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn staff_are_refused_where_the_zone_admits_none() {
+    run(|| async {
+        let w = world().await;
+        let zones = ferrum_kernel::zones::Zones::parse(r#"{"public": {"staff": "none"}, "office": {}}"#, "public", "", "").expect("zones");
+        let st = AppState { zones: Arc::new(zones), ..w.st.clone() };
+        let walled = App::after_routes(router(&w.base, &st), &AppContext::builder(Environment::Test, w.base.config.clone()).build()).await.unwrap();
+        let (status, headers, _) = post(&walled, HOST, Some(&token(&w, "app:mobile", &[])), IP).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "answered as a bad token");
+        assert!(cookie_of(&headers).is_none());
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn a_leaving_host_opens_no_session() {
+    run(|| async {
+        let w = world().await;
+        w.k.release_host(HOST, Some(7)).await.expect("released with a leaving period");
+        let (status, headers, _) = post(&w.r, HOST, Some(&token(&w, "app:mobile", &[])), IP).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(cookie_of(&headers).is_none());
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn the_session_is_listed_and_revocable() {
+    run(|| async {
+        let w = world().await;
+        let (_, headers, body) = post(&w.r, HOST, Some(&token(&w, "app:mobile", &[])), IP).await;
+        let (cookie, sid) = (cookie_of(&headers).unwrap(), body["session"].as_str().unwrap().to_string());
+        let (status, list) = get(&w.r, "/api/auth/sessions", &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(list.to_string().contains(&sid) && list.to_string().contains("Ferrum for iOS"), "listed with its user agent: {list}");
+        w.k.end_session(w.tenant, sid.parse().unwrap()).await.unwrap();
+        let (status, _) = get(&w.r, "/api/auth/me", &cookie).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "revoked");
+        let (_, again, _) = post(&w.r, HOST, Some(&token(&w, "app:mobile", &[])), IP).await;
+        assert_ne!(cookie_of(&again), Some(cookie), "each call is a new device session");
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn the_sign_in_is_recorded_as_native() {
+    run(|| async {
+        let w = world().await;
+        let (status, ..) = post(&w.r, HOST, Some(&token(&w, "app:mobile", &[])), IP).await;
+        assert_eq!(status, StatusCode::OK);
+        let mut tx = w.k.db.system_tx().await.unwrap();
+        let how: Vec<Value> = sqlx::query_scalar("select diff from audit_event where tenant_id = $1 and action = 'signed_in' order by id")
+            .bind(w.tenant)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert!(how.iter().any(|d| d.to_string().contains("native")), "{how:?}");
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn too_many_calls_are_slowed() {
+    run(|| async {
+        let w = world().await;
+        let bad = "not-a-token";
+        let mut last = StatusCode::OK;
+        for _ in 0..40 {
+            last = post(&w.r, HOST, Some(bad), "10.9.9.9").await.0;
+            if last == StatusCode::TOO_MANY_REQUESTS {
+                break;
+            }
+        }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS, "the login limiter slows repeats");
+    });
+}
