@@ -1071,7 +1071,7 @@ impl Kernel {
             v.and_then(Value::as_str)
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .map(|d| d.with_timezone(&chrono::Utc))
-                .ok_or_else(|| refused(Code::SchemaInvalid, "requested_at must be a moment as the change listed it").into())
+                .ok_or_else(|| refused(Code::SchemaInvalid, "requested_at must be a moment as the change listed it"))
         };
         let changes = || input.get("changes").and_then(Value::as_array).cloned().unwrap_or_default();
         let text = |k: &str| input.get(k).and_then(Value::as_str).map(str::to_string);

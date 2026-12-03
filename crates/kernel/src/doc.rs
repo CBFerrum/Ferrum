@@ -789,7 +789,7 @@ impl Kernel {
         crate::retention::carry_contact_choices(tx, ctx, &ent, id, &old, &stored).await?;
         self.approval_record_changed(ctx, tx, &ent, id, &old, &stored).await?;
         // A save through the line or a share says so: automations reacting to it keep the record's reach (R4).
-        let mark = (!reach.by_rule()).then(|| ("widened", json!(true)));
+        let mark = (!reach.by_rule()).then_some(("widened", json!(true)));
         self.emit_marked(ctx, tx, &ent, id, "updated", "update", Some(version), Some(&old), Some(&stored), mark).await?;
         Ok(self.mask(ctx, &ent, stored))
     }

@@ -120,7 +120,7 @@ impl Kernel {
                         format!("a rule of theirs reaches this {entity} through the reporting line: it is {owner}'s, who reports to them ({depth} levels down)"),
                     None => format!("a rule of theirs reaches this {entity} through the reporting line"),
                 },
-                (Some(Reach::Shared), _) => format!("it was shared with them (or with a team of theirs): see its shares"),
+                (Some(Reach::Shared), _) => "it was shared with them (or with a team of theirs): see its shares".to_string(),
                 (Some(_), Some(path)) => format!("a rule of theirs reaches this {entity} through {path}, which leads to their email"),
                 (Some(_), None) => format!("a rule of theirs reaches this {entity}"),
                 (None, _) => format!("their rules reach other records of {entity}, not this one"),

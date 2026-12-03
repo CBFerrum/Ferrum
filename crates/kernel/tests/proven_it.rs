@@ -30,6 +30,8 @@ async fn portal_code(kit: &Kit, ws: &Workspace, email: &str) -> String {
     let me = ws.user(email, &[]).await;
     ws.k.set_user_kind(&ws.admin, me.user, "portal").await.unwrap();
     ws.k.send_sign_in_code(&ws.slug, email).await.unwrap();
+    // The mail is queued with the code; the outbox delivers it.
+    ws.drain().await;
     let mail = kit.mail().into_iter().rev().find(|m| m.to == email).expect("the code's mail");
     mail.subject.chars().take(6).collect()
 }
