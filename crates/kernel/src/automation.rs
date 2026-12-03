@@ -1524,11 +1524,14 @@ pub(crate) async fn execute(
                 // The job holds what to ask for, never a token: it is made as the call goes.
                 return Ok(serde_json::json!({"queued": crate::connections::queue_with(tx, ctx, &c, token.as_ref()).await?}));
             }
+            // A token goes out as its person, with their own sign-in to the connection that takes the answer.
+            let mut by = ctx.clone();
             if let Some(t) = &token {
                 k.mint_into(tx, ctx, &mut c, t).await.map_err(|e| crate::pack::about("call", e))?;
+                by.user = t.for_user;
             }
             // What the service answers may echo the token: what later effects see never holds it.
-            return k.call_connection(ctx, None, &c).await.map(|v| crate::action_token::masked_value(&v)).map_err(|e| crate::pack::about("call", e));
+            return k.call_connection(&by, None, &c).await.map(|v| crate::action_token::masked_value(&v)).map_err(|e| crate::pack::about("call", e));
         }
         AutomationAction::AppendLine { table, values } => {
             let id = record.ok_or_else(|| Error::invalid("append_line needs a record"))?;

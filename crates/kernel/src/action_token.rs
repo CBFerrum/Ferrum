@@ -145,19 +145,33 @@ impl Kernel {
             .act
             .clone()
             .ok_or_else(|| Error::invalid(format!("call: {} takes no answers (inbound.act), so it carries no action token", c.connection)))?;
+        // Only an account the person connected to this same connection themselves (S14-review M2), whatever an older
+        // saved description says.
+        if let Some(p) = crate::connections::answers_problem(&conn.name, &conn.desc, &act) {
+            return Err(Error::invalid(format!("call: {p}")));
+        }
         let accounts: Vec<String> = sqlx::query_scalar(
-            "select t.account from conn_token t join conn a on a.tenant_id = t.tenant_id and a.id = t.conn_id \
-             where t.tenant_id = $1 and a.name = $2 and t.user_id = $3 and t.status = 'connected' and t.account is not null",
+            "select account from conn_token where tenant_id = $1 and conn_id = $2 and user_id = $3 and connected_by = user_id \
+               and status = 'connected' and account is not null",
         )
         .bind(ctx.tenant)
-        .bind(&act.accounts)
+        .bind(conn.id)
         .bind(req.for_user)
         .fetch_all(&mut **tx)
         .await?;
         let [account] = accounts.as_slice() else {
-            return Err(Error::invalid(format!("call: the person has not connected their account to {}", act.accounts)));
+            return Err(Error::invalid(format!("call: the person has not connected their own account to {}", conn.name)));
         };
-        let token = self.issue_action_token(tx, ctx, req, conn.id, account).await?;
+        // One live token per call (S14-review L-c): a retry's new token takes the place of the one before it.
+        if let Some(key) = &c.key {
+            sqlx::query("update action_token set used_at = now() where tenant_id = $1 and conn_id = $2 and call_key = $3 and used_at is null")
+                .bind(ctx.tenant)
+                .bind(conn.id)
+                .bind(key)
+                .execute(&mut **tx)
+                .await?;
+        }
+        let token = self.issue_action_token(tx, ctx, req, conn.id, account, c.key.as_deref()).await?;
         if !c.inputs.is_object() {
             c.inputs = Value::Object(Map::new());
         }
@@ -171,7 +185,7 @@ impl Kernel {
     /// Issues a token in `tx`, bound to connection `conn` and `account`: the token, this once. The capability must be one
     /// of the workspace's that changes something, its input name the record (`id`), and the answer may give only
     /// `open_params`, none of them fixed and none an id.
-    async fn issue_action_token(&self, tx: &mut Tx, ctx: &Ctx, spec: &TokenRequest, conn: Uuid, account: &str) -> Result<String> {
+    async fn issue_action_token(&self, tx: &mut Tx, ctx: &Ctx, spec: &TokenRequest, conn: Uuid, account: &str, call_key: Option<&str>) -> Result<String> {
         if !(1..=MAX_DAYS).contains(&spec.days) {
             return Err(Error::invalid(format!("action_token: days is 1 to {MAX_DAYS}")));
         }
@@ -194,8 +208,8 @@ impl Kernel {
         let token = crate::oauth::random_secret(PREFIX);
         let expires_at = chrono::Utc::now() + chrono::Duration::days(spec.days);
         sqlx::query(
-            "insert into action_token (tenant_id, id, digest, capability, input, open_params, for_user, conn_id, account, expires_at, created_by) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            "insert into action_token (tenant_id, id, digest, capability, input, open_params, for_user, conn_id, account, expires_at, created_by, call_key) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(ctx.tenant)
         .bind(Uuid::now_v7())
@@ -208,6 +222,7 @@ impl Kernel {
         .bind(account)
         .bind(expires_at)
         .bind((!ctx.user.is_nil()).then_some(ctx.user))
+        .bind(call_key)
         .execute(&mut **tx)
         .await
         .map_err(|e| match e {

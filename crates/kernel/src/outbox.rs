@@ -322,9 +322,15 @@ pub struct Source<'a> {
 
 /// [`enqueue`] for a change to a record, saying who made it and which version it made.
 pub async fn enqueue_change(tx: &mut Tx, tenant: Uuid, topic: &str, source: Source<'_>, payload: Value) -> Result<()> {
+    enqueue_change_with(tx, tenant, topic, source, payload, &[]).await
+}
+
+/// [`enqueue_change`] with the people's webhooks that may hear of it kept beside the event, never in what its other
+/// consumers see (a deletion's, crate::webhooks::readers_of_deleted).
+pub(crate) async fn enqueue_change_with(tx: &mut Tx, tenant: Uuid, topic: &str, source: Source<'_>, payload: Value, readers: &[Uuid]) -> Result<()> {
     sqlx::query(
-        "insert into outbox (tenant_id, topic, entity, record_id, payload, actor, legal_entity, source_version, build_date) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        "insert into outbox (tenant_id, topic, entity, record_id, payload, actor, legal_entity, source_version, build_date, webhook_readers) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(tenant)
     .bind(topic)
@@ -335,6 +341,7 @@ pub async fn enqueue_change(tx: &mut Tx, tenant: Uuid, topic: &str, source: Sour
     .bind(source.legal_entity)
     .bind(source.version)
     .bind(crate::window::build_date())
+    .bind((!readers.is_empty()).then_some(readers))
     .execute(&mut **tx)
     .await?;
     wake(&EVENTS);
@@ -1005,32 +1012,23 @@ impl Kernel {
         let thin = crate::webhooks::thin(&ev.payload, chrono::Utc::now());
         // A deletion goes to a person's webhook only if its owner could read the record as it was deleted (doc.rs emit).
         let deleted = ev.payload.get("event").and_then(Value::as_str) == Some("deleted");
-        let readers: Vec<Uuid> = ev.payload.get(crate::webhooks::READERS).and_then(|r| serde_json::from_value(r.clone()).ok()).unwrap_or_default();
-        let payload = match ev.payload.clone() {
-            Value::Object(mut o) => {
-                o.remove(crate::webhooks::READERS);
-                Value::Object(o)
-            }
-            other => other,
-        };
         let queued = sqlx::query(
             "insert into webhook_delivery (tenant_id, id, webhook_id, outbox_id, topic, payload) \
              select w.tenant_id, gen_random_uuid(), w.id, $2, $3, \
                case when w.owner is not null then $6 when w.app is null then $4 else $4 - 'doc' - 'was' end from webhook w \
              where w.tenant_id = $1 and w.is_active and ($3 = any(w.topics) or ('*' = any(w.topics) and $3 not like 'audit.%') or $5 = any(w.topics)) \
                and ((w.app is null and w.owner is null) or $3 not like 'audit.%') and (w.owner is null or $7) \
-               and (w.owner is null or not $8 or w.id = any($9)) \
+               and (w.owner is null or not $8 or w.id = any(coalesce((select o.webhook_readers from outbox o where o.id = $2), '{}'::uuid[]))) \
              on conflict (tenant_id, webhook_id, outbox_id) do nothing",
         )
         .bind(ev.tenant_id)
         .bind(ev.id)
         .bind(&ev.topic)
-        .bind(&payload)
+        .bind(&ev.payload)
         .bind(entity_wildcard)
         .bind(&thin)
         .bind(record)
         .bind(deleted)
-        .bind(&readers)
         .execute(&mut *tx)
         .await?
         .rows_affected();

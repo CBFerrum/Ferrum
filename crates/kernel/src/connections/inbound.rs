@@ -840,13 +840,17 @@ impl Kernel {
         if who != token.account {
             return Err(Error::Forbidden("this answer's token was sent to another account".into()));
         }
+        // Only from an account a person connected to this same connection themselves, whatever an older saved description
+        // says (S14-review M2).
+        if let Some(p) = super::answers_problem(&conn.name, &conn.desc, act) {
+            return Err(Error::invalid(p));
+        }
         let people: Vec<Uuid> = sqlx::query_scalar(
-            "select t.user_id from conn_token t join conn c on c.tenant_id = t.tenant_id and c.id = t.conn_id \
-             where t.tenant_id = $1 and c.name = $2 and c.enabled and c.description -> 'auth' ->> 'owner' = 'person' \
-               and t.account = $3 and t.status = 'connected' and t.user_id <> '00000000-0000-0000-0000-000000000000'::uuid",
+            "select user_id from conn_token where tenant_id = $1 and conn_id = $2 and account = $3 and connected_by = user_id \
+               and status = 'connected' and user_id <> '00000000-0000-0000-0000-000000000000'::uuid",
         )
         .bind(tenant)
-        .bind(&act.accounts)
+        .bind(conn.id)
         .bind(&who)
         .fetch_all(&mut **tx)
         .await?;

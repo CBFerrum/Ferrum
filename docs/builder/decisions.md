@@ -2298,7 +2298,11 @@ Decided 3 December 2026 (S14-2, `gapclose/design/S14-S15-S16.md` A2.2; the indep
 * **What a token is**: one person's single-use grant to run one capability that changes something, on one record (its
   fixed `input.id`), the answer giving only the inputs left open (never an id). Only its SHA-256 is kept; at most 30 days.
 * **Only the platform makes one, as it sends that message to that person**: the `token` of an automation's `call` to a
-  connection that takes answers, for the person `for` names, sent to their own account on the connection's `accounts`.
+  connection that takes answers, for the person `for` names, sent as them to their own account on that same connection.
+  A connection that takes answers uses only accounts people connected to it themselves (`auth: oauth, owner: person`,
+  `act.accounts` naming itself, `conn_token.connected_by` the person); `accounts` naming another connection is refused
+  when it is saved, when a token is made and when an answer comes. A call sent again makes a new token and kills the one
+  before it (one live token per call).
   Nothing makes one on request or for another person (the design's `action_token` effect and `issue_action_token` for
   apps are not offered). It is bound to that connection and that account.
 * **Narrower than the design**: `for` is required (ITSM's "Take it" in a shared channel mints one per person instead),
@@ -2310,6 +2314,8 @@ Decided 3 December 2026 (S14-2, `gapclose/design/S14-S15-S16.md` A2.2; the indep
   the use back.
 * **Kept nowhere**: the inbound call is stored with the digest in the token's place and every other token-shaped text
   masked; a queued call's job keeps the request, not the token; logs, captures and what a call gives back mask it.
-* **The residual, plainly**: an administrator who holds the provider's signing secret and can read a member's chat can
-  still answer as that member. That is the trust a workspace places in its chat provider.
+* **The residual, plainly**: an administrator can change the connection that takes answers (where it sends, the secret
+  answers are signed with) and so can answer as any member who connected their own account to it. Every such answer's
+  audit line names the connection, and the change to the connection is on the administration trail. Nothing else
+  answers as a member.
 * `ferrum.approval.decide` (the design's) is not built here: nothing waiting on S14 needs it.

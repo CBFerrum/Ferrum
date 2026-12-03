@@ -1280,6 +1280,16 @@ fn rescheme(headers: &mut [(String, String)], scheme: Option<&str>) {
     }
 }
 
+/// Why connection `name` (described as `desc`) may not take answers as `act` says (S14-2, S14-review M2): an answer's
+/// person is known only from an account they connected to this same connection themselves, so `accounts` names this
+/// connection and its auth is each person's own. Asked when it is saved, when a token is made and when an answer comes.
+pub(crate) fn answers_problem(name: &str, desc: &Description, act: &inbound::Act) -> Option<String> {
+    let own = matches!(&desc.auth, Auth::Oauth { owner: oauth::Owner::Person, .. });
+    (act.accounts != name || !own).then(|| {
+        "inbound.act takes answers only from accounts people connected to this same connection themselves: accounts names this connection, whose auth is each person's own (oauth, owner: person)".into()
+    })
+}
+
 /// `v` with each of `mask` (secret values, tokens) written as dots, wherever it appears.
 pub(crate) fn masked(v: &Value, mask: &[String]) -> Value {
     match v {
@@ -2507,6 +2517,9 @@ impl Kernel {
         if let Some(p) = self.description_problem(&ctx.schema, &input.description) {
             return Err(Error::field("description", p));
         }
+        if let Some(p) = input.description.inbound_more.act.as_ref().and_then(|a| answers_problem(&input.name, &input.description, a)) {
+            return Err(Error::field("description", p));
+        }
         if let Some(s) = &input.secrets
             && (s.len() > 20 || s.values().any(|v| v.len() > crate::secret::MAX_SECRET) || s.keys().any(|n| !is_name(n)))
         {
@@ -2952,6 +2965,8 @@ impl JobHandler for Queued {
             let mut tx = k.db.tenant_tx(ctx.tenant).await?;
             k.mint_into(&mut tx, &ctx, &mut c, &t).await?;
             tx.commit().await?;
+            // Sent as the person it is for, with their own sign-in to the connection.
+            ctx.user = t.for_user;
         }
         // A "later" with the service's own Retry-After comes back when it said, capped.
         let result = k.call_waiting(&ctx, None, &c, None, &[]).await?;

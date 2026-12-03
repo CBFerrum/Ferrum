@@ -38,7 +38,7 @@ const SIGNING: &str = "slack-signing-secret";
 
 /// `count_seen`: how many tasks a query with no workspace filter of its own sees, trusting row-level security.
 #[derive(Default)]
-struct Counter(Mutex<Vec<i64>>);
+struct Counter(Mutex<Vec<(i64, String)>>);
 
 #[async_trait]
 impl DocHook for Counter {
@@ -47,7 +47,8 @@ impl DocHook for Counter {
             return Ok(None);
         }
         let n: i64 = sqlx::query_scalar("select count(*) from e_task").fetch_one(&mut **hc.tx).await?;
-        self.0.lock().unwrap().push(n);
+        let system: String = sqlx::query_scalar("select coalesce(current_setting('ferrum.system', true), '')").fetch_one(&mut **hc.tx).await?;
+        self.0.lock().unwrap().push((n, system));
         Ok(Some(json!({"seen": n})))
     }
 }
@@ -87,6 +88,9 @@ fn input(name: &str, desc: Value, secrets: Option<Value>) -> ConnectionInput {
 /// service echoes the message it posted).
 type Sent = Arc<Mutex<Vec<Value>>>;
 
+/// While set, the next message is refused with a 503 (it was heard: a provider that took it and answered badly).
+static FAIL_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 async fn chat_service() -> (u16, Sent) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -97,6 +101,7 @@ async fn chat_service() -> (u16, Sent) {
             let kept = kept.clone();
             tokio::spawn(async move {
                 let (mut buf, mut chunk) = (Vec::new(), [0u8; 8192]);
+                let mut path = String::new();
                 let length = loop {
                     let n = socket.read(&mut chunk).await.unwrap_or(0);
                     if n == 0 {
@@ -105,6 +110,7 @@ async fn chat_service() -> (u16, Sent) {
                     buf.extend_from_slice(&chunk[..n]);
                     if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                         let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                        path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
                         buf.drain(..end + 4);
                         break head.lines().find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
                     }
@@ -116,8 +122,19 @@ async fn chat_service() -> (u16, Sent) {
                     }
                     buf.extend_from_slice(&chunk[..n]);
                 }
+                // A person's sign-in: the code names who it is (`ann` is the account `U_ANN`).
+                if path == "/token" {
+                    let form = String::from_utf8_lossy(&buf).to_string();
+                    let code = form.split('&').find_map(|p| p.strip_prefix("code=")).unwrap_or_default().to_uppercase();
+                    let body = json!({"access_token": format!("AT-{code}"), "expires_in": 3600, "authed_user": {"id": format!("U_{code}")}}).to_string();
+                    let reply =
+                        format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                    return;
+                }
                 kept.lock().unwrap().push(serde_json::from_slice(&buf).unwrap_or(Value::Null));
-                let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", buf.len());
+                let status = if FAIL_NEXT.swap(false, std::sync::atomic::Ordering::SeqCst) { "503 Busy" } else { "200 OK" };
+                let reply = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", buf.len());
                 let _ = socket.write_all(reply.as_bytes()).await;
                 let _ = socket.write_all(&buf).await;
             });
@@ -253,73 +270,104 @@ async fn scenario() {
         async move { k.get(&admin, "Task", id, false).await.unwrap()["confidence"].clone() }
     };
 
-    // ───────────── who is who: each person's own sign-in to the chat (carol never signed in) ─────────────
-    let provider = json!({"authorize_url": "https://slack.test/oauth/authorize", "token_url": "https://slack.test/api/oauth.v2.access", "client_id": "ferrum", "client_secret": "client"});
-    let people_conn = k
-        .save_connection_def(
-            &admin,
-            None,
-            &input(
-                "slack_people",
-                json!({"test": true, "base": "https://slack.test", "auth": {"type": "oauth", "owner": "person", "provider": provider}, "operations": {"me": {"path": "/me"}}}),
-                Some(json!({"client": "client"})),
-            ),
-        )
-        .await
-        .unwrap();
-    let sign_in = |user: Uuid, account: &'static str| {
+    // ───────────── the chat service ─────────────
+    let (port, sent) = chat_service().await;
+    let base = format!("http://127.0.0.1:{port}");
+
+    // ───────────── what a description may say ─────────────
+    let verify = json!({"type": "signature", "header": "x-slack-signature", "prefix": "v0=", "secret": "signing",
+        "timestamp_header": "x-slack-request-timestamp", "base": "v0:{timestamp}:{body}"});
+    let act = |accounts: &str| {
+        json!({"token_at": "/actions/0/value", "who_at": "/user/id", "accounts": accounts,
+        "params": {"values.confidence": "/actions/0/selected_option/value", "id": "/actions/0/block_id"}})
+    };
+    // Each person's own sign-in to this same connection is what says who answered (S14-review M2).
+    let provider = json!({"authorize_url": "https://slack.test/oauth/authorize", "token_url": format!("{base}/token"), "client_id": "ferrum",
+        "client_secret": "client", "account_at": "/authed_user/id"});
+    let person_auth = json!({"type": "oauth", "owner": "person", "provider": provider});
+    let post = json!({"post": {"method": "POST", "path": "/post", "body": "{\"to\": {{ inputs.account | json }}, \"value\": {{ inputs.token | json }}}"}});
+    let save_as = |name: &str, auth: Value, inbound: Value| {
+        let (k, admin) = (k.clone(), admin.clone());
+        let i = input(
+            name,
+            json!({"base": base.clone(), "auth": auth, "roles": ["Worker"], "inbound": inbound, "operations": post.clone()}),
+            Some(json!({"signing": SIGNING, "client": "client"})),
+        );
+        async move { k.save_connection_def(&admin, None, &i).await }
+    };
+    let save = |name: &'static str, inbound: Value| save_as(name, person_auth.clone(), inbound);
+    for (bad, why) in [
+        (
+            json!({"verify": {"type": "signature", "header": "x", "secret": "signing", "timestamp_header": "t", "base": "{body}{body}"}, "act": act("bad")}),
+            "body twice",
+        ),
+        (
+            json!({"verify": {"type": "signature", "header": "x", "secret": "signing", "base": "{timestamp}{body}"}, "delivery_header": "d", "act": act("bad")}),
+            "a timestamp without one",
+        ),
+        (
+            json!({"verify": {"type": "signature", "header": "x", "secret": "signing", "timestamp_header": "t", "base": "{body}"}, "act": act("bad")}),
+            "a timestamp left unsigned",
+        ),
+        (json!({"verify": {"type": "token", "header": "x", "secret": "signing"}, "act": act("bad")}), "answers proved by a shared token alone"),
+        (
+            json!({"verify": {"type": "signature", "header": "x", "secret": "signing"}, "delivery_header": "d", "act": act("bad")}),
+            "answers signed without a time",
+        ),
+        (json!({"verify": verify, "act": act("bad"), "map": {"entity": "Task", "by": {"title": "/t"}}}), "act and a map"),
+        (json!({"verify": verify, "act": {"token_at": "actions", "who_at": "/user/id", "accounts": "bad"}}), "not a pointer"),
+        (json!({"verify": verify, "json_in": "payload", "act": act("slack_answers")}), "accounts naming another connection"),
+    ] {
+        assert!(save("bad", bad).await.is_err(), "{why} is refused");
+    }
+    assert!(
+        save_as("bad", json!({"type": "none"}), json!({"verify": verify, "json_in": "payload", "act": act("bad")})).await.is_err(),
+        "a connection whose sign-ins are not each person's own takes no answers"
+    );
+    let chat = save("slack_answers", json!({"verify": verify, "json_in": "payload", "act": act("slack_answers")})).await.expect("the answers' connection");
+    let elsewhere = save("other_answers", json!({"verify": verify, "json_in": "payload", "act": act("other_answers")})).await.expect("another one");
+    // Ann and Bob connect their own accounts to it, each at their own sign-in.
+    for (who, code) in [(ann, "ann"), (bob, "bob")] {
+        let me = k.load_ctx(tenant, who, None, "it".into()).await.unwrap();
+        let session = Uuid::now_v7();
+        let url = k.connect_start(&me, chat, session).await.unwrap();
+        let state = reqwest::Url::parse(&url).unwrap().query_pairs().find(|(n, _)| n == "state").map(|(_, v)| v.into_owned()).unwrap();
+        k.connect_finish(&me, session, &state, Some(code), None).await.expect("connected");
+    }
+    // As a sign-in leaves one, by that person themselves (or, `by`, by someone else).
+    let sign_in = |user: Uuid, account: &'static str, by: Uuid| {
         let k = k.clone();
         async move {
             let mut tx = k.db.system_tx().await.unwrap();
-            sqlx::query("insert into conn_token (tenant_id, conn_id, user_id, account, status) values ($1, $2, $3, $4, 'connected')")
-                .bind(tenant)
-                .bind(people_conn)
-                .bind(user)
-                .bind(account)
+            sqlx::query(
+                "insert into conn_token (tenant_id, conn_id, user_id, account, status, connected_by) values ($1, $2, $3, $4, 'connected', $5) \
+                 on conflict (tenant_id, conn_id, user_id) do update set account = excluded.account, status = 'connected', connected_by = excluded.connected_by",
+            )
+            .bind(tenant)
+            .bind(chat)
+            .bind(user)
+            .bind(account)
+            .bind(by)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+    // An older saved description, as if from before this rule: `accounts` naming another connection, saved past the check.
+    let accounts_elsewhere = |to: &'static str| {
+        let k = k.clone();
+        async move {
+            let mut tx = k.db.system_tx().await.unwrap();
+            sqlx::query("update conn set description = jsonb_set(description, '{inbound,act,accounts}', to_jsonb($2::text)) where id = $1")
+                .bind(chat)
+                .bind(to)
                 .execute(&mut *tx)
                 .await
                 .unwrap();
             tx.commit().await.unwrap();
         }
     };
-    sign_in(ann, "U_ANN").await;
-    sign_in(bob, "U_BOB").await;
-
-    // ───────────── what a description may say ─────────────
-    let (port, sent) = chat_service().await;
-    let base = format!("http://127.0.0.1:{port}");
-    let verify = json!({"type": "signature", "header": "x-slack-signature", "prefix": "v0=", "secret": "signing",
-        "timestamp_header": "x-slack-request-timestamp", "base": "v0:{timestamp}:{body}"});
-    let act = json!({"token_at": "/actions/0/value", "who_at": "/user/id", "accounts": "slack_people",
-        "params": {"values.confidence": "/actions/0/selected_option/value", "id": "/actions/0/block_id"}});
-    let post = json!({"post": {"method": "POST", "path": "/post", "body": "{\"to\": {{ inputs.account | json }}, \"value\": {{ inputs.token | json }}}"}});
-    let save = |name: &str, inbound: Value| {
-        let (k, admin) = (k.clone(), admin.clone());
-        let i = input(name, json!({"base": base.clone(), "inbound": inbound, "operations": post.clone()}), Some(json!({"signing": SIGNING})));
-        async move { k.save_connection_def(&admin, None, &i).await }
-    };
-    for (bad, why) in [
-        (
-            json!({"verify": {"type": "signature", "header": "x", "secret": "signing", "timestamp_header": "t", "base": "{body}{body}"}, "act": act}),
-            "body twice",
-        ),
-        (
-            json!({"verify": {"type": "signature", "header": "x", "secret": "signing", "base": "{timestamp}{body}"}, "delivery_header": "d", "act": act}),
-            "a timestamp without one",
-        ),
-        (
-            json!({"verify": {"type": "signature", "header": "x", "secret": "signing", "timestamp_header": "t", "base": "{body}"}, "act": act}),
-            "a timestamp left unsigned",
-        ),
-        (json!({"verify": {"type": "token", "header": "x", "secret": "signing"}, "act": act}), "answers proved by a shared token alone"),
-        (json!({"verify": {"type": "signature", "header": "x", "secret": "signing"}, "delivery_header": "d", "act": act}), "answers signed without a time"),
-        (json!({"verify": verify, "act": act, "map": {"entity": "Task", "by": {"title": "/t"}}}), "act and a map"),
-        (json!({"verify": verify, "act": {"token_at": "actions", "who_at": "/user/id", "accounts": "slack_people"}}), "not a pointer"),
-    ] {
-        assert!(save("bad", bad).await.is_err(), "{why} is refused");
-    }
-    let chat = save("slack_answers", json!({"verify": verify, "json_in": "payload", "act": act})).await.expect("the answers' connection");
-    let elsewhere = save("other_answers", json!({"verify": verify, "json_in": "payload", "act": act})).await.expect("another answers' connection");
 
     // ───────────── a token is made only as a message goes to that person's own account ─────────────
     let auto = |name: &str, field: &str, capability: &str, params: Value, queue: bool| {
@@ -357,6 +405,9 @@ async fn scenario() {
     assert!(token.starts_with("fat_") && token.len() == 47);
     let kept_in = ["action_token", "conn_call", "conn_inbound", "job", "outbox", "automation_run", "audit_event"];
     assert_eq!(holding(&k, &kept_in, &token).await, 0, "only its digest is kept; what the service echoed back is masked");
+    accounts_elsewhere("other_answers").await;
+    assert!(ask(t2, "ask", "bob@acme.test").await.is_none(), "an older description naming another connection's accounts makes no token");
+    accounts_elsewhere("slack_answers").await;
 
     // ───────────── the signed base and the JSON inside the form ─────────────
     let none = BTreeMap::new();
@@ -393,7 +444,7 @@ async fn scenario() {
     jobs(&k).await;
     assert_eq!(last_call(&k, chat).await.1.as_deref(), Some("the person who answered has not connected their account"));
     set_status("connected").await;
-    sign_in(carol, "U_ANN").await;
+    sign_in(carol, "U_ANN", carol).await;
     let (h, body) = answer(&token, "U_ANN", "Off Track", "", 3);
     k.connection_inbound(chat, &h, &none, body.as_bytes()).await.unwrap();
     jobs(&k).await;
@@ -413,7 +464,23 @@ async fn scenario() {
     jobs(&k).await;
     assert_eq!(last_call(&k, chat).await.1.as_deref(), Some("this answer's token is another person's"), "her account in another's hands");
     disconnect(carol).await;
-    sign_in(ann, "U_ANN").await;
+    sign_in(ann, "U_ANN", ann).await;
+
+    // ───────────── an older description naming another connection's accounts: no answer taken ─────────────
+    accounts_elsewhere("other_answers").await;
+    let (h, body) = answer(&token, "U_ANN", "Off Track", "", 41);
+    k.connection_inbound(chat, &h, &none, body.as_bytes()).await.unwrap();
+    jobs(&k).await;
+    assert!(last_call(&k, chat).await.1.is_some_and(|e| e.contains("this same connection")), "refused as it answers");
+    accounts_elsewhere("slack_answers").await;
+
+    // ───────────── her account connected by someone else, not by her ─────────────
+    sign_in(ann, "U_ANN", admin.user).await;
+    let (h, body) = answer(&token, "U_ANN", "Off Track", "", 42);
+    k.connection_inbound(chat, &h, &none, body.as_bytes()).await.unwrap();
+    jobs(&k).await;
+    assert_eq!(last_call(&k, chat).await.1.as_deref(), Some("the person who answered has not connected their account"), "only her own sign-in says it is her");
+    sign_in(ann, "U_ANN", ann).await;
 
     // ───────────── another connection than the one it went out on ─────────────
     let (h, body) = answer(&token, "U_ANN", "Off Track", "", 4);
@@ -486,6 +553,32 @@ async fn scenario() {
     let twice = queued["value"].as_str().unwrap().to_string();
     assert_eq!(holding(&k, &kept_in, &twice).await, 0, "not in the job, its result, the call's log");
 
+    // ───────────── a queued call tried again sends a new token, and the one before it is dead (S14-review L-c) ─────────────
+    FAIL_NEXT.store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = ask(t1, "later_for", "bob@acme.test").await.expect("the first attempt was heard")["value"].as_str().unwrap().to_string();
+    {
+        let mut tx = k.db.system_tx().await.unwrap();
+        sqlx::query("update job set run_at = now() where id in (select id from job where status = 'queued' for update skip locked)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    jobs(&k).await;
+    let second = sent.lock().unwrap().last().cloned().unwrap()["value"].as_str().unwrap().to_string();
+    assert_ne!(first, second, "the retry sent a token of its own");
+    let before = confidence(t1).await;
+    for (n, (t, choice)) in [(&first, "Off Track"), (&second, "On Track")].into_iter().enumerate() {
+        let (h, body) = answer(t, "U_BOB", choice, "", 50 + n as u32);
+        k.connection_inbound(chat, &h, &none, body.as_bytes()).await.unwrap();
+        jobs(&k).await;
+    }
+    assert_eq!(
+        (before, confidence(t1).await),
+        (json!("At Risk"), json!("On Track")),
+        "one live token per call: the first answer is refused, the second acts, once"
+    );
+
     // ───────────── two answers with one token at once: one acts ─────────────
     let (h1, b1) = answer(&twice, "U_BOB", "On Track", "", 9);
     let (h2, b2) = answer(&twice, "U_BOB", "Off Track", "", 10);
@@ -510,7 +603,8 @@ async fn scenario() {
     k.connection_inbound(chat, &h, &none, body.as_bytes()).await.unwrap();
     jobs(&k).await;
     assert_eq!(last_call(&k, chat).await, ("done".to_string(), None));
-    assert_eq!(counter.0.lock().unwrap().last().copied(), Some(ours), "an answer's operation sees only its own workspace's rows");
+    let (seen, system) = counter.0.lock().unwrap().last().cloned().expect("counted");
+    assert_eq!((seen, system.as_str()), (ours, ""), "an answer's operation runs in its workspace's own transaction, never a system one");
 
     // ───────────── installation-wide callbacks (S14-3) ─────────────
     let mut twice = HookRegistry::default();

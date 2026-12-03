@@ -316,9 +316,6 @@ pub(crate) async fn readers_of_deleted(k: &Kernel, tx: &mut crate::db::Tx, tenan
     Ok(out)
 }
 
-/// The event's key that names the people's webhooks a `deleted` event may go to.
-pub(crate) const READERS: &str = "webhook_readers";
-
 /// What an owned webhook's delivery row keeps of a record event: [`THIN`] and when it happened, never `doc` or `was`.
 pub(crate) fn thin(payload: &Value, at: chrono::DateTime<chrono::Utc>) -> Value {
     let mut out: Map<String, Value> = THIN.iter().filter_map(|k| payload.get(*k).map(|v| (k.to_string(), v.clone()))).collect();
