@@ -768,6 +768,7 @@ pub(crate) enum Stop {
 pub(crate) async fn stop_rule(tx: &mut Tx, tenant: Uuid, agent: Uuid, frozen: &str, declared: &BTreeSet<Class>) -> Result<Stop> {
     let mut parts = frozen.split(';');
     let (run, classes, request) = (parts.next().and_then(|r| r.parse::<Uuid>().ok()), parts.next().unwrap_or_default(), parts.next().unwrap_or("-"));
+    let frozen_classes = classes;
     let Some(run) = run else { return Ok(Stop::End("its run could not be read".into())) };
     if let Ok(request) = request.parse::<Uuid>() {
         // Approved work: the approver's decision, not the agent's state (C:U8). Held while agents are off or its approver
@@ -801,8 +802,18 @@ pub(crate) async fn stop_rule(tx: &mut Tx, tenant: Uuid, agent: Uuid, frozen: &s
         if let Some(c) = classes.iter().filter_map(|c| Class::parse(c)).find(|c| ws.classes.get(c) == Some(&Decision::Forbidden)) {
             return Ok(Stop::End(format!("{} is forbidden now", c.as_str())));
         }
-        let allow: BTreeSet<Class> = classes.iter().filter_map(|c| Class::parse(c)).chain(declared.iter().copied()).collect();
-        return Ok(Stop::Go(Arc::new(AgentRun::restored(run, agent, allow, Some(request)))));
+        // Narrowed to what was approved (review H2): the frozen run's allowance, never what the work declares now; work
+        // that does more than that (its consumers changed since) is not run as the agent.
+        let approved: BTreeSet<Class> = classes.iter().filter_map(|c| Class::parse(c)).collect();
+        let allow: BTreeSet<Class> =
+            frozen_classes.split(',').filter_map(Class::parse).filter(|c| approved.contains(c) || ws.classes.get(c) == Some(&Decision::Allowed)).collect();
+        if let Some(c) = declared.iter().find(|c| !allow.contains(c)) {
+            return Ok(Stop::End(format!("it would be {}, which no person approved: the agent asks again", c.as_str())));
+        }
+        let restored = AgentRun::restored(run, agent, allow, Some(request));
+        // Its money counted against what was approved (review M3).
+        let _ = restored.money.set(RunMoney { tenant, day: Utc::now().date_naive(), ceilings: BTreeMap::new() });
+        return Ok(Stop::Go(Arc::new(restored)));
     }
     let found: Option<Row> = sqlx::query_as(AssertSqlSafe(format!("select {COLUMNS} from agent a where a.tenant_id = $1 and a.id = $2")))
         .bind(tenant)
@@ -830,7 +841,10 @@ pub(crate) async fn stop_rule(tx: &mut Tx, tenant: Uuid, agent: Uuid, frozen: &s
     if let Some(c) = declared.iter().find(|c| !allow.contains(c)) {
         return Ok(Stop::End(format!("the agent's settings no longer allow {}", c.as_str())));
     }
-    Ok(Stop::Go(Arc::new(AgentRun::restored(run, agent, allow, None))))
+    let restored = AgentRun::restored(run, agent, allow, None);
+    // Money its queued work moves counts against the agent's ceilings now (review M3).
+    let _ = restored.money.set(RunMoney { tenant, day: Utc::now().date_naive(), ceilings: a.limits()?.effective(&ws.caps).money });
+    Ok(Stop::Go(Arc::new(restored)))
 }
 
 /// What became of a waiting record its sender asked for ([`Kernel::restore_record`]).

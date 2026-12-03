@@ -1146,3 +1146,43 @@ fn keys_beginning_agent_are_the_gates_own() {
         refused(g.k().invoke(&g.owner, inv).await, "schema invalid", "the agents' gate's own");
     });
 }
+
+// ── Review findings (gapclose/reports/platform-agents-review.md) ──
+
+/// H2: an approved request's queued work is narrowed to what a person approved: an automation added afterwards that
+/// decides is not run as the agent; the event ends saying so.
+#[test]
+fn approved_queued_work_is_narrowed_to_what_was_approved() {
+    run(async {
+        let g = gate("gate-narrowed", json!({}), json!({})).await;
+        let invoice = g.invoice("Never approved", "10.00").await;
+        let id = uid(&g.k().insert(&g.owner, "Ticket", obj(json!({"note": "slow printer"}))).await.unwrap());
+        let req = pending(&g.call("gatetest.ticket.update", json!({"id": id, "values": {"note": "printer replaced"}}), "narrow-0001").await.unwrap());
+        assert_eq!(g.approve(req).await["status"], json!("done"));
+        // After the approval, before its event is delivered: an automation that approves an invoice (decides).
+        let rule = json!({"name": "approve it", "entity": "Ticket", "event": "updated",
+            "actions": [{"type": "invoke", "capability": "gatetest.invoice.approve", "input": {"id": format!("'{invoice}'"), "params": {}}}]});
+        ferrum_kernel::automation::save(g.k(), &g.admin, &obj(rule)).await.expect("an automation on Ticket's updates");
+        let mut said = String::new();
+        for _ in 0..40 {
+            g.k().dispatch_outbox_once().await.unwrap();
+            let mut tx = g.k().db.system_tx().await.unwrap();
+            let e: Option<String> = sqlx::query_scalar(
+                "select last_error from outbox where tenant_id = $1 and record_id = $2 and topic = 'Ticket.updated' order by id desc limit 1",
+            )
+            .bind(g.ws.tenant)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            said = e.unwrap_or_default();
+            if !said.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(said.contains("no person approved"), "ended, not run as the agent (guard: approved-narrowed): {said}");
+        assert_eq!(g.k().get(&g.owner, "Invoice", invoice, false).await.unwrap().get("approved").cloned(), None, "nothing decided");
+    });
+}
