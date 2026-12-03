@@ -235,3 +235,22 @@ fn a_date_means_the_end_of_that_day_in_the_workspace_zone() {
         assert_eq!(ferrum_kernel::history::moment(&ctx, "2026-03-01T10:00:00Z").unwrap().to_rfc3339(), "2026-03-01T10:00:00+00:00");
     });
 }
+
+#[test]
+fn as_of_hides_a_field_hidden_today_though_the_old_version_s_rule_showed_it() {
+    go(|| async {
+        let w = world().await;
+        on(&w).await;
+        // Open deals show `amount`; own deals hide it. Open then, closed now: only the hiding rule reaches it today.
+        let (_, split) = w.person("split@s9.test", &["Open", "Hider"]).await;
+        let d = w.deal(&w.admin, "d", json!({"assigned_to": "split@s9.test", "territory": "open", "amount": 1})).await;
+        let t = tick().await;
+        w.k.update(&w.admin, "S9Deal", d, obj(json!({"territory": "closed", "amount": 2})), None).await.unwrap();
+        let now = w.k.view(&split, "S9Deal", d, false).await.unwrap();
+        assert!(now.get("amount").is_none_or(Value::is_null), "hidden today: {now:?}");
+        let a = w.k.get_as_of(&split, "S9Deal", d, t).await.unwrap();
+        assert!(a.get("amount").is_none_or(Value::is_null), "masked as now, not by the rule that reached it then: {a:?}");
+        assert!(a["_changed"].get("amount").is_none(), "{a:?}");
+        assert_eq!(a["territory"], json!("open"));
+    });
+}

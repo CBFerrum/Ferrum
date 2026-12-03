@@ -219,6 +219,22 @@ impl Kernel {
         crate::audit::record(tx, ctx, &ent.def.name, id, "derived", version, diff).await
     }
 
+    /// `then` masked as now (R17): a field hidden from `ctx` on the record today, or by the rules that reach the old
+    /// version, stays hidden; an old version a wider rule reached lifts nothing that today's record hides.
+    async fn mask_now_and_then(&self, ctx: &Ctx, tx: &mut Tx, ent: &EffEntity, now: &Doc, then: Doc) -> Result<Doc> {
+        if !crate::ctx::may_hide(ctx, ent) {
+            return Ok(self.mask(ctx, ent, then));
+        }
+        let mut hidden = crate::ctx::record_hidden(ctx, tx, ent, now).await?.fields;
+        hidden.extend(crate::ctx::record_hidden(ctx, tx, ent, &then).await?.fields);
+        let mut perms = (*ctx.perms).clone();
+        if let Some(e) = perms.entities.get_mut(&ent.def.name) {
+            e.hidden = hidden;
+        }
+        let ctx = Ctx { perms: std::sync::Arc::new(perms), ..ctx.clone() };
+        Ok(self.mask(&ctx, ent, then))
+    }
+
     /// Record `id` of `entity` as it was at `at` (`GET /api/v1/{entity}/{id}?as_of=`, `ferrum.record.as_of`): 422 for an
     /// entity without history, a moment before its history is complete or inside what a restore undid, or a record made
     /// after; 403 for outside people; 404 when the caller cannot see it now, or their rules and line (never a share) did
@@ -236,14 +252,14 @@ impl Kernel {
             let made = now.get("created_at").and_then(Value::as_str).and_then(|s| s.get(..10)).unwrap_or_default().to_string();
             return Err(Error::field("as_of", format!("this {} was made on {made}", ent.def.label.to_lowercase())));
         }
-        let doc = then(&ent, now, w.as_ref());
+        let doc = then(&ent, now.clone(), w.as_ref());
         // Rules or the line, as it then was (R17): never a share.
         let mut scope = view_scope(ctx, &ent, false)?;
         scope.resolve(&mut tx).await?;
         if !scope.admits(&mut tx, ctx.tenant, &doc).await? {
             return Err(Error::NotFound(ent.def.label.clone()));
         }
-        let mut doc = self.mask_record(ctx, &mut tx, &ent, doc).await?;
+        let mut doc = self.mask_now_and_then(ctx, &mut tx, &ent, &now, doc).await?;
         let changed: Map<String, Value> = w.map(|w| w.changed).unwrap_or_default().into_iter().filter(|(k, _)| doc.contains_key(k)).collect();
         doc.insert("_changed".into(), Value::Object(changed));
         doc.insert("_as_of".into(), json!(at));

@@ -5,8 +5,8 @@
 //! field), and a hook: a title `move:X` sets the territory to X (a hook moving reach); a `region` of `n` makes the
 //! territory `north` on every save (an app's own rule, as CRM's `follow_team`). `S9Person` declares the reporting line
 //! (`user_email`, `reports_to`). Roles: `Lead` (own deals, `below: [read, write, export]`, the margin group), `Rep` (own
-//! deals, `below: [read]`), `Plain` (own deals, no `below`), `North` (deals in the north), `People` (S9Person),
-//! `HR Manager` (S9Person; the workspace's keepers).
+//! deals, `below: [read]`), `Plain` (own deals, no `below`), `North` (deals in the north), `Open` (open deals, no
+//! hide), `Hider` (own deals, `amount` hidden), `People` (S9Person), `HR Manager` (S9Person; the workspace's keepers).
 #![allow(dead_code)]
 
 use async_trait::async_trait;
@@ -41,6 +41,12 @@ roles:
   - name: North
     permissions:
       - {entity: S9Deal, read: true, write: true, where: {territory: north}}
+  - name: Open
+    permissions:
+      - {entity: S9Deal, read: true, where: {territory: open}}
+  - name: Hider
+    permissions:
+      - {entity: S9Deal, read: true, write: true, create: true, if_owner: true, hide: [amount]}
   - name: People
     permissions:
       - {entity: S9Person, read: true, write: true, create: true}
