@@ -1543,3 +1543,18 @@ fn an_agents_outside_query_follows_its_external_setting() {
         assert_eq!(out.result, json!({"answered": true}), "the outside answer, not the prepared value (guard: outside-read-answered)");
     });
 }
+
+/// Re-read: a bulk change is refused to an agent by the kernel, whichever door queues it (MCP's `bulk_records` today).
+#[test]
+fn bulk_changes_are_not_for_agents() {
+    run(async {
+        let g = gate("gate-bulk", json!({}), json!({})).await;
+        let id = uid(&g.k().insert(&g.owner, "GateNote", obj(json!({"body": "one of many"}))).await.unwrap());
+        let r = g.k().bulk_job_keyed(&g.actx, "GateNote", Some(vec![id]), None, &ferrum_kernel::bulk::BulkOp::Delete, Some("bulk-agent-01")).await;
+        refused(r, "forbidden", "not for agents");
+        g.k()
+            .bulk_job_keyed(&g.owner, "GateNote", Some(vec![id]), None, &ferrum_kernel::bulk::BulkOp::Delete, Some("bulk-owner-01"))
+            .await
+            .expect("a person's");
+    });
+}

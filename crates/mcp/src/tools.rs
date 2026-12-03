@@ -707,10 +707,7 @@ async fn run_tool(k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Result<Val
             gated(k, ctx, args, inv).await
         }
         "bulk_records" => {
-            // An agent changes records one call at a time, each through the gate (A2-A3 8).
-            if ctx.agent.is_some() {
-                return Err(Fail::Tool(Error::Forbidden("bulk_records is not for agents: change records one at a time".into())));
-            }
+            // Refused to agents by the kernel (`bulk_job_keyed`), whatever door queues it.
             let key = arg(args, "idempotency_key")?;
             if !(8..=200).contains(&key.chars().count()) {
                 return Err(Fail::Tool(Error::invalid("idempotency_key must be 8 to 200 characters")));

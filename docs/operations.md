@@ -3992,7 +3992,7 @@ compiled or run when this was written.
 | MCP under the agents' policy; agents on per workspace, off by default (AG-9) | Built, with a gap: the overview lists an agent's named operations, not its entity grants |
 | Requests, approved work and readiness over HTTP (AG-10) | Built |
 | The screens (AG-11) | Not built here (the frontend's lane) |
-| The independent review's findings (H1, H2, M1 to M10, L1 to L11) | Built, with a gap: the tool-level refusal of `bulk_records` for agents has no test of its own (the dispatch refuses first) |
+| The independent review's findings (H1, H2, M1 to M10, L1 to L11) and its re-read (N1, N2, N4, N5) | Built, with a gap: approvals, tasks and device commands still admit a person's context loaded outside a request until the suites decide at screens |
 | Agent journeys as tests (A4-P11) | Built, with gaps: one replica, no legacy era, no uploads; the booking journey fails until Bookings asks an agent's booking its deposit |
 | The handbook and the registry (AG-12) | Built (this) |
 | The apps' declarations | Not built for CRM, ERP's selling, buying and accounting, HR and payroll: an agent's every change there waits for a person, and none of their money is counted |

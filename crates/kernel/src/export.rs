@@ -671,6 +671,10 @@ impl Kernel {
         op: &BulkOp,
         key: Option<&str>,
     ) -> Result<Uuid> {
+        // An agent changes records one call at a time, each through the gate (A2-A3 8): by every door that queues one.
+        if ctx.agent.is_some() || crate::db::Trace::agent().is_some() {
+            return Err(Error::Forbidden("bulk changes are not for agents: change records one at a time".into()));
+        }
         if ids.is_some() == filters.is_some() {
             return Err(Error::invalid("send either ids or filters"));
         }
