@@ -6,6 +6,22 @@ depends: [core]
 # Its own tables record no money: devices' identity, the command ledger, telemetry (A2-A3 2.2).
 plain_tables: [op_authority, op_command, op_command_event, op_connection, op_device_key, op_enrollment, op_equipment_event, op_fact, op_gateway, op_measurement, op_operator_pin, op_rollup_minute]
 
+# What the command ledger announces (commands::announce, `ops.command.<state>`), declared so that agents' calls that
+# queue one are classed by what consumes it rather than counted as unclassified (A2-A3 2.3).
+events:
+  - {name: command.proposed, label: A command proposed}
+  - {name: command.refused, label: A command refused}
+  - {name: command.authorized, label: A command authorized}
+  - {name: command.queued, label: A command queued}
+  - {name: command.expired, label: A command expired}
+  - {name: command.accepted, label: A command accepted}
+  - {name: command.rejected, label: A command rejected}
+  - {name: command.executing, label: A command executing}
+  - {name: command.completed, label: A command completed}
+  - {name: command.failed, label: A command failed}
+  - {name: command.aborted, label: A command aborted}
+  - {name: command.outcomeunknown, label: A command with an unknown outcome}
+
 modules:
   - name: ops
     label: Operations

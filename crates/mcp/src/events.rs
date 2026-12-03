@@ -21,7 +21,7 @@ impl ToolProvider for Events {
     }
 
     fn tools(&self, _: &Ctx) -> Vec<Value> {
-        vec![
+        let mut out = vec![
             tool(
                 "list_events",
                 "List events you may follow",
@@ -56,7 +56,22 @@ impl ToolProvider for Events {
                 false,
                 false,
             ),
-        ]
+        ];
+        // What each answers, as every built-in tool says (`structuredContent`).
+        let event = json!({"type": "object", "properties": {"id": {"type": "string"}, "topic": {"type": "string"}, "entity": {"type": ["string", "null"]},
+            "record_id": {"type": ["string", "null"]}, "at": {"type": "string"}, "payload": {}}, "required": ["id", "topic"]});
+        for t in &mut out {
+            t["outputSchema"] = match t["name"].as_str() {
+                Some("list_events") => {
+                    json!({"type": "object", "properties": {"events": {"type": "array", "items": {"type": "object"}}}, "required": ["events"]})
+                }
+                Some("subscribe") => json!({"type": "object", "properties": {"cursor": {"type": "string"}}, "required": ["cursor"]}),
+                _ => {
+                    json!({"type": "object", "properties": {"events": {"type": "array", "items": event}, "next_cursor": {"type": "string"}}, "required": ["events", "next_cursor"]})
+                }
+            };
+        }
+        out
     }
 
     async fn call(&self, k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Option<Result<Value, Error>> {

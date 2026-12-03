@@ -93,7 +93,8 @@ async fn scenario() {
             admin_password: "Correct-Horse-9".into(),
             admin_name: None,
             packages: ["core", "accounting", "inventory", "selling", "buying"].iter().map(|s| s.to_string()).collect(),
-            settings: Some(json!({"fiscal_year_start_month": 4})),
+            // Agents on (AG-9: off in a workspace until it turns them on): its agents sell through MCP.
+            settings: Some(json!({"fiscal_year_start_month": 4, "agents": {"enabled": true}})),
         })
         .await
         .expect("tenant");
@@ -322,7 +323,8 @@ async fn shop(slug: &str) -> Shop {
             admin_password: "Correct-Horse-9".into(),
             admin_name: None,
             packages: ["core", "accounting", "inventory", "selling", "buying"].iter().map(|s| s.to_string()).collect(),
-            settings: Some(json!({"fiscal_year_start_month": 4})),
+            // Agents on (AG-9: off in a workspace until it turns them on): its agents sell through MCP.
+            settings: Some(json!({"fiscal_year_start_month": 4, "agents": {"enabled": true}})),
         })
         .await
         .expect("tenant");

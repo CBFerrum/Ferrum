@@ -204,6 +204,8 @@ impl World {
         let mut tx = self.k.db.tenant_tx(self.admin.tenant).await.unwrap();
         self.k.invite_identity(&self.admin, &mut tx, entity, id, field, row).await.expect("invited");
         tx.commit().await.unwrap();
+        // The message is queued through the outbox first (as proven_it drains it), then sent by its job.
+        while self.k.dispatch_outbox_once().await.unwrap() > 0 {}
         let mut tx = self.k.db.system_tx().await.unwrap();
         sqlx::query("update job set run_at = now() where status = 'queued'").execute(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
