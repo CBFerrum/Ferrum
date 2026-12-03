@@ -4,7 +4,7 @@
 //! such source, in ferrum-app-erp.
 
 use chrono::{Datelike, NaiveDate};
-use ferrum_kernel::{Action, Ctx, Error, Kernel, Result, Tx};
+use ferrum_kernel::{Ctx, Error, Kernel, Result, Tx};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use uuid::Uuid;
