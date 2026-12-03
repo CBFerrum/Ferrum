@@ -141,6 +141,7 @@ label: Memo
 kind: master
 fields:
   - {name: body, label: Body, type: data}
+  - {name: token, label: Token, type: secret}
 actions:
   - name: unlock
     label: Unlock
@@ -1072,6 +1073,15 @@ fn secret_parameters_are_sealed() {
         assert_eq!(view["input"]["params"]["pin"], json!("[redacted]"), "{view}");
         assert_eq!(g.approve(req).await["status"], json!("done"));
         assert_eq!(PIN_SEEN.lock().unwrap().as_deref(), Some(PIN), "the approved run was given it");
+        // A record's secret field a create gives waits sealed too, and is gone from the vault once the request ends (H1).
+        let token = "tok-7731-never-shown";
+        let req = pending(&g.call("gatetest.memo.create", json!({"values": {"body": "made", "token": token}}), "secret-0002").await.unwrap());
+        let kept: String = g.scalar(&format!("select input::text || secret_params::text from agent_request where tenant_id = $1 and id = '{req}'")).await;
+        assert!(!kept.contains(token) && kept.contains("values.token"), "the token is in the vault, not the request (guard: values-sealed): {kept}");
+        let view = g.k().agent_request(&g.owner, req).await.unwrap();
+        assert!(!view.to_string().contains(token), "nor shown: {view}");
+        let made = g.approve(req).await;
+        assert_eq!(made["status"], json!("done"), "{made}");
     });
 }
 

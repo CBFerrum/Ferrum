@@ -313,6 +313,19 @@ async fn ask(k: &Kernel, ctx: &Ctx, tx: &mut Tx, q: Asked<'_>) -> Result<Receipt
         input["params"] = shown;
         sealed = kept;
     }
+    // A record's secret fields a create or an update gives are sealed the same way (review H1): never kept in clear.
+    if matches!(q.cap.operation, Operation::Create | Operation::Update)
+        && let Some(ent) = q.cap.entity.as_deref().and_then(|e| ctx.schema.entity(e))
+        && let Some(values) = input.get_mut("values").and_then(Value::as_object_mut)
+    {
+        for f in ent.def.fields.iter().filter(|f| f.ftype == ferrum_meta::FieldType::Secret) {
+            let Some(v) = values.remove(&f.name).filter(|v| !v.is_null()) else { continue };
+            k.vault_open("a record with a secret field waiting for a person")?;
+            let place = format!("values.{}", f.name);
+            k.keep(tx, &crate::vault::Place::approval(ctx.tenant, id, &place), &v.to_string()).await?;
+            sealed.push(place);
+        }
+    }
     let (record_entity, record_id, record_digest) = match &q.record {
         Some((ent, rid, doc)) => (Some(ent.def.name.clone()), Some(*rid), Some(record_digest(tx, ent, ctx.tenant, *rid, doc).await?)),
         None => (None, None, None),
@@ -580,13 +593,13 @@ impl Kernel {
             Err(e) => return Ok(Some(format!("the operation changed: {e}"))),
         };
         let mut input = r.input.clone();
-        if !r.secret_params.is_empty() {
-            let mut params = input.get("params").cloned().unwrap_or(Value::Null);
-            for name in &r.secret_params {
-                let plain = self.kept(tx, &crate::vault::Place::approval(ctx.tenant, r.id, name)).await?;
-                params[name.as_str()] = serde_json::from_str(&plain).map_err(Error::internal)?;
+        for name in &r.secret_params {
+            let plain = self.kept(tx, &crate::vault::Place::approval(ctx.tenant, r.id, name)).await?;
+            let value: Value = serde_json::from_str(&plain).map_err(Error::internal)?;
+            match name.strip_prefix("values.") {
+                Some(field) => input["values"][field] = value,
+                None => input["params"][name.as_str()] = value,
             }
-            input["params"] = params;
         }
         // What was shown is what is approved (2.7.6), each pinned fact compared before anything runs: the operation as
         // installed, the amount read now as the gate read it, the record (content and files), the workspace and its day.
@@ -957,6 +970,15 @@ fn cap_entity(id: &str, ctx: &Ctx) -> Option<String> {
 
 /// Ends request `id` with `status`, by `person` (standing in for `on_behalf_of`).
 async fn end(tx: &mut Tx, tenant: Uuid, id: Uuid, status: &str, person: Option<Uuid>, on_behalf_of: Option<Uuid>, comment: Option<&str>) -> Result<()> {
+    // Its sealed secrets go with it, whatever ended it (review H1, L9).
+    let sealed: Vec<String> = sqlx::query_scalar("select unnest(secret_params) from agent_request where tenant_id = $1 and id = $2")
+        .bind(tenant)
+        .bind(id)
+        .fetch_all(&mut **tx)
+        .await?;
+    for name in &sealed {
+        crate::vault::kept::forget(tx, &crate::vault::Place::approval(tenant, id, name)).await?;
+    }
     sqlx::query(
         "update agent_request set status = $3, ended_at = now(), decided_by = coalesce($4, decided_by), on_behalf_of = $5, comment = coalesce($6, comment) \
          where tenant_id = $1 and id = $2",
