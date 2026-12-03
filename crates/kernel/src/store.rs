@@ -491,6 +491,12 @@ pub async fn set_values_in(tx: &mut Tx, table: &str, ent: &EffEntity, tenant: Uu
 
 /// [`set_values_in`] for a caller that has guarded the row's parent.
 pub(crate) async fn write_values_in(tx: &mut Tx, table: &str, ent: &EffEntity, tenant: Uuid, id: Uuid, values: &Doc) -> Result<()> {
+    // An identity field is written by the record writer (at create, or a member at a screen) and `bind_identity` only
+    // (review H4): an engine's or an app's derived write never names a person. Clearing it (erasure) stays open.
+    // ponytail: a null from any engine clears the binding; limit it to erasure if an app is seen to misuse it.
+    if let Some(k) = values.iter().find(|(k, v)| !v.is_null() && ent.field(k).is_some_and(|f| f.identity.is_some())).map(|(k, _)| k) {
+        return Err(crate::Error::Forbidden(format!("{k} names whose record this is: only the record's maker or a proof sets it")));
+    }
     // A custom entity's unique keys are kept by saves (`keep_keys`); derived values never touch them.
     if ent.custom
         && let Some(k) = values.keys().find(|k| ent.unique_keys().iter().flatten().any(|f| f == *k))

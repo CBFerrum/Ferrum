@@ -379,3 +379,26 @@ fn a_portal_path_ending_at_an_address_is_refused_unless_listed() {
         w.k.set_role_permission(&w.screen(), "Customers", &rule).await.expect("a path to the identity field is saved");
     });
 }
+
+/// Review H4: no engine or app write names a person in an identity field: `set_values_tx` (and the store's writes under
+/// it) refuse it, even the system's.
+#[test]
+fn an_engines_derived_write_cannot_name_a_person_in_an_identity_field() {
+    run(async {
+        let w = World::new().await;
+        let ann = w.customer("ann@x.test").await;
+        let bob = w.customer("bob@x.test").await;
+        let cart = id_of(&w.k.insert(&ann, "Cart", obj(json!({"title": "Ann's"}))).await.unwrap());
+        let system = ferrum_kernel::Ctx::system(w.admin.tenant, w.admin.schema.clone());
+        let mut tx = w.k.db.tenant_tx(w.admin.tenant).await.unwrap();
+        // Guard: the identity check in `store::write_values_in`.
+        let r = w.k.set_values_tx(&system, &mut tx, "Cart", cart, obj(json!({"shopper": bob.user}))).await;
+        drop(tx);
+        assert!(matches!(r, Err(Error::Forbidden(_))), "a derived write named someone: {r:?}");
+        assert_eq!(w.shopper(cart).await, json!(ann.user.to_string()), "still Ann's");
+        // A derived write of other fields goes on.
+        let mut tx = w.k.db.tenant_tx(w.admin.tenant).await.unwrap();
+        w.k.set_values_tx(&system, &mut tx, "Cart", cart, obj(json!({"title": "renamed"}))).await.expect("other fields");
+        tx.commit().await.unwrap();
+    });
+}

@@ -129,6 +129,10 @@ impl Kernel {
         if !ent.def.mergeable {
             return Err(Error::invalid(format!("{} records cannot be merged", ent.def.label)));
         }
+        // A merge moves links; one an identity field holds names a person, and only a proof moves it (review H4).
+        if let Some(f) = ctx.schema.entities.values().flat_map(|e| e.def.fields.iter()).find(|f| f.identity.is_some() && f.to.as_deref() == Some(entity)) {
+            return Err(Error::invalid(format!("{} records are named by identity fields ({}): they are not merged", ent.def.label, f.name)));
+        }
         ctx.require(entity, Action::Delete)?;
         let reason = reason.trim();
         if reason.is_empty() || reason.chars().count() > 500 {
