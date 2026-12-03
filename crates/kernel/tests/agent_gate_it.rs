@@ -1197,7 +1197,7 @@ fn a_request_made_before_its_agent_changed_is_stale() {
         let revision = g.actx.agent.as_ref().unwrap().revision;
         g.k().update_agent(&g.admin, g.agent, &json!({"revision": revision, "name": "Renamed"})).await.expect("changed");
         let screen = at_screen(g.k(), &g.owner).await;
-        refused(g.k().decide_agent_request(&screen, req, true, &g.digest(req).await, None).await, "stale", "the agent changed (guard: approve-revision)");
+        refused(g.k().decide_agent_request(&screen, req, true, &g.digest(req).await, None).await, "stale", "the agent changed");
         assert_eq!(g.status(req).await, "pending");
     });
 }
