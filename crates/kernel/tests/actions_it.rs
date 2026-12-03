@@ -115,6 +115,59 @@ async fn scenario() {
     authored(&k, &w).await;
     messages_from_the_record(&k, &w).await;
     absent_params(&k, &w).await;
+    engine_versions(&k, &w).await;
+}
+
+/// N4: an engine's write that is a new version (a provider's change), through the kernel.
+async fn engine_versions(k: &Arc<Kernel>, w: &W) {
+    let admin = w.admin().await;
+    let shop = id_of(&k.insert(&admin, "Shop", obj(json!({"name": "Versioned"}))).await.unwrap());
+    k.update(&admin, "Shop", shop, obj(json!({"name": "Versioned 2"})), None).await.unwrap();
+    k.update(&admin, "Shop", shop, obj(json!({"name": "Versioned 3"})), None).await.unwrap();
+    assert_eq!(w.get("Shop", shop).await["version"], json!(3));
+    let system = Ctx::system(w.tenant, admin.schema.clone());
+    let rows = |w: &W| {
+        let shop = shop.to_string();
+        async move {
+            let (outbox, audit) = (
+                format!("select count(*) from outbox where tenant_id = $1 and record_id::text = '{shop}'"),
+                format!("select count(*) from audit_event where tenant_id = $1 and record_id::text = '{shop}'"),
+            );
+            (w.count(&outbox).await, w.count(&audit).await)
+        }
+    };
+    let before = rows(w).await;
+    let write = |values: Value, ctx: Ctx| {
+        let k = k.clone();
+        async move {
+            let mut tx = k.db.tenant_tx(ctx.tenant).await.unwrap();
+            let v = k.set_values_versioned_tx(&ctx, &mut tx, "Shop", shop, obj(values)).await;
+            tx.commit().await.unwrap();
+            v
+        }
+    };
+    // a_versioned_engine_write_raises_the_version_once
+    assert_eq!(write(json!({"status": "paid"}), system.clone()).await.unwrap(), 4, "a_versioned_engine_write_raises_the_version_once");
+    let now = w.get("Shop", shop).await;
+    assert_eq!((now["version"].clone(), now["status"].clone()), (json!(4), json!("paid")), "a_versioned_engine_write_raises_the_version_once");
+    assert_eq!(rows(w).await, before, "a_versioned_engine_write_raises_the_version_once: no event, no audit line");
+    // a_versioned_engine_write_writes_nothing_when_nothing_differs
+    assert_eq!(write(json!({"status": "paid"}), system.clone()).await.unwrap(), 4, "a_versioned_engine_write_writes_nothing_when_nothing_differs");
+    assert_eq!(w.get("Shop", shop).await["version"], json!(4), "a_versioned_engine_write_writes_nothing_when_nothing_differs");
+    // an_update_with_the_version_seen_before_it_is_refused
+    let stale = k.update(&admin, "Shop", shop, obj(json!({"name": "Late"})), Some(3)).await;
+    assert!(matches!(stale, Err(Error::Conflict(_))), "an_update_with_the_version_seen_before_it_is_refused: {stale:?}");
+    // another_apps_context_is_refused (a person's context too: only the entity's own app or the system)
+    for ctx in [Ctx { app: Some("other".into()), ..admin.clone() }, admin.clone()] {
+        let e = write(json!({"status": "void"}), ctx).await.unwrap_err();
+        assert!(e.to_string().contains("Shop: a versioned engine write is its own app's"), "another_apps_context_is_refused: {e}");
+    }
+    assert!(write(json!({"status": "x"}), Ctx::system(w.tenant, admin.schema.clone())).await.is_ok());
+    let missing = {
+        let mut tx = k.db.tenant_tx(w.tenant).await.unwrap();
+        k.set_values_versioned_tx(&system, &mut tx, "Shop", Uuid::now_v7(), obj(json!({"status": "x"}))).await
+    };
+    assert!(matches!(missing, Err(Error::NotFound(_))), "{missing:?}");
 }
 
 /// An optional parameter is asked for with `has()`; given or not, `coalesce` works in an effect (BD-45).

@@ -174,6 +174,9 @@ pub struct ActionAgent {
     pub destructive: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decides: Option<bool>,
+    /// Something leaves the installation later because of it (N12): classed `external`, so a person is asked first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external: bool,
 }
 
 /// One of a package's own tables that records money (`money_tables`): its amount column and where its currency is.
@@ -310,7 +313,8 @@ pub fn entity_problem(e: &EntityDef, wf: Option<&WorkflowDef>) -> Option<String>
     };
     let mut seen = BTreeSet::new();
     for (name, list) in [("waiting", &s.waiting), ("sending", &s.sending), ("done", &s.done), ("ended", &s.ended)] {
-        if list.is_empty() {
+        // A sender that claims and finishes in one step has no sending state (N12).
+        if list.is_empty() && name != "sending" {
             return Some(format!("agent: sends.{name} names at least one value"));
         }
         for v in list {
@@ -337,8 +341,8 @@ pub fn contract_problem(e: &EntityDef, a: &ActionDef, agent: &ActionAgent) -> Op
         return Some("agent: give money, destructive and decides".into());
     };
     match money {
-        MoneyDecl::Flag(true) => Some("agent: money is false or {amount: ...}".into()),
-        MoneyDecl::Flag(false) => None,
+        // It moves money through an operation it calls (N12): the amount is counted there; here it is unknown.
+        MoneyDecl::Flag(_) => None,
         MoneyDecl::Moves(m) if !m.on.is_empty() => Some("agent: an action's money moves when it runs: no on".into()),
         MoneyDecl::Moves(m) => money_problem(m, e, Some(a.params.as_slice())).map(|p| format!("agent: money: {p}")),
     }
@@ -485,10 +489,16 @@ fn action_classes(a: &ActionDef) -> BTreeSet<Class> {
     let declared = a.contract.as_ref().and_then(|c| c.agent.as_ref()).and_then(|g| Some((g.money.as_ref()?, g.destructive?, g.decides?)));
     match declared {
         None => BTreeSet::from([Class::Unclassified]),
-        Some((money, destructive, decides)) => [(money.mark().is_some(), Class::Money), (destructive, Class::Destructive), (decides, Class::Decides)]
-            .into_iter()
-            .filter_map(|(on, c)| on.then_some(c))
-            .collect(),
+        // `money: true` (N12): money moved through a call, the amount unknown here; `external`: something leaves later.
+        Some((money, destructive, decides)) => [
+            (money.mark().is_some() || matches!(money, MoneyDecl::Flag(true)), Class::Money),
+            (destructive, Class::Destructive),
+            (decides, Class::Decides),
+            (a.contract.as_ref().and_then(|c| c.agent.as_ref()).is_some_and(|g| g.external), Class::External),
+        ]
+        .into_iter()
+        .filter_map(|(on, c)| on.then_some(c))
+        .collect(),
     }
 }
 
@@ -884,6 +894,46 @@ plain_tables: [agt_note]
         let unlisted = ENTITIES.replacen("external: [transition.Queue]", "external: [transition.Start]", 1);
         let s2 = crate::effective::build(&loaded(MANIFEST, &unlisted).unwrap(), &["agt".into()], &[], 1).unwrap();
         assert_eq!(of(&s2, "Ticket", json!({"op": "transition", "name": "Queue"}), json!({})), set(&[T, E]), "its target waits, listed or not");
+    }
+
+    #[test]
+    fn a_one_step_sender_declares_no_sending_state() {
+        let with = |sends: &str| {
+            loaded(MANIFEST, &ENTITIES.replacen("{field: status, waiting: [Queued], sending: [Sending], done: [Sent, Failed], ended: [Withheld]}", sends, 1))
+        };
+        with("{field: status, waiting: [Queued], sending: [], done: [Sent], ended: [Withheld]}").expect("a sender that claims and finishes in one step");
+        assert!(with("{field: status, waiting: [], sending: [], done: [Sent], ended: [Withheld]}").unwrap_err().contains("sends.waiting names at least one"));
+        assert!(with("{field: status, waiting: [Queued], sending: [], done: [], ended: [Withheld]}").unwrap_err().contains("sends.done names at least one"));
+    }
+
+    /// The `note` action's contract with `agent` as given.
+    fn note_with(agent: &str) -> Result<Catalog, String> {
+        loaded(
+            MANIFEST,
+            &ENTITIES.replacen(
+                "contract: {effect: transactional_action, completion: Noted}",
+                &format!("contract: {{effect: transactional_action, completion: Noted, agent: {agent}}}"),
+                1,
+            ),
+        )
+    }
+
+    fn note_classes(agent: &str) -> BTreeSet<Class> {
+        let s = crate::effective::build(&note_with(agent).unwrap(), &["agt".into()], &[], 1).unwrap();
+        of(&s, "Invoice", json!({"op": "action", "name": "note"}), json!({}))
+    }
+
+    #[test]
+    fn an_action_may_say_something_leaves_later() {
+        assert!(note_classes("{money: false, destructive: false, decides: false, external: true}").contains(&E), "an_action_may_say_something_leaves_later");
+        assert!(!note_classes("{money: false, destructive: false, decides: false}").contains(&E), "not unless it says so");
+    }
+
+    #[test]
+    fn an_action_may_say_it_moves_money_through_a_call() {
+        assert!(note_classes("{money: true, destructive: false, decides: false}").contains(&M), "an_action_may_say_it_moves_money_through_a_call");
+        let block = loaded(MANIFEST, &ENTITIES.replacen("money: {amount: total}", "money: true", 1));
+        assert!(block.unwrap_err().contains("money is false or"), "an entity block still refuses money: true");
     }
 
     #[test]

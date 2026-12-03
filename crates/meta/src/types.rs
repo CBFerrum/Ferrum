@@ -1011,6 +1011,11 @@ pub struct ActionDef {
     /// writing an audit entry, in a read-only transaction when run on its own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+    /// A query that asks an outside service after its read (N3): the app's `action`/`collection` hook reads what it
+    /// needs and returns it; the kernel's `DocHook::answer_outside` asks
+    /// the service after the gate's read-only transaction ended, holding no database connection. Only with `read_only`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
     /// Bound to no record (A11 2.3.1): input `{params}`, permission `read` (then `read_only`), `create`, or `write` (N5a:
     /// given by name to people who cannot create records; anyone else needs entity-wide `write`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

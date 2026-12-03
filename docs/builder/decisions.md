@@ -2367,7 +2367,7 @@ closed refuses guarded writes (503). No third party: no captcha, nothing to see 
 app (design S4 §2.8). A wrong code must never lock its person out (A11 D10), so the way past the hour's block on an
 address is work a stranger must spend per request, not a lock.
 
-## BD-96. A role every member holds
+## BD-97. A role every member holds
 
 **Decision.** A package role may say `member_default: true` (N1). Every active member (kind neither `portal` nor
 `guest`; a customer context takes the portal's roles) holds it without being given it: it is in `Ctx.default_roles`,

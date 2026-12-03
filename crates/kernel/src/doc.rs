@@ -1273,6 +1273,30 @@ impl Kernel {
         self.follow_targets(ctx, tx, &ent, id).await
     }
 
+    /// Engine-level write of `values` that IS a new version (a provider's change, N4): no validation, hooks or event, as
+    /// [`Kernel::set_values_tx`]; the row locked, the version raised by one. The new version; the old one when nothing
+    /// differs. Only its own app (or the system) makes one.
+    pub async fn set_values_versioned_tx(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, values: Doc) -> Result<i64> {
+        let ent = self.entity(ctx, entity)?;
+        if !ctx.is_system && (ctx.app.is_none() || ctx.app.as_deref() != self.hooks.package_owner(&ent.package)) {
+            return Err(Error::Forbidden(format!("{entity}: a versioned engine write is its own app's")));
+        }
+        let mut normalized = Doc::new();
+        for (k, v) in values {
+            let f = ent.field(&k).ok_or_else(|| Error::Internal(format!("set_values: unknown field {k}")))?;
+            normalized.insert(k.clone(), normalize(f, &v).map_err(|m| Error::Internal(format!("set_values {k}: {m}")))?);
+        }
+        let (version, stored) = store::lock_version(tx, &ctx.schema, &ent, ctx.tenant, id).await?.ok_or_else(|| Error::NotFound(format!("{entity} {id}")))?;
+        let kept: Doc = normalized.into_iter().filter(|(k, v)| stored.get(k) != Some(v)).collect();
+        if kept.is_empty() {
+            return Ok(version);
+        }
+        store::set_values(tx, &ent, ctx.tenant, id, &kept).await?;
+        let version = store::bump_version(tx, &ent, ctx.tenant, id).await?;
+        self.follow_targets(ctx, tx, &ent, id).await?;
+        Ok(version)
+    }
+
     /// A record's service targets after an engine's write that is not a save (BD-45): worked out on the record as it
     /// now stands, their due and state fields written as the write was, with no new version and no event. Every write
     /// path keeps targets: a save in the pipeline, a breach, and these.

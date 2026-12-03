@@ -103,6 +103,15 @@ extends, with a contract: `hidden`, so that it is no button, and in the catalog 
 An action a package adds to another package's entity is the adding package's: `{adder}.{entity}.{action}`, at the
 adder's version. Its `permission` is for whoever reaches it directly: a person through the API, an agent, a process.
 
+**A question the app asked for (N2).** A query ACTION (record or collection, `read_only`, effect `query`) that the
+calling app declares in `uses` is answered for the app: through `call_tx` with the person's own context (no
+`Ctx::elevated`), the gate lets that one action through as a rule `{entity, actions: [action]}` would, and the handler
+runs with `hc.ctx.app` naming the caller, `hc.ctx.is_system == false` and `hc.ctx.user` the person. The handler bounds
+its answer to its contract (quantities, never rows the person may not read) and reads its own tables as the system
+(`ferrum_kernel::actions::system(hc.ctx)`) where the person holds no right. An entity's `list` or `get` through
+`call_tx` still reads as the person; an action not in `uses` is refused ("does not use"); a change runs as the system
+for the person, as before. A caller that passes an elevated context keeps working: it is the system's.
+
 **Callers outside the workspace.** An operation is staff only unless the package declares an `audience` and what
 goes with it (BD-88, `docs/guides/21-apis-and-docs.md`); a package holding an `internal` entity never does, and only
 such a package may declare `called_for_outside: {via: [<entity-name field>, <id field>], operations}` on its own
@@ -189,7 +198,7 @@ create does something outside the system (sends, calls, charges) may refuse a wr
 door does it at most once; a key with a prefix an app reserves (`platform:` for a provider's own sends) it may refuse from
 anyone but the caller it is reserved to, by `ctx.user`.
 
-**A role every member holds** ([BD-96](builder/decisions.md#bd-96-a-role-every-member-holds)): a package role with
+**A role every member holds** ([BD-97](builder/decisions.md#bd-97-a-role-every-member-holds)): a package role with
 `member_default: true` is held by every active member without being given it (never by a portal person, a guest or a
 customer context). It may hold only `read` and named `actions`; it counts for entity rights and a record's action and
 transition roles, never where a role is asked for by name (tasks, connections, capability grants, recipients, conflict
@@ -198,6 +207,13 @@ rules). Studio's `Dashboard Viewer` is one: an app shipping dashboards needs giv
 **A collection action that writes (N5a).** A collection action (`collection: true`) may ask `permission: write`: a
 role whose rule names it (`{entity: Device, actions: [fleet_command]}`) runs it with no `create` or `write` on the
 entity; anyone else needs entity-wide `write`. The rule takes no `where`, `via`, `if_owner` or `shared`.
+
+**Engine writes.** `Kernel::set_values_tx` writes derived values with no validation, hook, event or new version (a
+consequence of an audited action in the same transaction). A provider's change that IS a new version goes through
+`Kernel::set_values_versioned_tx(ctx, tx, entity, id, values) -> version` (N4): the row locked, only what differs
+written, the version raised by one (the old one when nothing differs), the agents' row guard as for any update; only
+the entity's own app (`ctx.app`) or the system may make one ("{entity}: a versioned engine write is its own app's").
+The app writes its own audit line beside it; no raw `update ... set version = version + 1`.
 
 ## Files an app keeps for its own work
 

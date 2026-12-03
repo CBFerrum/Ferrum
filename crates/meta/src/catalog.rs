@@ -2106,4 +2106,21 @@ mod tests {
         let e = with("seen").unwrap_err().to_string();
         assert!(e.contains("seen is not a text, contact, date, number, JSON or table field"), "{e}");
     }
+
+    #[test]
+    fn outside_needs_read_only() {
+        let with = |action: &str| {
+            Catalog::from_packages(vec![
+                pkg("{package: core, version: '1'}", CORE),
+                pkg(
+                    "{package: metrics, version: '0.1.0', depends: [core]}",
+                    &format!("[{{name: Metric, label: Metric, kind: master, fields: [{{name: name, type: data}}], actions: [{action}]}}]"),
+                ),
+            ])
+        };
+        with("{name: value, label: Value, read_only: true, outside: true, permission: read, contract: {effect: query, completion: The value}}")
+            .expect("a read that asks outside after it");
+        let e = with("{name: value, label: Value, outside: true, permission: write, contract: {completion: The value}}").unwrap_err().to_string();
+        assert!(e.contains("Metric: action value: an action that asks an outside service after its read is read_only"), "{e}");
+    }
 }
