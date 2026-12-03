@@ -228,7 +228,8 @@ async fn scenario() {
 
     // ── a_helper_its_caller_stops_waiting_for_is_killed_with_what_it_started (S7 re-read F2) ──
     let dropped = marker(57);
-    let call = k.run_helper("tool.work", &json!({"do": "fork", "marker": dropped}), b"x", Limits { wall_secs: 60, ..limits() });
+    let fork = json!({"do": "fork", "marker": dropped});
+    let call = k.run_helper("tool.work", &fork, b"x", Limits { wall_secs: 60, ..limits() });
     assert!(tokio::time::timeout(Duration::from_secs(2), call).await.is_err(), "the caller stopped waiting");
     assert!(gone(dropped).await, "what it started went with it when the call was dropped");
 
