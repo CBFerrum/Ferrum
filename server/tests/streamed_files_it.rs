@@ -22,6 +22,54 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// A stand-in ClamAV daemon that finds malware in every stream it is sent; its address.
+async fn finds_everything() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((mut conn, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut command = [0u8; 10];
+                if conn.read_exact(&mut command[..6]).await.is_err() {
+                    return;
+                }
+                match &command[..6] {
+                    b"zPING\0" => {
+                        let _ = conn.write_all(b"PONG\0").await;
+                        return;
+                    }
+                    b"zVERSI" => {
+                        let _ = conn.read_exact(&mut command[6..9]).await;
+                        let _ = conn.write_all(b"ClamAV 1.4.1/27000/Mon Nov 18 09:25:43 2026\0").await;
+                        return;
+                    }
+                    _ => {}
+                }
+                if conn.read_exact(&mut command[6..]).await.is_err() {
+                    return;
+                }
+                loop {
+                    let mut size = [0u8; 4];
+                    if conn.read_exact(&mut size).await.is_err() {
+                        return;
+                    }
+                    let size = u32::from_be_bytes(size) as usize;
+                    if size == 0 {
+                        break;
+                    }
+                    let mut chunk = vec![0u8; size];
+                    if conn.read_exact(&mut chunk).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = conn.write_all(b"stream: Win.Test.EICAR_HDB-1 FOUND\0").await;
+            });
+        }
+    });
+    addr
+}
+
 /// Files under a directory, at their keys, as the server's local storage keeps them.
 struct Dir(PathBuf);
 
@@ -190,6 +238,19 @@ async fn scenario() {
     up::cancel(&k, &objects, &admin, gone).await.expect("cancelling again changes nothing");
     up::cancel(&k, &objects, &admin, upload).await.expect("a completed upload: nothing to cancel");
     assert!(std::fs::read(root.join(format!("tenants/{}/{upload}", tenants[0]))).unwrap() == big, "and its file stays");
+
+    // ── a_completed_upload_the_scanner_refuses_leaves_no_bytes (S7 review L1) ──
+    let was = (*k.live()).clone();
+    k.set_live(KernelSettings { clamd: Some(finds_everything().await), ..was.clone() });
+    let bad = up::start(&k, &objects, &admin, 3 * PART_BYTES, NewUpload { size: 1000, ..new(true) }).await.unwrap();
+    let bad: uuid::Uuid = bad["upload_id"].as_str().unwrap().parse().unwrap();
+    up::append(&k, &objects, &admin, bad, 0, part(0, 1000)).await.unwrap();
+    let refused = up::complete(&k, &objects, &admin, bad).await;
+    k.set_live(was);
+    assert!(matches!(refused, Err(Error::Refused { code: "malware_found", .. })), "{refused:?}");
+    assert!(!root.join(format!("tenants/{}/{bad}", tenants[0])).exists(), "its joined bytes are deleted");
+    assert!(parts_left(&root.join(format!("uploads/{}/{bad}.parts", tenants[0]))), "and its parts");
+    assert!(matches!(up::status(&k, &admin, bad).await, Err(Error::NotFound(_))), "and the upload is forgotten");
 
     // ───────────── who ties an upload to a record ─────────────
     // Only whoever may change the record: a member or an outside person who may only read it may not.
