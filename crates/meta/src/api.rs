@@ -123,6 +123,13 @@ pub struct OutsideCalls {
 /// The gate codes a refusal's own words may replace (docs/logic/capabilities.md, "Refusals").
 pub const REFUSAL_CODES: &[&str] = &["schema_invalid", "forbidden", "capability_unavailable", "input_changed", "not_found", "conflict", "invalid"];
 
+/// Whether A3 classes action `a` on `e` `decides` (A11 2.3.1 rule 1, API-1b): its contract's `agent.decides`, or its
+/// entity's `agent` block deciding on every operation.
+pub fn decides(e: &EntityDef, a: &ActionDef) -> bool {
+    a.contract.as_ref().and_then(|c| c.agent.as_ref()).and_then(|g| g.decides) == Some(true)
+        || e.agent.as_ref().and_then(|b| b.decides.as_ref()) == Some(&crate::agents::Decides::All(true))
+}
+
 /// What an operation's `audience` is: its contract's, or staff.
 pub fn audience_of(a: &ActionDef) -> Audience {
     a.contract.as_ref().map(|c| c.audience).unwrap_or_default()
@@ -139,9 +146,10 @@ pub(crate) struct Loaded<'a> {
 }
 
 impl Loaded<'_> {
-    /// A package holding an `internal` entity: staff only, whatever it declares (2.9 R3; its money part is API-1b's).
+    /// A package holding an `internal` entity, or one whose manifest declares `money_tables` (A2-A3 AG-4): staff only,
+    /// whatever it declares (2.9 R3; the money part is API-1b's).
     fn floor_package(&self, package: &str) -> bool {
-        self.packages.get(package).is_some_and(|p| p.entities.iter().any(|e| e.internal))
+        self.packages.get(package).is_some_and(|p| p.entities.iter().any(|e| e.internal) || !p.manifest.money_tables.is_empty())
     }
 
     /// An entity no caller outside the workspace reaches (A11 2.3.1 rule 1).
@@ -192,7 +200,7 @@ pub(crate) fn check_package(all: &Loaded, name: &str, p: &Package) -> Result<(),
     for e in &p.entities {
         if let Some(api) = &e.api {
             if all.floor(e) {
-                return Err(format!("{}: an entity of a package with internal entities, a ledger or a line is for staff only: no api", e.name));
+                return Err(format!("{}: an entity of a package with internal entities or money tables, a ledger or a line is for staff only: no api", e.name));
             }
             entity_api(all, e, api).map_err(|m| format!("{}: api: {m}", e.name))?;
         }
@@ -203,7 +211,15 @@ pub(crate) fn check_package(all: &Loaded, name: &str, p: &Package) -> Result<(),
     for (e, a, overlay) in actions {
         if audience_of(a) != Audience::Staff && (all.floor(e) || all.floor_package(name)) {
             return Err(format!(
-                "{}action {} on {}: an operation of a package with internal entities, or on a ledger or a line, faces staff only",
+                "{}action {} on {}: an operation of a package with internal entities or money tables, or on a ledger or a line, faces staff only",
+                if overlay { format!("overlay on {}: ", e.name) } else { String::new() },
+                a.name,
+                e.name
+            ));
+        }
+        if audience_of(a) != Audience::Staff && decides(e, a) {
+            return Err(format!(
+                "{}action {} on {}: an operation that decides (its agent block) faces staff only",
                 if overlay { format!("overlay on {}: ", e.name) } else { String::new() },
                 a.name,
                 e.name
@@ -471,6 +487,9 @@ fn outside_calls(all: &Loaded, package: &str, e: &EntityDef, o: &OutsideCalls) -
     for op in &o.operations {
         if !(op == "create" || op == "read" || e.actions.iter().any(|a| &a.name == op)) {
             return Err(format!("operation {op} is create, read or an action of {} its package declares", e.name));
+        }
+        if e.actions.iter().any(|a| &a.name == op && decides(e, a)) {
+            return Err(format!("operation {op} decides: never called for outside"));
         }
     }
     Ok(())
