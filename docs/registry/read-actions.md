@@ -192,6 +192,7 @@ commit removes the action from this list or names its test.
 | lms | `LmsQuizAttempt.save_answers` | ? |  |  | — |
 | lms | `LmsQuizAttempt.submit_answers` | ? |  |  | — |
 | metrics | `Metric.snapshot` | ? |  |  | — |
+| ops | `Device.propose_command` | C | the device stays as it is: a proposed command is made under the presser's own rights (`ops::mcp::propose`) | the site's dispatch right (`site::may(DISPATCH)`) and the device's site | `ops_propose_needs_the_grant_and_the_class` |
 | projects | `Project.create_from_template` | ? |  |  | — |
 | projects | `Project.make_sales_invoice` | ? |  |  | — |
 | projects | `Task.make_milestone_invoice` | ? |  |  | — |
