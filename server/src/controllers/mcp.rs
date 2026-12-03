@@ -54,7 +54,13 @@ async fn post(State(app): State<AppContext>, mut parts: Parts, body: Bytes) -> R
     // The App Manager's tools (administrators only) beside the platform's.
     let tools = crate::appmgr_mcp::AppTools(st.apps.clone());
     let search = crate::search::SearchTool(st.kernel.clone());
-    let reply = ferrum_mcp::serve(&st.kernel, &ctx, headers, &body, &[&tools, &search]).await;
+    let now = st.live_settings.now();
+    let files = crate::files_mcp::FileTools {
+        objects: st.objects.clone(),
+        max_upload_bytes: now.settings.direct_upload_max_bytes,
+        link_seconds: now.settings.files_direct_link_seconds,
+    };
+    let reply = ferrum_mcp::serve(&st.kernel, &ctx, headers, &body, &[&tools, &search, &files]).await;
     let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     match reply.body {
         Some(v) => (status, axum::Json(v)).into_response(),
