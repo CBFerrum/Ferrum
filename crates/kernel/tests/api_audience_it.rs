@@ -54,6 +54,19 @@ const SHOP: &str = r#"
   title_field: title
   fields:
     - {name: title, type: data}
+- name: Shipment
+  label: Shipment
+  kind: document
+  submittable: true
+  title_field: title
+  fields:
+    - {name: title, type: data}
+    - {name: total, type: int}
+    - {name: note, type: data}
+    - {name: email, type: data}
+    - {name: caller, type: link, to: User, identity: {verified: true, address: email}}
+  api:
+    read: {audience: customer, fields: [title, number, workflow_state, docstatus, created_at]}
 "#;
 
 const SHOP_MANIFEST: &str = r#"package: shop
@@ -67,6 +80,7 @@ roles:
       - {entity: Parcel, read: true, write: true, create: true, submit: true, if_owner: true}
       - {entity: Incident, read: true, if_owner: true, actions: [confirm_resolution, escalate, ack]}
       - {entity: Memo, read: true}
+      - {entity: Shipment, read: true, if_owner: true}
       - {entity: Note, read: true, write: true, create: true, if_owner: true}
 approvals:
   - entity: Incident
@@ -420,5 +434,24 @@ fn the_builders_own_entities_keep_their_portal() {
         let read = w.k.get(&me, "Note", id_of(&note), false).await.unwrap();
         assert_eq!(read["body"], "kept", "every field its rule shows");
         w.k.update(&me, "Note", id_of(&note), obj(json!({"body": "changed"})), None).await.expect("written as BD-02 allows");
+    });
+}
+
+/// Review N5: a record's number, workflow state, docstatus and creation time reach an outside reader where its `api`
+/// block declares them (meta `SHOWN_KEYS`), and stay hidden where it does not.
+#[test]
+fn an_api_block_shows_the_records_own_keys_it_declares() {
+    run(async {
+        // Guard: the `api` block may name them (meta `SHOWN_KEYS` in `entity_api`); else the catalog does not load.
+        let w = World::new().await;
+        let ann = w.portal("ann@x.test").await;
+        let me = w.held(ann, Held::Screen).await.unwrap();
+        let shipment = w.named("Shipment", "Ann's shipment", ann).await;
+        let read = w.k.get(&me, "Shipment", shipment, false).await.unwrap();
+        assert!(["number", "docstatus", "created_at"].iter().all(|k| read.contains_key(*k)), "declared own keys hidden: {read:?}");
+        assert!(["created_by", "updated_by", "amended_from"].iter().all(|k| !read.contains_key(*k)), "{read:?}");
+        let parcel = w.named("Parcel", "Ann's parcel", ann).await;
+        let read = w.k.get(&me, "Parcel", parcel, false).await.unwrap();
+        assert!(["number", "docstatus", "created_at", "workflow_state"].iter().all(|k| !read.contains_key(*k)), "undeclared own keys shown: {read:?}");
     });
 }

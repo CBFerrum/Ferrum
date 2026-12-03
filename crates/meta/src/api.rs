@@ -588,6 +588,10 @@ fn closed(v: &Value, at: &str) -> Result<(), String> {
     }
 }
 
+/// The record's own keys an `api` block may show (review N5): its number (name), workflow state, docstatus and when it
+/// was made. Who made or changed it, and from what, stay staff's.
+pub const SHOWN_KEYS: &[&str] = &["number", "workflow_state", "docstatus", "created_at"];
+
 fn entity_api(all: &Loaded, e: &EntityDef, api: &EntityApi) -> Result<(), String> {
     let personal = all.personal(e);
     let shown = |what: &str, audience: Audience, fields: &[String], columns: &BTreeMap<String, Vec<String>>, cache: Option<u16>| -> Result<(), String> {
@@ -601,6 +605,10 @@ fn entity_api(all: &Loaded, e: &EntityDef, api: &EntityApi) -> Result<(), String
             return Err(format!("{what}: {} holds declared personal data: not for anyone", e.name));
         }
         for name in fields {
+            // A record's own keys an outside reader may be shown when declared (review N5).
+            if SHOWN_KEYS.contains(&name.as_str()) {
+                continue;
+            }
             let f = e.fields.iter().find(|f| &f.name == name).ok_or_else(|| format!("{what}: {name} is not a field of {}", e.name))?;
             if f.ftype == FieldType::Secret || f.perm_group.is_some() || f.no_export {
                 return Err(format!("{what}: field {name} is a secret, in a field group or not exported"));
