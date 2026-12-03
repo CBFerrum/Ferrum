@@ -76,8 +76,9 @@ pub const ITEMS: &str = r#"
     - {name: qty, label: Qty, type: int}
     - {name: email, label: Email, type: data}
     - {name: shopper, label: Shopper, type: link, to: User, identity: {verified: true, address: email}}
+    - {name: lines, label: Lines, type: table, of: CartLine}
   api:
-    read: {audience: customer, fields: [note, qty]}
+    read: {audience: customer, fields: [note, qty, lines], columns: {lines: [item, qty]}}
     list: {audience: customer, fields: [note, qty], sort: ["note asc"], limit: 50, search: true}
   actions:
     - name: start
@@ -107,6 +108,13 @@ pub const ITEMS: &str = r#"
       read_only: true
       permission: read
       contract: {effect: query, completion: What the cart holds, audience: anyone, returns: {type: object, additionalProperties: false, properties: {qty: {type: integer}, note: {type: string}}}}
+- name: CartLine
+  label: Cart Line
+  kind: child
+  fields:
+    - {name: item, label: Item, type: data}
+    - {name: qty, label: Qty, type: int}
+    - {name: cost, label: Cost, type: int}
 "#;
 
 /// `other`'s entity: a floor entity (internal, so `other` is a floor package) no outside caller reaches whatever is

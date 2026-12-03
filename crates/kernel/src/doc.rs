@@ -174,6 +174,7 @@ impl Kernel {
         if ctx.outside && !ctx.is_system && crate::api::app_entity(self, ent) && !crate::api::portal_undeclared(ctx, &ent.def.name, "read") {
             let shown = ferrum_meta::api::outside_fields(&ent.def).unwrap_or_default();
             doc.retain(|k, _| shown.contains(k) || SYSTEM_KEYS.contains(&k.as_str()));
+            crate::api::cut_columns(&ent.def, &mut doc);
         }
         if ctx.perms.admin {
             return doc;

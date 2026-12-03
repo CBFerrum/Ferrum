@@ -842,15 +842,19 @@ pub(crate) fn shape_receipt(ctx: &Ctx, cap: &ferrum_logic::capability::Capabilit
         return result;
     }
     let api = cap.entity.as_deref().and_then(|e| ctx.schema.entity(e)).and_then(|e| e.def.api.clone());
+    let def = cap.entity.as_deref().and_then(|e| ctx.schema.entity(e)).map(|e| e.def.clone());
     let keep = |row: &Value, fields: &[String], also: &[&str]| -> Value {
-        Value::Object(
-            row.as_object()
-                .into_iter()
-                .flatten()
-                .filter(|(k, _)| fields.contains(k) || also.contains(&k.as_str()))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-        )
+        let mut kept: serde_json::Map<String, Value> = row
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| fields.contains(k) || also.contains(&k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if let Some(d) = &def {
+            cut_columns(d, &mut kept);
+        }
+        Value::Object(kept)
     };
     match &cap.operation {
         Operation::Read => api.and_then(|a| a.read).map_or(Value::Null, |r| keep(&result, &r.fields, &["id", "version"])),
@@ -860,6 +864,23 @@ pub(crate) fn shape_receipt(ctx: &Ctx, cap: &ferrum_logic::capability::Capabilit
         },
         Operation::Action(_) => shape(&cap.output, &result),
         _ => Value::Null,
+    }
+}
+
+/// A table field's lines as an outside caller reads them (review H2): each line keeps `id` and the columns the entity's
+/// `api` blocks declare for that table, nothing when they declare none.
+pub(crate) fn cut_columns(def: &ferrum_meta::EntityDef, doc: &mut serde_json::Map<String, serde_json::Value>) {
+    let api = def.api.as_ref();
+    for f in def.fields.iter().filter(|f| f.ftype == ferrum_meta::FieldType::Table) {
+        let Some(serde_json::Value::Array(rows)) = doc.get_mut(&f.name) else { continue };
+        let shown: BTreeSet<&String> = api
+            .into_iter()
+            .flat_map(|a| a.read.iter().flat_map(|r| r.columns.get(&f.name)).chain(a.list.iter().flat_map(|l| l.columns.get(&f.name))))
+            .flatten()
+            .collect();
+        for row in rows.iter_mut().filter_map(serde_json::Value::as_object_mut) {
+            row.retain(|k, _| k == "id" || shown.contains(k));
+        }
     }
 }
 

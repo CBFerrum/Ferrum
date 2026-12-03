@@ -442,3 +442,34 @@ fn a_new_address_signs_up_by_code_through_the_door() {
         assert_eq!((status, me["email"].as_str()), (StatusCode::OK, Some("new@acme.test")), "{me}");
     });
 }
+
+/// Review H2: a customer reads only the declared columns of every line of a table field, by every read path.
+#[test]
+#[serial]
+fn a_customer_reads_only_the_declared_columns_of_a_tables_lines() {
+    run(|| async {
+        let w = World::new().await;
+        let pk = hosted(&w).await;
+        let ann = w.portal_person("ann@acme.test").await;
+        let (token, _) = w.customer(&pk, ann).await;
+        let auth = format!("Bearer {token}");
+        let (status, r) =
+            w.invoke(&pk, "shop.cart.start", json!({"params": {"note": "lines"}}), &[("authorization", &auth), ("idempotency-key", "ann-lines-1")]).await;
+        assert_eq!(status, StatusCode::OK, "{r}");
+        let cart: uuid::Uuid = r["result"]["cart"].as_str().unwrap().parse().unwrap();
+        let lines = json!({"lines": [{"item": "Mug", "qty": 2, "cost": 3}]});
+        w.k.update(&w.admin, "Cart", cart, lines.as_object().cloned().unwrap(), None).await.expect("staff add a line");
+        let only_declared = |rows: &serde_json::Value| {
+            let rows = rows.as_array().expect("lines");
+            !rows.is_empty() && rows.iter().all(|l| l.as_object().unwrap().keys().all(|k| ["id", "item", "qty"].contains(&k.as_str())))
+        };
+        // Through the door.
+        let (status, r) = w.invoke(&pk, "shop.cart.read", json!({"id": cart}), &[("authorization", &auth)]).await;
+        assert_eq!(status, StatusCode::OK, "{r}");
+        assert!(only_declared(&r["result"]["lines"]), "the door's read: {r}");
+        // Guard: `cut_columns` in `mask`'s outside branch: the customer's every other read.
+        let me = w.k.customer_ctx(w.tenant, ann, None, "it".into(), None).await.unwrap();
+        let doc = w.k.get(&me, "Cart", cart, false).await.expect("their own cart");
+        assert!(only_declared(&doc["lines"]), "a read as the customer keeps only the declared columns: {doc:?}");
+    });
+}
