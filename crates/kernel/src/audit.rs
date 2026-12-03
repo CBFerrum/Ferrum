@@ -21,8 +21,25 @@ fn event_hash(prev: Option<&[u8]>, body: &Value) -> Vec<u8> {
     h.finalize().to_vec()
 }
 
-fn body(tenant: Uuid, at: &str, actor: Option<Uuid>, entity: &str, record: Uuid, action: &str, version: Option<i32>, diff: &Value) -> Value {
-    json!({"tenant": tenant, "at": at, "actor": actor, "entity": entity, "record": record, "action": action, "version": version, "diff": diff})
+/// What a line's hash covers: the agent whose request it was too, when it was one (A2-A3 AG-6), so a line written
+/// without an agent hashes as lines always have.
+#[allow(clippy::too_many_arguments)]
+fn body(
+    tenant: Uuid,
+    at: &str,
+    actor: Option<Uuid>,
+    agent: Option<Uuid>,
+    entity: &str,
+    record: Uuid,
+    action: &str,
+    version: Option<i32>,
+    diff: &Value,
+) -> Value {
+    let mut b = json!({"tenant": tenant, "at": at, "actor": actor, "entity": entity, "record": record, "action": action, "version": version, "diff": diff});
+    if let Some(agent) = agent {
+        b["agent"] = json!(agent);
+    }
+    b
 }
 
 /// Field-level diff: `{field: [old, new]}`; child tables report added/removed/changed row ids.
@@ -133,10 +150,12 @@ async fn insert(
             .fetch_optional(&mut **tx)
             .await?;
     let at = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true);
-    let hash = event_hash(prev.as_deref(), &body(tenant, &at, actor, entity, record_id, action, version, &diff));
+    // The agent whose request this is, whatever context the code writing the line acts as (A2-A3 2.4).
+    let agent = crate::db::Trace::agent();
+    let hash = event_hash(prev.as_deref(), &body(tenant, &at, actor, agent, entity, record_id, action, version, &diff));
     let id: i64 = sqlx::query_scalar(
-        "insert into audit_event (tenant_id, at, actor, entity, record_id, action, version, diff, request_id, prev_hash, hash, category) \
-         values ($1, $2::timestamptz, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) returning id",
+        "insert into audit_event (tenant_id, at, actor, entity, record_id, action, version, diff, request_id, prev_hash, hash, category, agent_id) \
+         values ($1, $2::timestamptz, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) returning id",
     )
     .bind(tenant)
     .bind(&at)
@@ -150,6 +169,7 @@ async fn insert(
     .bind(prev)
     .bind(&hash)
     .bind(category)
+    .bind(agent)
     .fetch_one(&mut **tx)
     .await?;
     // A workspace's own sink: its webhooks subscribed to its audit events (`audit.sign_in`, `audit.administration`,
@@ -234,6 +254,7 @@ impl crate::Kernel {
 struct Row {
     at: String,
     actor: Option<Uuid>,
+    agent_id: Option<Uuid>,
     action: String,
     version: Option<i32>,
     diff: Option<Value>,
@@ -246,7 +267,7 @@ struct Row {
 /// Recomputes a record's chain. Returns the index of the first broken event, if any.
 pub async fn verify_record(tx: &mut Tx, tenant: Uuid, entity: &str, record_id: Uuid) -> Result<Option<usize>> {
     let rows: Vec<Row> = sqlx::query_as(
-        "select to_char(at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') as at, actor, action, version, diff, prev_hash, hash, redacted \
+        "select to_char(at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') as at, actor, agent_id, action, version, diff, prev_hash, hash, redacted \
          from audit_event where tenant_id = $1 and entity = $2 and record_id = $3 order by id",
     )
     .bind(tenant)
@@ -256,8 +277,10 @@ pub async fn verify_record(tx: &mut Tx, tenant: Uuid, entity: &str, record_id: U
     .await?;
     let mut prev: Option<Vec<u8>> = None;
     for (i, r) in rows.iter().enumerate() {
-        let expected =
-            event_hash(prev.as_deref(), &body(tenant, &r.at, r.actor, entity, record_id, &r.action, r.version, r.diff.as_ref().unwrap_or(&Value::Null)));
+        let expected = event_hash(
+            prev.as_deref(),
+            &body(tenant, &r.at, r.actor, r.agent_id, entity, record_id, &r.action, r.version, r.diff.as_ref().unwrap_or(&Value::Null)),
+        );
         if r.prev_hash != prev || (r.redacted.is_none() && r.hash != expected) {
             return Ok(Some(i));
         }
@@ -374,6 +397,17 @@ mod tests {
         assert_eq!(d["a"], json!([1, 2]));
         assert!(d.get("b").is_none());
         assert_eq!(d["items"], json!({"added": ["r3"], "removed": ["r2"], "changed": ["r1"]}));
+    }
+
+    #[test]
+    fn lines_without_agent_hash_as_before() {
+        let (t, r) = (Uuid::nil(), Uuid::now_v7());
+        let before = json!({"tenant": t, "at": "x", "actor": null, "entity": "Quote", "record": r, "action": "create", "version": 1, "diff": {}});
+        assert_eq!(body(t, "x", None, None, "Quote", r, "create", Some(1), &json!({})), before, "no agent: the body as it always was");
+        let agent = Uuid::now_v7();
+        let theirs = body(t, "x", None, Some(agent), "Quote", r, "create", Some(1), &json!({}));
+        assert_eq!(theirs["agent"], json!(agent));
+        assert_ne!(event_hash(None, &theirs), event_hash(None, &before), "an agent's line hashes its agent");
     }
 
     #[test]

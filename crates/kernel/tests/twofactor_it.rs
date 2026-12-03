@@ -197,7 +197,7 @@ async fn two_factor_sign_in() {
     assert_eq!((session.user, scope.as_deref()), (pat_id, Some("dav")));
     assert!(matches!(k.create_api_key(&pat, pat_id, "Odd", None, Some("mail")).await, Err(Error::Validation(_))));
     assert!(matches!(k.create_api_key(&pat, admin.user, "Theirs", None, Some("dav")).await, Err(Error::Forbidden(_))), "keys are for oneself");
-    k.revoke_api_key(&pat, dav_id).await.unwrap();
+    k.revoke_api_key(&ferrum_testkit::at_screen(&k, &pat).await, dav_id).await.unwrap();
     assert!(matches!(k.verify_api_key(&dav).await, Err(Error::Unauthorized(_))));
     // A records key names the entities it reaches and what it may do there, and is kept in order;
     // in use, its owner's rights are narrowed to that, never to an administrator's.

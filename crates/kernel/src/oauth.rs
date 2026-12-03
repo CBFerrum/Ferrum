@@ -174,6 +174,8 @@ impl Kernel {
     /// The signed-in user approved app page `client_id` (`app:{app}:{workspace}`): a one-time code for the token
     /// endpoint. Any other client is an AI assistant's, which connects as an agent ([`Kernel::oauth_issue_code_for`]).
     pub async fn oauth_issue_code(&self, ctx: &Ctx, client_id: &str, redirect_uri: &str, challenge: &str, method: &str) -> Result<String> {
+        // A person at their screen alone mints a credential (A2-A3 §2.9.2): no key, token, app or agent.
+        ctx.person_only("approving an app's page")?;
         if !client_id.starts_with("app:") {
             return Err(Error::invalid("an AI assistant connects through the consent page, as an agent"));
         }
