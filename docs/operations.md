@@ -1863,6 +1863,38 @@ for at most its few minutes); `Kernel::keep_file_from` takes an app's word that 
 and its scan and its copy read the path separately; an app's own kind of file can be held back but only released, not
 deleted, by an administrator (its app deletes it).
 
+## File helpers (untrusted parsers)
+
+An app may parse files people send (a PDF's text, an Office file's text, a picture's details) in a **helper**: the
+server's own program started again as `<program> __helper <name>`. A parser bug in such a file is code run on the
+server, so the platform runs helpers **only inside a sandbox the operator gives it**, and refuses every helper call
+without one ("file helpers are not configured on this installation"). Apps then do without: no preview, no extracted
+text, the file itself still stored and scanned.
+
+The sandbox is the first line of `/run/ferrum/helper-sandbox` (a mounted file, never a setting in the database:
+whoever writes it runs a program; the server refuses to start when it can be written by anyone but its owner). It is
+split on spaces, with no quoting; `{dir}` stands for the helper's private working directory and `{program}` for the
+server's program; the helper's command is appended. The server reads it at start.
+
+| The platform enforces by itself | Only the sandbox can enforce |
+|---|---|
+| A fixed command (no name, type or field of a request reaches it); an empty environment; stdin, stdout and stderr only | That the helper does not read the server's files, the vault's key files or `/proc/<server>/environ` (it runs as the server's user) |
+| A private, empty working directory (mode 0700) removed with all it holds afterwards | No network |
+| Its own process group, killed whole at the wall time, at the output cap and when it ends | A process that leaves the group (`setsid`) or outlives it: use a PID namespace and die-with-parent |
+| CPU time, open files (16), no core dumps, a file size of 0 (a file cannot grow; it can still be truncated, renamed or deleted where the user may); memory on Linux only (macOS ignores it); no-new-privileges on Linux | Which system calls it may make (seccomp, Landlock) |
+| `FERRUM_HELPERS` (default 2) at once per replica; its output capped by the caller | |
+
+Example, Linux with bubblewrap (unprivileged user namespaces; the helper runs under no-new-privileges, so a setuid
+`bwrap` will not start):
+
+```
+bwrap --unshare-all --die-with-parent --new-session --clearenv --ro-bind /usr /usr --ro-bind-try /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind {program} {program} --bind {dir} {dir} --chdir {dir} --dev /dev --proc /proc
+```
+
+nsjail works the same way (`nsjail --config /etc/ferrum/helper.cfg --`). On macOS, for development only:
+`sandbox-exec -f /etc/ferrum/helper.sb` with a profile that denies the network and file reads outside `{program}` and
+the system libraries. Check the sandbox with a file the app parses before relying on it: the platform does not test it.
+
 ## Checking a deployment
 
 **Before the first start**, `deploy/preflight.sh` looks at the host and `deploy/.env`: Docker, secrets

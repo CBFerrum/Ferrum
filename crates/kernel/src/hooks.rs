@@ -269,7 +269,7 @@ pub struct HookRegistry {
     app: Option<String>,
     /// Kinds of file apps keep for their own work ([`HookRegistry::file_kind`]): the app that declared each.
     file_kinds: HashMap<String, String>,
-    /// Parsers run in a confined process of their own ([`HookRegistry::add_helper`], crate::helper), by name.
+    /// Parsers run in a process of their own inside the operator's sandbox ([`HookRegistry::add_helper`], crate::helper), by name.
     helpers: HashMap<String, crate::helper::HelperFn>,
     /// The programs beside the server whose files their owners render ([`HookRegistry::add_companion`]), by name:
     /// their owner (an app's id, or `platform`) and what renders them.
@@ -480,7 +480,7 @@ impl HookRegistry {
     }
 
     /// Declares a helper of the app registering (`<app id>.<what>`): a function that reads untrusted bytes (a PDF, an
-    /// Office file, a picture) and is only ever run in a confined process of its own ([`crate::Kernel::run_helper`]).
+    /// Office file, a picture) and is only ever run in a process of its own inside the operator's sandbox ([`crate::Kernel::run_helper`]).
     /// Once per name, inside the app's registration: otherwise the server does not start.
     pub fn add_helper(&mut self, name: &str, run: crate::helper::HelperFn) {
         let Some(app) = self.app.clone() else {

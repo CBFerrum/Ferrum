@@ -42,7 +42,7 @@ const THREAD_STACK: usize = 16 << 20;
 /// The `ferrum` command: this server ([`app::start`]) and Loco's commands, its tasks among them. A binary built elsewhere
 /// calls [`extensions::extend`] first.
 pub fn run() -> loco_rs::Result<()> {
-    // A confined helper's process (ferrum_kernel::helper): the apps registered as boot registers them, no database, no
+    // A file helper's process (ferrum_kernel::helper, inside the operator's sandbox): the apps registered as boot registers them, no database, no
     // runtime, then the helper alone runs and the process ends.
     let args: Vec<String> = std::env::args().collect();
     if let Some(name) = ferrum_kernel::helper::asked(&args) {

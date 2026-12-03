@@ -1,10 +1,13 @@
-//! Confined helpers (S7-P2): a parser of untrusted bytes (a PDF, an Office file, a picture) runs in a process of its own,
-//! started from the server's own program (`<program> __helper <name>`), with no environment, limits on memory, CPU time,
-//! files it may open or write, and wall time, at most [`RUNNING`] at once per replica. What it answers is its output;
-//! what kills it, or a limit it passes, is an invalid file, never a crash of the server.
+//! File helpers (S7-P2): a parser of untrusted bytes (a PDF, an Office file, a picture) runs in a process of its own,
+//! started from the server's own program (`<program> __helper <name>`) inside the operator's sandbox command
+//! ([`SANDBOX_FILE`]). Without one, every helper is refused: the platform does not sandbox by itself.
 //!
-//! ponytail: rlimits and no-new-privs, no seccomp filter or network namespace; add a seccomp filter if a parser is ever
-//! found reaching the network. macOS keeps no memory limit (it ignores `RLIMIT_AS`).
+//! What the platform itself enforces: a fixed argv, an empty environment, stdin/stdout/stderr only, a private empty
+//! working directory removed afterwards, its own process group killed whole at the wall time or the output cap,
+//! limits on CPU time, file size (0), open files and core dumps, memory on Linux, no-new-privs on Linux, and at most
+//! `FERRUM_HELPERS` at once per replica. What it does not: the helper runs as the server's user, with the network, and can
+//! read whatever that user can (the server's files, `/proc/<server>/environ`). Only the sandbox closes those.
+//! A limit passed, a crash or a refusal is an invalid file, never a crash of the server.
 
 use crate::error::{Error, Result};
 use crate::{HookRegistry, Kernel};
@@ -25,6 +28,33 @@ pub struct Limits {
     pub cpu_secs: u64,
     pub wall_secs: u64,
     pub max_output: usize,
+}
+
+/// Where the server reads the operator's sandbox command at start ([`sandbox_from`]).
+pub const SANDBOX_FILE: &str = "/run/ferrum/helper-sandbox";
+/// What a helper call answers (`Unavailable`) where no sandbox is configured.
+pub const NOT_CONFIGURED: &str = "file helpers are not configured on this installation";
+
+/// The sandbox command in the file at `path`: its first line that is neither empty nor a `#` comment, split on spaces
+/// (no quoting: a profile with spaces goes in a file of its own). `{dir}` stands for the helper's private working
+/// directory and `{program}` for the server's program; the helper's own command is appended. None when there is no
+/// file; refused when the file can be written by anyone but its owner (whoever writes it runs a program).
+pub fn sandbox_from(path: &str) -> std::result::Result<Option<Vec<String>>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{path}: {e}")),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?.permissions().mode();
+        if mode & 0o022 != 0 {
+            return Err(format!("{path} may be written by others than its owner (mode {:o}): file helpers would run what they write", mode & 0o777));
+        }
+    }
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#'));
+    Ok(line.map(|l| l.split_whitespace().map(str::to_string).collect()))
 }
 
 /// The first argument a helper's process is started with; the second is the helper's name.
@@ -74,19 +104,34 @@ pub fn serve(hooks: &HookRegistry, name: &str) -> ! {
 }
 
 impl Kernel {
-    /// Runs helper `name` (declared with [`HookRegistry::add_helper`]) on `input` in a confined process within `limits`:
-    /// its output; `Invalid` when the input cannot be read, the helper crashed, or it passed a limit. Never inside a
-    /// transaction (it may take seconds).
+    /// Runs helper `name` (declared with [`HookRegistry::add_helper`]) on `input` inside the operator's sandbox, within
+    /// `limits`: its output; `Invalid` when the input cannot be read, the helper crashed, or it passed a limit;
+    /// `Unavailable` ([`NOT_CONFIGURED`]) where no sandbox is configured, which a caller treats as "no preview, no text".
+    /// Never inside a transaction (it may take seconds).
     pub async fn run_helper(&self, name: &str, args: &Value, input: &[u8], limits: Limits) -> Result<Vec<u8>> {
         if self.hooks.helper(name).is_none() {
             return Err(Error::invalid(format!("there is no helper {name}")));
         }
+        let sandbox = self.settings.helper_sandbox.clone().unwrap_or_default();
+        if sandbox.is_empty() {
+            return Err(Error::Unavailable(NOT_CONFIGURED.into()));
+        }
         let _slot = running().acquire().await.map_err(Error::internal)?;
         let program = std::env::current_exe().map_err(Error::internal)?;
-        let mut cmd = tokio::process::Command::new(program);
-        cmd.arg(HELPER_ARG).arg(name).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        let dir = WorkDir::new()?;
+        let words: Vec<String> = sandbox
+            .iter()
+            .map(|w| w.replace("{dir}", &dir.0.to_string_lossy()).replace("{program}", &program.to_string_lossy()))
+            .chain([program.to_string_lossy().into_owned(), HELPER_ARG.into(), name.into()])
+            .collect();
+        let mut cmd = tokio::process::Command::new(&words[0]);
+        cmd.args(&words[1..]).env_clear().current_dir(&dir.0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
         confine(&mut cmd, limits);
         let mut child = cmd.spawn().map_err(|e| Error::Unavailable(format!("a helper could not start: {e}")))?;
+        // Its own group, led by the child: killed whole while the child is not yet reaped, so the id is still its.
+        let group = child.id();
         let mut stdin = child.stdin.take().ok_or_else(|| Error::internal("a helper's stdin"))?;
         let mut stdout = child.stdout.take().ok_or_else(|| Error::internal("a helper's stdout"))?;
         let mut stderr = child.stderr.take().ok_or_else(|| Error::internal("a helper's stderr"))?;
@@ -103,11 +148,12 @@ impl Kernel {
             let mut out = Vec::new();
             (&mut stdout).take(cap as u64 + 1).read_to_end(&mut out).await.map_err(Error::internal)?;
             if out.len() > cap {
-                // Past its cap: stopped now (`kill_on_drop`), not read further.
                 return Ok(None);
             }
             let mut said = Vec::new();
             (&mut stderr).take(MAX_STDERR).read_to_end(&mut said).await.map_err(Error::internal)?;
+            // Whatever it started is gone with it.
+            kill_group(group);
             let status = child.wait().await.map_err(Error::internal)?;
             Ok::<_, Error>(Some((out, said, status)))
         };
@@ -115,10 +161,18 @@ impl Kernel {
         feed.abort();
         let (out, said, status) = match ran {
             Ok(Ok(Some(r))) => r,
-            Ok(Ok(None)) => return Err(Error::invalid(format!("{name} gave more than {cap} bytes for this file"))),
-            Ok(Err(e)) => return Err(e),
-            // `kill_on_drop`: the child goes when this returns.
-            Err(_) => return Err(Error::invalid(format!("{name} took longer than {}s on this file", limits.wall_secs))),
+            Ok(Ok(None)) => {
+                kill_group(group);
+                return Err(Error::invalid(format!("{name} gave more than {cap} bytes for this file")));
+            }
+            Ok(Err(e)) => {
+                kill_group(group);
+                return Err(e);
+            }
+            Err(_) => {
+                kill_group(group);
+                return Err(Error::invalid(format!("{name} took longer than {}s on this file", limits.wall_secs)));
+            }
         };
         match status.code() {
             Some(0) => Ok(out),
@@ -129,6 +183,39 @@ impl Kernel {
             ))),
         }
     }
+}
+
+/// A helper's private working directory (mode 0700, empty), removed with everything in it when the run ends.
+struct WorkDir(std::path::PathBuf);
+
+impl WorkDir {
+    fn new() -> Result<WorkDir> {
+        let path = std::env::temp_dir().join(format!("ferrum-helper-{}", uuid::Uuid::now_v7()));
+        let mut make = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+        make.create(&path).map_err(|e| Error::Unavailable(format!("a helper's working directory: {e}")))?;
+        Ok(WorkDir(path))
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// SIGKILL to the helper's whole process group (`kill_on_drop` alone reaches only the direct child).
+fn kill_group(group: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = group.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1) {
+        // SAFETY: a plain syscall; the group is the child's own (process_group(0)), and the child is not yet reaped.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = group;
 }
 
 #[cfg(unix)]
@@ -160,3 +247,21 @@ fn confine(cmd: &mut tokio::process::Command, limits: Limits) {
 
 #[cfg(not(unix))]
 fn confine(_: &mut tokio::process::Command, _: Limits) {}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn the_sandbox_file_is_read_only_from_its_owner() {
+        let path = std::env::temp_dir().join(format!("ferrum-sandbox-{}", uuid::Uuid::now_v7()));
+        let p = path.to_str().unwrap();
+        assert_eq!(super::sandbox_from(p), Ok(None), "no file: no sandbox");
+        std::fs::write(&path, "# the operator's\n\n  bwrap --unshare-all  --chdir {dir}\nignored\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(super::sandbox_from(p), Ok(Some(vec!["bwrap".into(), "--unshare-all".into(), "--chdir".into(), "{dir}".into()])));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(super::sandbox_from(p).is_err(), "writable by its group: whoever writes it runs a program");
+        let _ = std::fs::remove_file(&path);
+    }
+}

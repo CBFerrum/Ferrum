@@ -194,9 +194,14 @@ releases the file.
 - A parser of untrusted bytes runs as a **helper**: declared in the app's registration
   (`hooks.add_helper("<app>.<what>", f)`, `f(input, args) -> Result<Vec<u8>, String>`) and run with
   `Kernel::run_helper(name, args, input, Limits { memory_mb, cpu_secs, wall_secs, max_output })` in a process of its own
-  (the server's program, `__helper <name>`, no environment, memory, CPU, open-file and no-write limits, killed at its wall
-  time; at most `FERRUM_HELPERS`, default 2, at once per replica). A refusal, a crash or a limit passed is `Invalid`, never
-  a crash of the server. Never inside a transaction.
+  (the server's program, `__helper <name>`) inside the operator's sandbox (docs/operations.md, *File helpers*). Without
+  a sandbox every call answers `Unavailable` ("file helpers are not configured on this installation"): treat it as "no
+  preview, no text" and keep the file. The platform itself gives the helper an empty environment, stdin/stdout only, a
+  private empty working directory, its own process group killed at the wall time, CPU, open-file and file-size limits
+  (memory on Linux only), and at most `FERRUM_HELPERS` (default 2) at once per replica; it runs as the server's user
+  with the network, so isolation is the sandbox's. A refusal, a crash or a limit passed is `Invalid`, never a crash of
+  the server. Never inside a transaction. A test program that serves helpers sets `KernelSettings::helper_sandbox` to
+  a pass-through (`Some(vec!["/usr/bin/env".into()])`).
 - `Kernel::shared()` gives the kernel owned (`Arc`), for what must be `'static` (a WebDAV file system).
 - `ferrum_record_held(tenant, entity, record)` (SQL, stable): whether a legal hold is in force on a record, for an app's
   own `where` clauses (purges and pruning keep what is held).

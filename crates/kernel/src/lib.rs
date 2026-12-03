@@ -253,6 +253,9 @@ pub struct KernelSettings {
     pub domain_proof: shell::DomainProof,
     /// The DNS servers asked for a domain's record (`FERRUM_DNS_RESOLVERS`); none: the system's.
     pub dns_resolvers: Vec<std::net::SocketAddr>,
+    /// The operator's sandbox command every file helper runs inside, as words (the server reads it from
+    /// [`helper::SANDBOX_FILE`]); none: every helper is refused ([`Kernel::run_helper`]).
+    pub helper_sandbox: Option<Vec<String>>,
 }
 
 impl KernelSettings {
@@ -288,6 +291,7 @@ impl Default for KernelSettings {
             clamd: None,
             clamd_max_bytes: 25 << 20,
             pdf_url: None,
+            helper_sandbox: None,
             public_url: None,
             push_services: webpush::PUSH_SERVICES.iter().map(|s| s.to_string()).collect(),
             push_contact: None,
