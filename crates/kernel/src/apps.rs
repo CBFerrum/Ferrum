@@ -533,6 +533,13 @@ impl Kernel {
         Registry::bump_version(&mut tx, ctx.tenant).await?;
         tx.commit().await?;
         self.registry.invalidate(ctx.tenant);
+        // Its shipped Studio items go with it, but for one a workspace's own dashboard or space still shows (design S8).
+        if !keep_roles && names.iter().any(|n| catalog.package(n).is_some_and(|p| !p.manifest.studio.is_empty())) {
+            let sys = Ctx::system(ctx.tenant, self.registry.schema(ctx.tenant).await?);
+            for name in names {
+                self.sync_package_studio(&sys, name, &[]).await?;
+            }
+        }
         Ok(())
     }
 }

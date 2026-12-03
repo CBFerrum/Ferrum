@@ -202,6 +202,44 @@ A `meta` app has no code to use one (`resources: an app with no code has nothing
 (`resources.ledger.semantics: this server does not know 'teleportation', and will not ignore what may be a
 requirement`).
 
+## Dashboards a package ships (`studio:` in `package.yaml`)
+
+A package ships Studio's reports, charts, number cards, dashboards and spaces as data in its `package.yaml`, never in
+code. Each is `{entity, name, record}`: `entity` one of `Space`, `Report`, `DashboardChart`, `NumberCard`, `Dashboard`;
+`name` its label (1 to 140 characters, one package's across the whole catalog); `record` its fields as Studio's
+builder saves them. A layout's `card`, `chart`, `report` and `dashboard`, a space's blocks and a chart's `report` name
+the same package's items by label.
+
+```yaml
+studio:
+  - entity: NumberCard
+    name: Open pipeline
+    record:
+      module: crm
+      format: currency
+      target: "250000"            # exact, as text; with direction and tolerance_percent: on track, at risk, off track
+      spec: {entity: Opportunity, filters: [[status, "=", Open]], measures: [{fn: sum, field: base_amount}]}
+      sharing: roles
+      roles: [{role: Sales Manager}, {role: Sales User}]
+  - entity: Dashboard
+    name: Sales
+    record:
+      module: crm
+      refresh_interval: 300
+      layout:
+        - {x: 0, y: 0, w: 3, h: 2, type: card, card: Open pipeline}
+      sharing: roles
+      roles: [{role: Sales Manager}, {role: Sales User}]
+```
+
+Installed, each is a standard item (`is_standard`, `package`) written by the platform; every install keeps it equal to
+the manifest, and one the package no longer ships is deleted unless a workspace's own dashboard or space still shows
+it. Where Studio is not installed the items wait and arrive with it. A workspace changes who sees one (`sharing`,
+`roles`, `people`) and keeps that across releases; to change what it shows, it copies it (`studio.dashboard.duplicate`).
+Every figure is read with the viewer's own rights. The catalog refuses an unknown kind, a label two packages ship,
+`id`, `label`, `is_standard`, `package`, `people`, `created_by` or `modified_by` in `record`, a query on an entity
+outside the package's dependencies, and a reference to another package's item.
+
 ## Settings
 
 Two kinds, for two people, never confused ([07-stateless-apps.md](07-stateless-apps.md) has why):
