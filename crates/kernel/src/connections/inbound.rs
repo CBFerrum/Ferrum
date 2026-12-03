@@ -365,11 +365,14 @@ impl Inbound {
     pub(crate) fn problem(&self, apps: &[String], more: &InboundMore) -> Option<String> {
         let (header, secret) = match &self.verify {
             Verify::Signature { header, secret, timestamp_header, window_secs, parts, base, .. } => {
-                if let Some(b) = base {
-                    let timed = timestamp_header.is_some() || parts.is_some();
-                    if b.len() > 200 || b.matches("{body}").count() != 1 || (b.contains("{timestamp}") && !timed) {
-                        return Some("inbound.verify.base holds {body} once, and {timestamp} only with a timestamp".into());
-                    }
+                let timed = timestamp_header.is_some() || parts.is_some();
+                if let Some(b) = base
+                    && (b.len() > 200 || b.matches("{body}").count() != 1 || b.contains("{timestamp}") != timed)
+                {
+                    return Some("inbound.verify.base holds {body} once, and {timestamp} exactly when there is a timestamp".into());
+                }
+                if more.act.is_some() && !timed {
+                    return Some("inbound.act takes answers only signed with a timestamp (the provider signs who answered, when)".into());
                 }
                 if let Some(p) = timestamp_header.as_deref().and_then(super::header_problem) {
                     return Some(p);
@@ -418,6 +421,9 @@ impl Inbound {
         }
         if self.max_bytes.is_some_and(|b| b == 0 || b > MAX_BYTES) {
             return Some(format!("inbound.max_bytes is 1 to {MAX_BYTES}"));
+        }
+        if more.act.is_some() && !matches!(self.verify, Verify::Signature { .. }) {
+            return Some("inbound.act takes answers only signed with a timestamp (the provider signs who answered, when)".into());
         }
         if let Some(f) = &more.json_in
             && (f.is_empty() || f.len() > 64)
@@ -588,6 +594,8 @@ impl Kernel {
         {
             *slot = Value::String(format!("{DIGEST}{}", crate::action_token::digest(token)));
         }
+        // Nor any other token the answer echoes (a provider sends the message back, its buttons with it).
+        let payload = crate::action_token::masked_value(&payload);
         let delivery = inbound
             .delivery_header
             .as_deref()
@@ -765,7 +773,9 @@ impl Kernel {
         let conn = self.load_connection(tenant, &conn_id.to_string()).await?;
         let inbound = conn.desc.inbound.clone().ok_or_else(|| Error::invalid("the connection no longer takes calls"))?;
         let ctx = Ctx::system(tenant, self.registry.schema(tenant).await?);
-        let mut tx = self.db.system_tenant_tx(tenant).await?;
+        // An answer runs a person's operation: in the workspace's own transaction, where row-level security keeps every
+        // query to this workspace as it does for any request of theirs, never a system one (S14-review M1).
+        let mut tx = if conn.desc.inbound_more.act.is_some() { self.db.tenant_tx(tenant).await? } else { self.db.system_tenant_tx(tenant).await? };
         let row: Option<(Option<Value>, Option<Value>)> =
             sqlx::query_as("select payload, query from conn_inbound where tenant_id = $1 and conn_id = $2 and delivery = $3 and state = 'accepted' for update")
                 .bind(tenant)
@@ -776,7 +786,7 @@ impl Kernel {
         let Some((Some(payload), query)) = row else { return Ok(json!({"done": "already"})) };
         let query: BTreeMap<String, String> = query.and_then(|q| serde_json::from_value(q).ok()).unwrap_or_default();
         let done = match (&inbound.map, &inbound.handler, &conn.desc.inbound_more.act) {
-            (_, _, Some(act)) => self.act_inbound(&mut tx, tenant, act, &payload, &delivery).await,
+            (_, _, Some(act)) => self.act_inbound(&mut tx, &conn, act, &payload, &delivery).await,
             (Some(map), _, _) => self.apply_mapping(&ctx, &mut tx, map, &payload, &conn).await.map(|n| json!({"items": n})),
             (None, Some(app), _) if conn.desc.apps.contains(app) => match self.hooks.inbound_handler(app) {
                 Some(h) => h.handle_call(self, &mut tx, &ctx, &conn.name, &payload, &query).await.map(|()| json!({"handled": app})),
@@ -817,14 +827,20 @@ impl Kernel {
     /// token first, used once (nothing else of the call is read before it is claimed); then who answered, by their own
     /// sign-in to `act.accounts`, who must be the token's person; then its capability as them, with their rights now,
     /// through the gate under the key `chat:{token}`. Any refusal rolls `tx` back, the use with it.
-    async fn act_inbound(&self, tx: &mut Tx, tenant: Uuid, act: &Act, payload: &Value, delivery: &str) -> Result<Value> {
+    async fn act_inbound(&self, tx: &mut Tx, conn: &Loaded, act: &Act, payload: &Value, delivery: &str) -> Result<Value> {
+        let tenant = conn.tenant;
         let digest = at(payload, Some(&act.token_at))
             .and_then(|t| t.strip_prefix(DIGEST).map(str::to_string))
             .ok_or_else(|| Error::invalid("the answer carries no action token"))?;
-        let token = self.claim_action_token(tx, tenant, &digest).await?.ok_or_else(|| Error::invalid("this answer's token is expired, used or unknown"))?;
+        let token =
+            self.claim_action_token(tx, tenant, conn.id, &digest).await?.ok_or_else(|| Error::invalid("this answer's token is expired, used or unknown"))?;
         let who =
             at(payload, Some(&act.who_at)).filter(|w| !w.is_empty() && w.len() <= 200).ok_or_else(|| Error::invalid("the answer does not say who answered"))?;
-        let person: Option<Uuid> = sqlx::query_scalar(
+        // The account the token was sent to, and no other, answers it (S14-review M2).
+        if who != token.account {
+            return Err(Error::Forbidden("this answer's token was sent to another account".into()));
+        }
+        let people: Vec<Uuid> = sqlx::query_scalar(
             "select t.user_id from conn_token t join conn c on c.tenant_id = t.tenant_id and c.id = t.conn_id \
              where t.tenant_id = $1 and c.name = $2 and c.enabled and c.description -> 'auth' ->> 'owner' = 'person' \
                and t.account = $3 and t.status = 'connected' and t.user_id <> '00000000-0000-0000-0000-000000000000'::uuid",
@@ -832,16 +848,20 @@ impl Kernel {
         .bind(tenant)
         .bind(&act.accounts)
         .bind(&who)
-        .fetch_optional(&mut **tx)
+        .fetch_all(&mut **tx)
         .await?;
-        let person = person.ok_or_else(|| Error::invalid("the person who answered has not connected their account"))?;
+        // One person to an account: two who claim one are none of them.
+        let [person] = people.as_slice() else { return Err(Error::invalid("the person who answered has not connected their account")) };
+        let person = *person;
         if person != token.for_user {
             return Err(Error::Forbidden("this answer's token is another person's".into()));
         }
-        let ctx = self
-            .load_ctx(tenant, person, None, format!("chat:{delivery}"))
+        // Its request id and origin say it came as a chat answer and on which connection: what its audit line and events show.
+        let mut ctx = self
+            .load_ctx(tenant, person, None, format!("chat:{}:{delivery}", conn.name))
             .await
             .map_err(|_| Error::Forbidden("the person who answered can no longer sign in".into()))?;
+        ctx.origin = Some(format!("chat:{}", conn.name));
         let mut input = token.input;
         for (name, pointer) in &act.params {
             if !token.open_params.contains(name) || crate::action_token::is_fixed(&input, name) {

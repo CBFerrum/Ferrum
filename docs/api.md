@@ -1362,7 +1362,9 @@ page uses the same routes. Not for an agent's credential, an app's screen, a por
 `X-Ferrum-Delivery`, `X-Ferrum-Signature`). `doc` is the record **read as the owner when the delivery is sent**, with
 their row scope and field groups; a `deleted` event carries none, and `was` is never sent. The delivery's row keeps
 which record and what happened, never the record. An owner who may not read the record then: the delivery is
-`skipped`, nothing is sent. An owner who can no longer sign in: `dead`. A receiver answering `410` turns the webhook off
+`skipped`, nothing is sent. A deletion is queued only for an owner who could read the record as it was deleted (decided
+in the deleter's transaction) and goes only if they may still read its entity. An owner who can no longer sign in:
+`dead`. A receiver answering `410` turns the webhook off
 and every delivery waiting for it gives up. `/api/openapi.json` describes each topic under `webhooks`.
 
 ## Capabilities — `/api/capabilities` (S14-1)
@@ -1535,17 +1537,23 @@ provider's id of who answered, the name of a connection each person signs in to 
 person`, whose sign-ins say whose an account is), and `{input: pointer}` for what the answer gives. The job that
 processes the call takes the token's one use first; maps who answered through their own sign-in; refuses anyone but
 the token's person; then runs the token's capability as them, with their rights then, through the gate under the key
-`chat:{token}`. Any refusal (used, expired, unknown, not connected, another's, no right) marks the call `failed` with
-why and gives the use back. The token is never kept: the call is stored with its SHA-256 in its place.
+`chat:{token}`. Any refusal (used, expired, unknown, another account, another connection, not connected, no right) marks
+the call `failed` with why and gives the use back. The token is never kept: the call is stored with its SHA-256 in its place.
 
-**Action tokens** (`crates/kernel/src/action_token.rs`): `fat_` and 43 characters, made by the automation effect
-`{"type": "action_token", "capability": ID, "input": {name: CEL}, "params"?: [names], "for": CEL, "days"?: 1-30}` (or
-`Kernel::issue_action_token` in an app's transaction) → `results[i] = {token, expires_at}`. The capability is one of
-the workspace's that changes something; `input.id` names the one record; `params` are the inputs the answer may give (`values.x` in an update's input, `params.x` in an action's),
-none of them fixed; `for` is the one person (an id or address of the workspace). Used once, at most 30 days (7 unless
-said); kept as a digest, deleted once expired, masked by its shape in connections' logs and captures. Only a later
-inline `call` (its inputs) or a `message` value named `secret` may carry `results[i]`; an automation that would put it
-anywhere else (a record, a queued call's job, a call's key, a notification) is refused when it is saved.
+**Action tokens** (`crates/kernel/src/action_token.rs`): `fat_` and 43 characters, made only by the platform as it sends
+a message to one person: an automation's `call` to a connection that takes answers (`inbound.act`) with `"token":
+{"capability": ID, "input": {name: CEL}, "params"?: [names], "for": CEL, "days"?: 1-30}`. The person (`for`: an id or
+address of the workspace) must have connected their account to the connection's `accounts`; the token is bound to that
+connection and that account, and the call is given `token` and `account` (where to send it) as inputs. No other way
+makes one: not on request, not for someone else. A queued call's job keeps only what to ask for and makes the token as
+the call goes. The capability is one of the workspace's that changes something; `input.id` names the one record;
+`params` are the inputs the answer may give (`values.x` in an update's input, `params.x` in an action's), none fixed and
+none an id. Used once, at most 30 days (7 unless said); kept as a digest, deleted once expired; masked by its shape in
+connections' logs, captures and what a call gives back. An answer is taken only on the connection the token went out on,
+signed with a timestamp, from the account it was sent to, which must still be that one person's own sign-in; it runs in
+the workspace's own transaction as that person, its audit line's request id `chat:{connection}:{delivery}` and its
+events' `origin` `chat:{connection}`. What remains trusted: an administrator who holds the provider's signing secret and
+can read a member's chat can still answer as that member; that is the trust a workspace places in its chat provider.
 
 **Pulling**: `"pulls": [{"name": "orders", "operation": "list_orders", "every_minutes": 15, "items_at": "/data",
 "cursor": "token", "next_at": "/next", "cursor_input": "cursor", "max_pages": 5, "map": {…}}]` (`cursor: "time"` gives

@@ -2916,7 +2916,13 @@ impl Kernel {
 /// Queues a call (the `call` effect with `queue`): made after the transaction commits, retried while the service
 /// says "later", up to [`CALL_ATTEMPTS`].
 pub(crate) async fn queue(tx: &mut Tx, ctx: &Ctx, c: &Call) -> Result<Uuid> {
-    let mut job = NewJob::new(CALL_KIND, json!({"call": c, "user": ctx.user}));
+    queue_with(tx, ctx, c, None).await
+}
+
+/// [`queue`], with what an action token for the call is asked for (S14-2): the job keeps the request, never a token,
+/// and makes the token as the call goes.
+pub(crate) async fn queue_with(tx: &mut Tx, ctx: &Ctx, c: &Call, token: Option<&crate::action_token::TokenRequest>) -> Result<Uuid> {
+    let mut job = NewJob::new(CALL_KIND, json!({"call": c, "user": ctx.user, "token": token}));
     job.max_attempts = CALL_ATTEMPTS;
     crate::jobs::enqueue(tx, ctx.tenant, (!ctx.user.is_nil()).then_some(ctx.user), job).await
 }
@@ -2934,15 +2940,22 @@ impl JobHandler for Queued {
     }
 
     async fn run(&self, k: &Kernel, job: &Job) -> Result<Value> {
-        let c: Call = serde_json::from_value(job.payload["call"].clone()).map_err(|e| Error::invalid(e.to_string()))?;
+        let mut c: Call = serde_json::from_value(job.payload["call"].clone()).map_err(|e| Error::invalid(e.to_string()))?;
         // Within the zone of the request that queued it (crate::zones, level 2).
         let mut ctx = job.system(k).await?;
         if let Some(u) = job.payload["user"].as_str().and_then(|u| u.parse().ok()) {
             ctx.user = u;
         }
+        // An action token is made now, as the call goes (crate::action_token), committed before it is sent.
+        if let Some(t) = job.payload.get("token").filter(|t| !t.is_null()) {
+            let t: crate::action_token::TokenRequest = serde_json::from_value(t.clone()).map_err(|e| Error::invalid(e.to_string()))?;
+            let mut tx = k.db.tenant_tx(ctx.tenant).await?;
+            k.mint_into(&mut tx, &ctx, &mut c, &t).await?;
+            tx.commit().await?;
+        }
         // A "later" with the service's own Retry-After comes back when it said, capped.
         let result = k.call_waiting(&ctx, None, &c, None, &[]).await?;
-        Ok(json!({"result": result}))
+        Ok(json!({"result": crate::action_token::masked_value(&result)}))
     }
 
     fn timeout(&self) -> Duration {

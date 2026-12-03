@@ -2293,15 +2293,23 @@ reach (A2-A3 2.1). A workspace made stricter later must bind every agent an owne
 
 ## BD-TBD. Answers from chat: action tokens
 
-Decided 3 December 2026 (S14-2, `gapclose/design/S14-S15-S16.md` A2.2).
+Decided 3 December 2026 (S14-2, `gapclose/design/S14-S15-S16.md` A2.2; the independent read `gapclose/reports/S14-review.md`).
 
 * **What a token is**: one person's single-use grant to run one capability that changes something, on one record (its
-  fixed `input.id`), the answer giving only the inputs left open. Only its SHA-256 is kept; at most 30 days.
-* **Narrower than the design**: `for` is required (the design let "whoever clicks" use one, for ITSM's "Take it" in a
-  shared channel: mint one per person instead), a token is used once (no `uses`), and `$actor` inputs are not offered.
-* **It grants nothing by itself**: the answer's person is whoever signed in to the `accounts` connection with the
-  account the chat names, never what the chat claims of them; they must be the token's person; the capability runs as
-  them with their rights when it is used, through the gate. A refusal gives the use back.
-* **Kept nowhere**: the inbound call is stored with the digest in the token's place; an automation may hand
-  `results[i]` only to an inline call or a secret message value; logs and captures mask the token's shape.
+  fixed `input.id`), the answer giving only the inputs left open (never an id). Only its SHA-256 is kept; at most 30 days.
+* **Only the platform makes one, as it sends that message to that person**: the `token` of an automation's `call` to a
+  connection that takes answers, for the person `for` names, sent to their own account on the connection's `accounts`.
+  Nothing makes one on request or for another person (the design's `action_token` effect and `issue_action_token` for
+  apps are not offered). It is bound to that connection and that account.
+* **Narrower than the design**: `for` is required (ITSM's "Take it" in a shared channel mints one per person instead),
+  a token is used once (no `uses`), and `$actor` inputs are not offered.
+* **An answer is accepted only** on the connection the token went out on, signed with a timestamp, from the account it
+  was sent to, which must map to that same person on that connection (one person to an account). The capability runs as
+  them with their rights then, through the gate, in the workspace's own transaction (row-level security holds). The
+  audit line's request id says `chat:{connection}:{delivery}`; events carry `origin: chat:{connection}`. A refusal gives
+  the use back.
+* **Kept nowhere**: the inbound call is stored with the digest in the token's place and every other token-shaped text
+  masked; a queued call's job keeps the request, not the token; logs, captures and what a call gives back mask it.
+* **The residual, plainly**: an administrator who holds the provider's signing secret and can read a member's chat can
+  still answer as that member. That is the trust a workspace places in its chat provider.
 * `ferrum.approval.decide` (the design's) is not built here: nothing waiting on S14 needs it.
