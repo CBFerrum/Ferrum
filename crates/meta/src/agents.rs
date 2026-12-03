@@ -481,6 +481,22 @@ fn action_classes(a: &ActionDef) -> BTreeSet<Class> {
 
 /// A record operation's classes on `e` (§2.3's rows), its transitions' effects' and its events' consumers'.
 fn record_classes(schema: &Schema, e: &EffEntity, op: &Operation, input: &Value, consumers: &dyn Consumers, depth: u8) -> BTreeSet<Class> {
+    let Some((mut out, transitions, events)) = own_classes(e, op, input) else { return BTreeSet::new() };
+    for t in &transitions {
+        if !t.effects.is_empty() {
+            out.extend(effects_classes(schema, e, &t.effects, consumers, depth + 1));
+        }
+    }
+    for ev in events {
+        out.extend(consumers.of(schema, e.name(), ev, depth + 1));
+    }
+    out
+}
+
+/// What a record operation on `e` is by its entity alone (its block, its workflow's transitions), with the transitions it
+/// takes and the events it raises; none for an operation that is no record operation.
+#[allow(clippy::type_complexity)]
+fn own_classes<'a>(e: &'a EffEntity, op: &Operation, input: &Value) -> Option<(BTreeSet<Class>, Vec<&'a crate::types::WorkflowTransition>, Vec<&'static str>)> {
     let mut out = BTreeSet::new();
     let submit = input.get("submit") == Some(&Value::Bool(true));
     let (name, events): (String, Vec<&str>) = match op {
@@ -491,7 +507,7 @@ fn record_classes(schema: &Schema, e: &EffEntity, op: &Operation, input: &Value,
         Operation::Submit => ("submit".into(), vec!["submitted"]),
         Operation::Cancel => ("cancel".into(), vec!["cancelled"]),
         Operation::Transition(t) => (format!("transition.{t}"), vec!["transitioned"]),
-        _ => return out,
+        _ => return None,
     };
     let wf = e.workflow.as_ref().map(|w| &w.def);
     let transitions: Vec<&crate::types::WorkflowTransition> = match op {
@@ -537,15 +553,28 @@ fn record_classes(schema: &Schema, e: &EffEntity, op: &Operation, input: &Value,
             }
         }
     }
-    for t in &transitions {
-        if !t.effects.is_empty() {
-            out.extend(effects_classes(schema, e, &t.effects, consumers, depth + 1));
-        }
-    }
-    for ev in events {
-        out.extend(consumers.of(schema, e.name(), ev, depth + 1));
+    Some((out, transitions, events))
+}
+
+/// The classes of a kernel writer's write of a row of `e` as operation `op` setting `values` (`submit`: inserted
+/// submitted), §2.7.4 `guard_row`: a change, of its entity's block and workflow alone (the call's gate has asked its
+/// effects and consumers before it ran); unclassified without a complete block.
+pub fn row_classes(e: &EffEntity, op: &Operation, values: &serde_json::Map<String, Value>, submit: bool) -> BTreeSet<Class> {
+    let mut out = BTreeSet::from([Class::Transactional]);
+    if let Some((own, _, _)) = own_classes(e, op, &serde_json::json!({"values": values, "submit": submit})) {
+        out.extend(own);
     }
     out
+}
+
+/// The classes of a write that moves `e`'s workflow state to `to` naming no transition (§2.7.4): those of every transition
+/// into it, or a decision when none leads there.
+pub fn state_classes(e: &EffEntity, to: &str) -> BTreeSet<Class> {
+    let into: Vec<&str> = e.workflow.iter().flat_map(|w| w.def.transitions.iter()).filter(|t| t.to == to).map(|t| t.action.as_str()).collect();
+    if into.is_empty() {
+        return BTreeSet::from([Class::Transactional, Class::Decides]);
+    }
+    into.into_iter().flat_map(|a| row_classes(e, &Operation::Transition(a.to_string()), &serde_json::Map::new(), false)).collect()
 }
 
 /// The classes of `effects` (a configured action's, a transition's, an automation's actions) run on a record of `e`

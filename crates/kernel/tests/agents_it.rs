@@ -4,6 +4,7 @@
 //! a sandbox's copy; and the build switch's decision.
 
 use ferrum_kernel::agent::{Choice, Offer, Reach};
+use ferrum_kernel::capability::Invocation;
 use ferrum_kernel::ctx::{Access, Action, action_scope, transition_gate};
 use ferrum_kernel::zones::{Credential, Entry, Placed, Zones};
 use ferrum_kernel::{Ctx, Kernel, KernelSettings, Made, Result, agent};
@@ -32,6 +33,7 @@ const ENTITY: &str = r#"name: Quote
 label: Quote
 kind: master
 title_field: title
+agent: {money: false, decides: false, sends: false}
 fields:
   - {name: title, label: Title, type: data}
   - {name: region, label: Region, type: data}
@@ -1204,6 +1206,14 @@ async fn in_agents_request<F: std::future::Future>(agent: Uuid, work: F) -> F::O
         .await
 }
 
+/// A quote titled `title` made by agent `agent`'s call, as the gate runs one (inside its run, through `Kernel::invoke`, the
+/// fence letting only the call's own transaction write): its id.
+async fn in_agents_call(k: &Kernel, ctx: &Ctx, agent: Uuid, title: &str) -> Uuid {
+    let made = Invocation::new("agentest.quote.create", json!({"values": {"title": title}})).key(format!("in-call-{title}"));
+    let receipt = ferrum_testkit::agent_run(agent, &[ferrum_meta::agents::Class::Transactional], false, k.invoke(ctx, made)).await;
+    uid(&receipt.unwrap_or_else(|e| panic!("the agent's call: {e}")).result)
+}
+
 #[test]
 fn person_only_refuses_inside_an_agents_call_whatever_the_context() {
     run(async {
@@ -1226,7 +1236,7 @@ fn audit_lines_name_the_agent_and_verify() {
         let (kit, _ws, admin) = workspace("origin-audit").await;
         let k = kit.k.clone();
         let id = make(&k, &admin, json!({"name": "Writes"})).await;
-        let quote = uid(&in_agents_request(id, k.insert(&admin, "Quote", obj(json!({"title": "Q1"})))).await.unwrap());
+        let quote = in_agents_call(&k, &admin, id, "Q1").await;
         let named: Option<Uuid> = scalar(&k, "select agent_id from audit_event where record_id = $1 order by id limit 1", quote).await;
         assert_eq!(named, Some(id), "the line names the agent whose request it was");
         let mut tx = k.db.system_tx().await.unwrap();
@@ -1243,7 +1253,7 @@ fn queued_work_names_its_agent() {
         let (kit, _ws, admin) = workspace("origin-queued").await;
         let k = kit.k.clone();
         let id = make(&k, &admin, json!({"name": "Queues"})).await;
-        let quote = uid(&in_agents_request(id, k.insert(&admin, "Quote", obj(json!({"title": "Q2"})))).await.unwrap());
+        let quote = in_agents_call(&k, &admin, id, "Q2").await;
         let event: Option<Uuid> = scalar(&k, "select agent_id from outbox where record_id = $1 order by id limit 1", quote).await;
         assert_eq!(event, Some(id), "an event its request queued names it, by the column's default");
         let own = uid(&k.insert(&admin, "Quote", obj(json!({"title": "Q3"}))).await.unwrap());

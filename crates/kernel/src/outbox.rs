@@ -292,7 +292,7 @@ pub async fn enqueue(tx: &mut Tx, tenant: Uuid, topic: &str, entity: Option<&str
     // list carries nothing anyone is waiting for, and stays behind that.
     let urgent = matches!(topic, MAIL_TOPIC | crate::notify::MAIL_TOPIC | crate::webpush::PUSH_TOPIC);
     sqlx::query(
-        "insert into outbox (tenant_id, topic, entity, record_id, payload, priority, build_date) \
+        "/* ferrum:write */ insert into outbox (tenant_id, topic, entity, record_id, payload, priority, build_date) \
          values ($1, $2, $3, $4, $5, case when $6 and coalesce(nullif(current_setting('ferrum.priority', true), '')::smallint, 1) < 2 then 0 \
          else coalesce(nullif(current_setting('ferrum.priority', true), '')::smallint, 1) end, $7)",
     )
@@ -329,7 +329,7 @@ pub async fn enqueue_change(tx: &mut Tx, tenant: Uuid, topic: &str, source: Sour
 /// consumers see (a deletion's, crate::webhooks::readers_of_deleted).
 pub(crate) async fn enqueue_change_with(tx: &mut Tx, tenant: Uuid, topic: &str, source: Source<'_>, payload: Value, readers: &[Uuid]) -> Result<()> {
     sqlx::query(
-        "insert into outbox (tenant_id, topic, entity, record_id, payload, actor, legal_entity, source_version, build_date, webhook_readers) \
+        "/* ferrum:write */ insert into outbox (tenant_id, topic, entity, record_id, payload, actor, legal_entity, source_version, build_date, webhook_readers) \
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(tenant)

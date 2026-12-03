@@ -2,14 +2,19 @@
 //! PostgreSQL (`FERRUM_STUDIO_TEST_DATABASE_URL`; the database is reset first). One scenario, in the order a workspace
 //! lives it: a package `deals` ships a card, charts and a dashboard as `studio:` items before Studio is installed; Studio
 //! arrives and so do they; people open them with their own rights (by role, by address, not at all); a release changes
-//! and drops items; agents call the operations; widgets are kept per person and bounded; an erasure and the package's
-//! removal take what they should. Each phase is named after the design's test (section 5).
+//! and drops items; agents call the operations, inside a run and under the agents' fence (A2-A3 AG-6); widgets are kept
+//! per person and bounded; an erasure and the package's removal take what they should. Each phase is named after the
+//! design's test (section 5).
 
-use ferrum_kernel::capability::Invocation;
+use ferrum_kernel::agent::{claim_run, open_run};
+use ferrum_kernel::capability::{Invocation, Receipt};
 use ferrum_kernel::tenant::NewTenant;
+use ferrum_kernel::zones::{Credential, Entry, Placed, Zones};
 use ferrum_kernel::{Ctx, Db, DbConfig, Doc, HookRegistry, Kernel, KernelSettings};
+use ferrum_meta::agents::Class;
 use ferrum_meta::{Catalog, Package};
 use ferrum_studio::builder::{self, CARD, CHART, DASHBOARD};
+use ferrum_testkit::{agent_run, at_screen, refused};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -418,6 +423,126 @@ async fn scenario() {
     assert_eq!((dec(&t["t"]["value"]), t["t"]["status"].clone()), (Decimal::from(950), json!("on_track")), "capability_tile_reads_as_the_viewer: {t:?}");
     assert_eq!(dec(&w.board(&owner, tiles_id, false).await["t"]["value"]), Decimal::from(50), "capability_tile_reads_as_the_viewer: the owner's");
     assert!(!w.board(&reader, tiles_id, false).await.contains_key("t"), "capability_tile_reads_as_the_viewer: no amount, no tile");
+
+    // ───────────── Agents (A2-A3 AG-6): Studio under the fence ─────────────
+    // studio_tables_carry_the_fence: every table of Studio's entities and of their lines, as every managed entity's.
+    let schema = k.registry.schema(tenant).await.unwrap();
+    let tables: Vec<String> = ferrum_meta::STUDIO_ENTITIES
+        .iter()
+        .map(|e| schema.entity(e).unwrap_or_else(|| panic!("{e}")))
+        .flat_map(|e| std::iter::once(e.table.clone()).chain(e.children.values().map(|c| c.table.clone())))
+        .collect();
+    let mut tx = k.db.system_tx().await.unwrap();
+    let fenced: Vec<String> =
+        sqlx::query_scalar("select c.relname::text from pg_trigger t join pg_class c on c.oid = t.tgrelid where t.tgname = 'ferrum_agent_fence'")
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+    tx.commit().await.unwrap();
+    let unfenced: Vec<&String> = tables.iter().filter(|t| !fenced.contains(t)).collect();
+    assert!(tables.len() > 5 && unfenced.is_empty(), "studio_tables_carry_the_fence: {unfenced:?}");
+    // Two agents of the viewer's an administrator made (only an administrator lets the money group go to an agent).
+    let screen = at_screen(&k, &a).await;
+    let agent_of = |name: &'static str, grants: Value| {
+        let (k, screen, owner) = (k.clone(), screen.clone(), viewer.user);
+        async move {
+            let made =
+                k.create_agent(&screen, &json!({"name": name, "owner": owner, "grants": {"entities": grants}, "data_policy": {"groups": ["money"]}})).await;
+            uid(&made.unwrap_or_else(|e| panic!("{name}: {e}")))
+        }
+    };
+    let as_agent = |agent: Uuid| {
+        let (k, viewer) = (k.clone(), viewer.clone());
+        async move {
+            let entry =
+                Arc::new(Entry { zones: Arc::new(Zones::default()), placed: Placed::Nowhere, address: "10.1.2.3".into(), credential: Credential::Agent });
+            let request = k.request_ctx(viewer.tenant, viewer.user, None, "it".into(), &entry).await.expect("the owner's request");
+            k.agent_ctx(&request, agent).await.expect("the agent's context")
+        }
+    };
+    let copier = agent_of(
+        "Board copier",
+        json!({"Dashboard": ["read", "create"], "DashboardChart": ["read"], "NumberCard": ["read"], "Deal": ["read", "read field group money"]}),
+    )
+    .await;
+    let no_cards = agent_of("Board reader", json!({"Dashboard": ["read"], "DashboardChart": ["read"], "Deal": ["read", "read field group money"]})).await;
+    let (as_copier, as_no_cards) = (as_agent(copier).await, as_agent(no_cards).await);
+    let (none, plain): ([Class; 0], [Class; 1]) = ([], [Class::Transactional]);
+    // In an agent's call only the kernel's writers write Studio's tables (A2-A3 2.4 row 3), each guarding its row (row 2).
+    let app_sql = agent_run(copier, &plain, false, async {
+        let mut tx = k.db.tenant_tx(tenant).await?;
+        if let Some(run) = claim_run() {
+            open_run(&mut tx, &run).await?;
+        }
+        sqlx::query("update e_dashboard set label = 'by SQL' where tenant_id = $1 and id = $2").bind(tenant).bind(deals_board).execute(&mut *tx).await?;
+        Ok::<_, ferrum_kernel::Error>(())
+    })
+    .await;
+    refused(app_sql, "agent fence", "Dashboard: during an agent's call only the kernel writes here");
+    let by_writer = agent_run(copier, &none, false, async {
+        let mut tx = k.db.tenant_tx(tenant).await?;
+        if let Some(run) = claim_run() {
+            open_run(&mut tx, &run).await?;
+        }
+        k.insert_tx(&as_copier, &mut tx, DASHBOARD, obj(json!({"label": "By the writer"}))).await
+    })
+    .await;
+    refused(by_writer, "agent step", "Dashboard create would be transactional");
+    // an_agents_duplicate_writes_in_its_call_as_it_may: Studio's duplicate declares agent: {money: false, destructive:
+    // false, decides: false}, so a run allowing a change runs it, through the kernel's writers in the call's own
+    // transaction (the fence lets nothing else write), with the agent's grants: no copy of a chart or card it was not
+    // given, none of a board its owner cannot open, and the copy its owner's.
+    let dup = |ctx: Ctx, board: Uuid, deep: bool, key: &'static str| {
+        let k = k.clone();
+        async move {
+            k.invoke(&ctx, Invocation::new("studio.dashboard.duplicate", json!({"params": {"dashboard": board.to_string(), "deep": deep}})).key(key)).await
+        }
+    };
+    let n = |v: Vec<String>| -> Vec<i64> { v.iter().map(|x| x.parse().unwrap()).collect() };
+    let before = n(w.text(counts).await);
+    refused(
+        agent_run(copier, &none, false, dup(as_copier.clone(), deals_board, false, "agent-copy-1")).await,
+        "agent step",
+        "Make A Copy would be transactional",
+    );
+    refused(agent_run(copier, &plain, false, dup(as_copier.clone(), deals_board, true, "agent-copy-2")).await, "forbidden", "create dashboardchart");
+    assert_eq!(n(w.text(counts).await), before, "an_agents_duplicate_writes_in_its_call_as_it_may: nothing kept of a refused copy");
+    let made = agent_run(copier, &plain, false, dup(as_copier.clone(), deals_board, false, "agent-copy-3"))
+        .await
+        .expect("an_agents_duplicate_writes_in_its_call_as_it_may: through the kernel's writers in its call's own transaction");
+    assert_eq!(n(w.text(counts).await), [before[0] + 1, before[1], before[2]], "one dashboard, no chart or card");
+    let copy = k.get(&a, DASHBOARD, uid(&made.result["id"]), false).await.unwrap();
+    assert_eq!((copy["created_by"].clone(), copy["sharing"].clone()), (json!(viewer.user.to_string()), json!("private")), "its owner's, shared with nobody");
+    refused(agent_run(copier, &plain, false, dup(as_copier.clone(), pats_id, false, "agent-copy-4")).await, "not found", "");
+    // The shallow copy shows the package's own chart: gone again, so the package's removal below keeps only what it kept.
+    k.delete(&viewer, DASHBOARD, uid(&made.result["id"]), None).await.expect("the agent's copy deleted by its owner");
+    // a_tile_run_for_an_agent_is_checked_like_any_call_in_its_run: an agent's read of a dashboard runs each tile's
+    // operation as the agent inside its run (a query: within any run), with its grants (a card it was not given is not its
+    // to read through a tile either), and writes nothing, not even by a tile of a writing operation saved past the checks,
+    // in a run that allows a change.
+    let board = |ctx: Ctx, id: Uuid| {
+        let k = k.clone();
+        async move { k.invoke(&ctx, Invocation::new("studio.dashboard.data", json!({"params": {"dashboard": id.to_string()}}))).await }
+    };
+    let tile = |r: &Receipt, i: &str| r.result["items"].as_array().unwrap().iter().find(|x| x["i"] == i).map(|x| x["widget"].clone());
+    let read = agent_run(copier, &none, false, board(as_copier.clone(), tiles_id)).await.expect("an agent reads a dashboard in a run that allows no change");
+    let t = tile(&read, "t").expect("a_tile_run_for_an_agent_is_checked_like_any_call_in_its_run: the copier was given cards");
+    assert_eq!(dec(&t["value"]), Decimal::from(950), "as its owner reads it: {t:?}");
+    let read = agent_run(no_cards, &none, false, board(as_no_cards.clone(), tiles_id)).await.expect("the reader reads the dashboard");
+    assert!(tile(&read, "t").is_none(), "a_tile_run_for_an_agent_is_checked_like_any_call_in_its_run: a card it was not given: {:?}", read.result);
+    let note = json!({"i": "note", "x": 0, "y": 0, "w": 3, "h": 2, "type": "markdown", "content": "x"});
+    let writing = uid(&k.insert(&a, DASHBOARD, obj(json!({"label": "Writing", "sharing": "everyone", "layout": [note]}))).await.unwrap()["id"]);
+    let layout = json!([{"i": "w", "x": 0, "y": 0, "w": 3, "h": 2, "type": "capability", "label": "Copy", "capability": "studio.dashboard.duplicate",
+        "params": {"dashboard": deals_board.to_string()}, "view": "number"}]);
+    let mut tx = k.db.system_tx().await.unwrap();
+    sqlx::query("update e_dashboard set layout = $1 where id = $2").bind(&layout).bind(writing).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let before = w.text(counts).await;
+    for allow in [&none[..], &plain[..]] {
+        let read = agent_run(copier, allow, false, board(as_copier.clone(), writing)).await.expect("the read itself");
+        assert!(tile(&read, "w").is_some_and(|t| t["error"].is_object()), "a writing tile shows the agent an error: {:?}", read.result);
+    }
+    assert_eq!(w.text(counts).await, before, "a_tile_run_for_an_agent_is_checked_like_any_call_in_its_run: a dashboard read writes nothing");
 
     // ───────────── S8-3: bounds and cache ─────────────
     // two_people_never_share_a_cached_value

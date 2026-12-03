@@ -217,6 +217,94 @@ pub struct AgentCtx {
     pub approver_role: Option<String>,
 }
 
+/// An agent's call as the gate let it run (A2-A3 2.4): the classes it may reach, the request a person approved (none:
+/// allowed by the agent's table), and whether it is queued work restored after the call. Carried in
+/// [`crate::db::Trace`], which writes it into every transaction of the work (`ferrum.agent_run`).
+#[derive(Debug)]
+pub struct AgentRun {
+    pub id: Uuid,
+    pub agent: Uuid,
+    pub allow: BTreeSet<Class>,
+    pub request: Option<Uuid>,
+    pub queued: bool,
+    /// Whether its call's own transaction is open: the first the gate opens in the run is the call's, and no other.
+    opened: std::sync::atomic::AtomicBool,
+}
+
+impl AgentRun {
+    pub fn new(agent: Uuid, allow: BTreeSet<Class>, request: Option<Uuid>, queued: bool) -> AgentRun {
+        AgentRun { id: Uuid::now_v7(), agent, allow, request, queued, opened: Default::default() }
+    }
+
+    /// `<run>;<class>,<class>;<request or ->`, as `ferrum.agent_run` holds it: ids and class names only.
+    pub fn setting(&self) -> String {
+        let classes: Vec<&str> = self.allow.iter().map(|c| c.as_str()).collect();
+        format!("{};{};{}", self.id, classes.join(","), self.request.map_or("-".to_string(), |r| r.to_string()))
+    }
+}
+
+/// The current run's call, for the gate that runs it: the first claim in a run takes it, none after (a hook's own
+/// `invoke` inside the call opens nothing), and queued work has none (every transaction of it is the work's).
+pub fn claim_run() -> Option<Arc<AgentRun>> {
+    crate::db::Trace::run().filter(|r| !r.queued && !r.opened.swap(true, std::sync::atomic::Ordering::SeqCst))
+}
+
+/// The guard inside each kernel writer (A2-A3 §2.4 row 2, §2.7.4 `guard_row`), before its statement: outside an agent's
+/// request nothing; inside one, nothing outside its run, and only a change whose classes `classes` its run allows.
+/// `what` names the change in the refusal ("Order create").
+pub(crate) fn guard_row(what: &str, classes: impl FnOnce() -> BTreeSet<Class>) -> Result<()> {
+    if crate::db::Trace::agent().is_none() {
+        return Ok(());
+    }
+    let Some(run) = crate::db::Trace::run() else {
+        return Err(refused("agent_step", 403, "an agent's request changes nothing outside its call"));
+    };
+    match classes().into_iter().find(|c| !run.allow.contains(c)) {
+        Some(c) => Err(refused("agent_step", 403, format!("{what} would be {}, which this call was not allowed", c.as_str()))),
+        None => Ok(()),
+    }
+}
+
+/// [`guard_row`] for a write of a row of `ent` as record operation `op` setting `values` (`submit`: inserted submitted).
+pub(crate) fn guard_write(
+    ent: &ferrum_meta::EffEntity,
+    op: ferrum_logic::capability::Operation,
+    values: &serde_json::Map<String, Value>,
+    submit: bool,
+) -> Result<()> {
+    let name = match &op {
+        ferrum_logic::capability::Operation::Transition(t) => format!("transition {t}"),
+        other => format!("{other:?}").to_lowercase(),
+    };
+    guard_row(&format!("{} {name}", ent.name()), || ferrum_meta::agents::row_classes(ent, &op, values, submit))
+}
+
+/// [`guard_row`] for an update of a row of `ent` setting `values` (the fields that change): a submit or a cancel by the
+/// docstatus it writes, and a workflow state it writes counting as every transition into it (A2-A3 §2.7.4).
+pub(crate) fn guard_update(ent: &ferrum_meta::EffEntity, values: &serde_json::Map<String, Value>) -> Result<()> {
+    use ferrum_logic::capability::Operation;
+    let op = match values.get("docstatus").and_then(Value::as_i64) {
+        Some(1) => Operation::Submit,
+        Some(2) => Operation::Cancel,
+        _ => Operation::Update,
+    };
+    let state = values.get("workflow_state").and_then(Value::as_str);
+    guard_row(&format!("{} {}", ent.name(), format!("{op:?}").to_lowercase()), || {
+        let mut c = ferrum_meta::agents::row_classes(ent, &op, values, false);
+        if let Some(to) = state {
+            c.extend(ferrum_meta::agents::state_classes(ent, to));
+        }
+        c
+    })
+}
+
+/// Opens claimed `run`'s call on `tx` (A2-A3 2.4 row 2): `ferrum.agent_tx` names the run on that transaction alone, so
+/// the kernel's writers write there and nowhere else (the fence, `ferrum_agent_fence`). A retry opens it on its own.
+pub async fn open_run(tx: &mut Tx, run: &AgentRun) -> Result<()> {
+    sqlx::query("select set_config('ferrum.agent_tx', $1, true)").bind(run.id.to_string()).execute(&mut **tx).await?;
+    Ok(())
+}
+
 /// An agent's row.
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct Row {

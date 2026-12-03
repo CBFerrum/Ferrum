@@ -189,6 +189,9 @@ impl From<sqlx::Error> for Error {
                     "40001" | "40P01" | "55P03" => Error::Retryable(msg),
                     "57014" => Error::Unavailable("query took too long and was cancelled".into()),
                     "P0001" => Error::Invalid(msg.trim_start_matches("ferrum: ").to_string()),
+                    // The agents' fences (A2-A3 2.4, crates/kernel/migrations/…_agent_fence.sql): refused, saying where.
+                    "FA005" => Error::Refused { code: "agent_money", status: 403, message: msg, pointer: None },
+                    c if c.starts_with("FA0") => Error::Refused { code: "agent_fence", status: 403, message: msg, pointer: None },
                     "22P02" | "22003" | "22007" | "22008" | "22023" => Error::Invalid(msg),
                     "53300" | "57P01" | "57P03" => Error::Unavailable(msg),
                     "25006" => Error::Unavailable(

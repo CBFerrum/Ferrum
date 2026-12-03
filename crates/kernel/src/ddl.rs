@@ -68,8 +68,9 @@ fn short_hash(s: &str) -> String {
 }
 
 /// What this file makes of a catalog, beside the catalog itself: a new version syncs every database
-/// once, though no package changed. 2: indexes in lists' default order.
-const DDL_VERSION: u32 = 3;
+/// once, though no package changed. 2: indexes in lists' default order. 4: the agents' fence on every entity and child
+/// table (A2-A3 AG-6).
+const DDL_VERSION: u32 = 4;
 
 /// Constraint/index name that fits Postgres' 63-byte limit and is stable.
 fn obj_name(kind: &str, table: &str, cols: &[&str]) -> String {
@@ -181,7 +182,7 @@ impl Ddl<'_> {
         self.triggers = sqlx::query_as::<_, (String, String, String, String)>(
             "select c.relname::text, t.tgname::text, pg_get_triggerdef(t.oid), t.tgenabled::text from pg_trigger t join pg_class c on c.oid = t.tgrelid \
              join pg_namespace n on n.oid = c.relnamespace where n.nspname = current_schema() and not t.tgisinternal and t.tgparentid = 0 \
-             and t.tgname in ('ferrum_held', 'ferrum_held_keep')",
+             and t.tgname in ('ferrum_held', 'ferrum_held_keep', 'ferrum_agent_fence')",
         )
         .fetch_all(&mut *self.conn)
         .await?
@@ -221,6 +222,25 @@ impl Ddl<'_> {
         }
         self.exec(format!(
             "create or replace trigger {name} before {event} on {} for each row when ({STANDS_ASIDE}) execute function {function}('{named}')",
+            q(table)
+        ))
+        .await
+    }
+
+    /// The fence on `table`, a table of `entity` (A2-A3 2.4 row 3, `ferrum_agent_fence`), unless it has it as it would be
+    /// made: before every write of a row while a transaction carries an agent and no copy runs, with the entity's decides
+    /// fields, money amount field (its package's `agent` block, which no overlay changes) and workflow's first state.
+    async fn fence(&mut self, table: &str, entity: &str, decides: &str, money: &str, initial: &str) -> Result<()> {
+        let args = [entity, decides, money, initial].map(|a| format!("'{}'", a.replace('\'', "''"))).join(", ");
+        let there = self.triggers.get(&(table.to_string(), "ferrum_agent_fence".to_string())).is_some_and(|(def, enabled)| {
+            *enabled && def.ends_with(&format!(" EXECUTE FUNCTION ferrum_agent_fence({args})")) && def.contains("ferrum.copy") && def.contains("ferrum.agent")
+        });
+        if there {
+            return Ok(());
+        }
+        self.exec(format!(
+            "create or replace trigger ferrum_agent_fence before insert or update or delete on {} for each row \
+             when ({STANDS_ASIDE} and current_setting('ferrum.agent', true) > '') execute function ferrum_agent_fence({args})",
             q(table)
         ))
         .await
@@ -542,6 +562,34 @@ pub async fn lacks(db: &Db, catalog: &Catalog) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// The fence's arguments for `e` (A2-A3 2.4 row 3): its decides fields (all of them when every change decides) and its
+/// money amount field, from its package's `agent` block; none without one.
+fn fence_args(e: &EffEntity) -> (String, String) {
+    use ferrum_meta::agents::{Decides, MoneyDecl};
+    let a = e.def.agent.as_ref();
+    let decides = match a.and_then(|a| a.decides.as_ref()) {
+        Some(Decides::All(true)) => "*".to_string(),
+        Some(Decides::Fields(fields)) => fields.join(","),
+        _ => String::new(),
+    };
+    let money = match a.and_then(|a| a.money.as_ref()) {
+        Some(MoneyDecl::Moves(m)) => m.amount.strip_prefix("doc.").unwrap_or(&m.amount).to_string(),
+        _ => String::new(),
+    };
+    (decides, money)
+}
+
+/// A child table's fence argument (A2-A3 2.4 row 3): a line takes its parent's classes, and a block cannot name a line's
+/// field, so the lines of an entity that moves money or decides are its queued work's to change only through the kernel
+/// (`*`); none otherwise.
+fn child_fence(parent: &EffEntity) -> &'static str {
+    use ferrum_meta::agents::{Decides, MoneyDecl};
+    let a = parent.def.agent.as_ref();
+    let money = a.and_then(|a| a.money.as_ref()).is_some_and(|m| matches!(m, MoneyDecl::Moves(_)));
+    let decides = a.and_then(|a| a.decides.as_ref()).is_some_and(|d| matches!(d, Decides::All(true)) || matches!(d, Decides::Fields(f) if !f.is_empty()));
+    if money || decides { "*" } else { "" }
+}
+
 /// In every trigger's WHEN (D7): a transaction that sets `ferrum.copy` (only a copy of a workspace does, and the deletions
 /// that go with one: recovery.rs, `copying`) runs with the server's triggers standing aside, in place of
 /// `session_replication_role = replica`, which takes a grant only an administrator can give.
@@ -810,11 +858,16 @@ async fn sync_locked(conn: &mut PgConnection, catalog: &Catalog, force: bool) ->
         // it was before each change to it is kept while it is held.
         ddl.trigger(&t, "ferrum_held", "delete", "ferrum_held_guard", &ent.def.name).await?;
         ddl.trigger(&t, "ferrum_held_keep", "update", "ferrum_held_keep", &ent.def.name).await?;
+        // While a transaction carries an agent, only the kernel's writers write here, in its call's own transaction.
+        let (decides, money) = fence_args(ent);
+        let initial = ent.workflow.as_ref().map_or("", |w| w.def.initial_state.as_str());
+        ddl.fence(&t, &ent.def.name, &decides, &money, initial).await?;
         for child in ent.children.values() {
             if let Some(cent) = schema.entity(&child.entity) {
                 ddl.links(&child.table, cent, &schema).await?;
             }
             ddl.rls(&child.table).await?;
+            ddl.fence(&child.table, &child.entity, child_fence(ent), "", "").await?;
         }
     }
 

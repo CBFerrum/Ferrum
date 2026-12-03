@@ -1166,6 +1166,11 @@ impl Kernel {
     /// its targets kept, a new version, the history entry `audit_action` and the `transitioned` event. Masked for `ctx`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn write_state(&self, ctx: &Ctx, tx: &mut Tx, ent: &EffEntity, id: Uuid, doc: &Doc, to: &str, audit_action: &str) -> Result<Doc> {
+        // The transition it is, or (an approval's rejection) every transition into the state (A2-A3 §2.7.4).
+        match audit_action.strip_prefix("workflow:") {
+            Some(action) => crate::agent::guard_write(ent, ferrum_logic::capability::Operation::Transition(action.to_string()), &Doc::new(), false)?,
+            None => crate::agent::guard_update(ent, &Doc::from_iter([("workflow_state".to_string(), json!(to))]))?,
+        }
         let version = version_of(doc);
         // The record's targets see it in its new state; what they keep is written with it.
         let mut next = doc.clone();
@@ -1174,7 +1179,7 @@ impl Kernel {
         let kept: Doc =
             ent.def.targets.iter().flat_map(|t| [&t.due_field, &t.state_field]).map(|f| (f.clone(), next.get(f).cloned().unwrap_or_default())).collect();
         sqlx::query(AssertSqlSafe(format!(
-            "update {} a set workflow_state = $3, version = version + 1, updated_at = now(), updated_by = $4 where a.tenant_id = $1 and a.id = $2{}",
+            "/* ferrum:write */ update {} a set workflow_state = $3, version = version + 1, updated_at = now(), updated_by = $4 where a.tenant_id = $1 and a.id = $2{}",
             crate::ddl::q(&ent.table),
             store::entity_predicate(ent, "a")
         )))
@@ -1241,7 +1246,7 @@ impl Kernel {
             return Ok(false);
         }
         sqlx::query(AssertSqlSafe(format!(
-            "update {} a set version = version + 1, updated_at = now(), updated_by = null where a.tenant_id = $1 and a.id = $2{}",
+            "/* ferrum:write */ update {} a set version = version + 1, updated_at = now(), updated_by = null where a.tenant_id = $1 and a.id = $2{}",
             crate::ddl::q(&ent.table),
             store::entity_predicate(&ent, "a")
         )))
@@ -1297,6 +1302,8 @@ impl Kernel {
     /// Derived-field update on one child row (e.g. delivered/billed quantities on order lines).
     pub async fn set_child_values_tx(&self, ctx: &Ctx, tx: &mut Tx, parent: &str, table_field: &str, row_id: Uuid, values: Doc) -> Result<()> {
         let ent = self.entity(ctx, parent)?;
+        // A child row's change is its parent's update (A2-A3 §2.7.4).
+        crate::agent::guard_update(&ent, &Doc::from_iter([(table_field.to_string(), json!([]))]))?;
         let info = ent.children.get(table_field).ok_or_else(|| Error::Internal(format!("{parent} has no table {table_field}")))?;
         let cent = self.entity(ctx, &info.entity)?;
         let mut normalized = Doc::new();
@@ -1304,7 +1311,7 @@ impl Kernel {
             let f = cent.field(&k).ok_or_else(|| Error::Internal(format!("set_child_values: unknown field {k}")))?;
             normalized.insert(k.clone(), normalize(f, &v).map_err(|m| Error::Internal(format!("set_child_values {k}: {m}")))?);
         }
-        store::set_values_in(tx, &info.table, &cent, ctx.tenant, row_id, &normalized).await?;
+        store::write_values_in(tx, &info.table, &cent, ctx.tenant, row_id, &normalized).await?;
         if !ent.def.targets.is_empty() {
             let parent_id: Option<Uuid> =
                 sqlx::query_scalar(AssertSqlSafe(format!("select parent_id from {} where tenant_id = $1 and id = $2", crate::ddl::q(&info.table))))
@@ -1324,6 +1331,8 @@ impl Kernel {
     /// without the parent's hooks or a new version.
     pub async fn set_child_rows_tx(&self, ctx: &Ctx, tx: &mut Tx, parent: &str, table_field: &str, parent_id: Uuid, rows: Vec<Doc>) -> Result<()> {
         let ent = self.entity(ctx, parent)?;
+        // A child row's change is its parent's update (A2-A3 §2.7.4).
+        crate::agent::guard_update(&ent, &Doc::from_iter([(table_field.to_string(), json!([]))]))?;
         let info = ent.children.get(table_field).ok_or_else(|| Error::Internal(format!("{parent} has no table {table_field}")))?;
         let cent = self.entity(ctx, &info.entity)?;
         let mut out = Vec::with_capacity(rows.len());
@@ -1342,7 +1351,7 @@ impl Kernel {
             row.insert("idx".into(), json!(i));
             out.push(Value::Object(row));
         }
-        store::set_child_rows(tx, &info.table, &cent, ctx.tenant, parent_id, out).await?;
+        store::write_child_rows(tx, &info.table, &cent, ctx.tenant, parent_id, out).await?;
         self.follow_targets(ctx, tx, &ent, parent_id).await
     }
 

@@ -295,10 +295,14 @@ fn row_columns(row: &Value, extra: &[&str]) -> String {
 }
 
 pub async fn insert_row(tx: &mut Tx, schema: &Schema, ent: &EffEntity, tenant: Uuid, doc: &Doc) -> Result<()> {
+    // What the create sets: a field left empty or at its default is no choice of the caller's (A2-A3 §2.7.4).
+    let set: Doc =
+        doc.iter().filter(|(k, v)| !v.is_null() && ent.field(k).is_none_or(|f| f.default.as_ref() != Some(*v))).map(|(k, v)| (k.clone(), v.clone())).collect();
+    crate::agent::guard_write(ent, ferrum_logic::capability::Operation::Create, &set, doc.get("docstatus").and_then(Value::as_i64) == Some(1))?;
     let row = row_json(ent, doc, tenant, None);
     let cols = row_columns(&row, &["created_at", "updated_at"]);
     let sql = format!(
-        "insert into {t} ({cols}) select {cols} from jsonb_populate_record(null::{t}, $1::jsonb || jsonb_build_object('created_at', now(), 'updated_at', now()))",
+        "/* ferrum:write */ insert into {t} ({cols}) select {cols} from jsonb_populate_record(null::{t}, $1::jsonb || jsonb_build_object('created_at', now(), 'updated_at', now()))",
         t = q(&ent.table)
     );
     sqlx::query(AssertSqlSafe(sql)).bind(row).execute(&mut **tx).await?;
@@ -308,13 +312,15 @@ pub async fn insert_row(tx: &mut Tx, schema: &Schema, ent: &EffEntity, tenant: U
 }
 
 pub async fn update_row(tx: &mut Tx, schema: &Schema, ent: &EffEntity, tenant: Uuid, doc: &Doc, old: &Doc) -> Result<()> {
+    let changed: Doc = doc.iter().filter(|(k, v)| old.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    crate::agent::guard_update(ent, &changed)?;
     let id = doc_id(doc)?;
     let ext = existing_ext(tx, &ent.table, tenant, &[id]).await?;
     let row = row_json(ent, doc, tenant, ext.get(&id));
     let cols = update_columns(ent);
     let collist = cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
     let sql = format!(
-        "update {t} a set ({collist}) = (select {collist} from jsonb_populate_record(null::{t}, $1::jsonb)), updated_at = now() \
+        "/* ferrum:write */ update {t} a set ({collist}) = (select {collist} from jsonb_populate_record(null::{t}, $1::jsonb)), updated_at = now() \
          where a.tenant_id = $2 and a.id = $3{}",
         entity_predicate(ent, "a"),
         t = q(&ent.table)
@@ -342,8 +348,11 @@ async fn write_tables(tx: &mut Tx, schema: &Schema, ent: &EffEntity, tenant: Uui
         let old_rows: Vec<Map<String, Value>> = parents.iter().filter_map(|p| p.2).flat_map(|o| rows_of(o, field)).collect();
         if !stored.is_empty() {
             let keep: Vec<Uuid> = new_rows.iter().filter_map(|(_, r)| r.get("id").and_then(Value::as_str)).filter_map(|s| s.parse().ok()).collect();
-            let sql =
-                format!("delete from {} c where c.tenant_id = $1 and c.parent_id = any($2) and not (c.id = any($3)){}", q(&info.table), info.predicate("c"));
+            let sql = format!(
+                "/* ferrum:write */ delete from {} c where c.tenant_id = $1 and c.parent_id = any($2) and not (c.id = any($3)){}",
+                q(&info.table),
+                info.predicate("c")
+            );
             sqlx::query(AssertSqlSafe(sql)).bind(tenant).bind(&stored).bind(&keep).execute(&mut **tx).await?;
         }
         let old_by_id: HashMap<&str, &Map<String, Value>> = old_rows.iter().filter_map(|r| r.get("id").and_then(Value::as_str).map(|i| (i, r))).collect();
@@ -413,7 +422,7 @@ async fn upsert_children(tx: &mut Tx, cent: &EffEntity, table: &str, rows: Vec<V
     let set = cols.iter().map(|c| format!("{c} = excluded.{c}", c = q(c))).collect::<Vec<_>>().join(", ");
     let list = row_columns(rows.first().unwrap_or(&Value::Null), &[]);
     let sql = format!(
-        "insert into {t} ({list}) select {list} from jsonb_populate_recordset(null::{t}, $1::jsonb) \
+        "/* ferrum:write */ insert into {t} ({list}) select {list} from jsonb_populate_recordset(null::{t}, $1::jsonb) \
          on conflict (tenant_id, id) do update set {set} where {t}.parent_id = excluded.parent_id{same}",
         t = q(table),
         // Rows of a custom entity's tables share `custom_record`: a row id from another table stays there.
@@ -423,10 +432,27 @@ async fn upsert_children(tx: &mut Tx, cent: &EffEntity, table: &str, rows: Vec<V
     Ok(())
 }
 
-/// Replaces the rows of one child table of `parent` with `rows` (ids and idx set): engine-kept rows.
+/// Replaces the rows of one child table of `parent` with `rows` (ids and idx set): engine-kept rows. Inside an agent's
+/// request only through `Kernel::set_child_rows_tx`, which guards the parent (A2-A3 §2.7.4).
 pub async fn set_child_rows(tx: &mut Tx, table: &str, cent: &EffEntity, tenant: Uuid, parent: Uuid, rows: Vec<Value>) -> Result<()> {
+    no_agent_lines(cent)?;
+    write_child_rows(tx, table, cent, tenant, parent, rows).await
+}
+
+/// Lines written by a direct call of the store inside an agent's request: refused, as nothing here knows their parent to
+/// guard (A2-A3 §2.7.4); the kernel's own writers of lines guard the parent first.
+fn no_agent_lines(cent: &EffEntity) -> Result<()> {
+    crate::agent::guard_row(&format!("{} lines", cent.name()), || std::collections::BTreeSet::from([ferrum_meta::agents::Class::Unclassified]))
+}
+
+/// [`set_child_rows`] for a caller that has guarded the parent.
+pub(crate) async fn write_child_rows(tx: &mut Tx, table: &str, cent: &EffEntity, tenant: Uuid, parent: Uuid, rows: Vec<Value>) -> Result<()> {
     let keep: Vec<Uuid> = rows.iter().filter_map(|r| r.get("id").and_then(Value::as_str)).filter_map(|s| s.parse().ok()).collect();
-    let sql = format!("delete from {} c where c.tenant_id = $1 and c.parent_id = $2 and not (c.id = any($3)){}", q(table), entity_predicate(cent, "c"));
+    let sql = format!(
+        "/* ferrum:write */ delete from {} c where c.tenant_id = $1 and c.parent_id = $2 and not (c.id = any($3)){}",
+        q(table),
+        entity_predicate(cent, "c")
+    );
     sqlx::query(AssertSqlSafe(sql)).bind(tenant).bind(parent).bind(&keep).execute(&mut **tx).await?;
     if rows.is_empty() {
         return Ok(());
@@ -437,7 +463,8 @@ pub async fn set_child_rows(tx: &mut Tx, table: &str, cent: &EffEntity, tenant: 
 }
 
 pub async fn delete_row(tx: &mut Tx, ent: &EffEntity, tenant: Uuid, id: Uuid) -> Result<u64> {
-    let sql = format!("delete from {} a where a.tenant_id = $1 and a.id = $2{}", q(&ent.table), entity_predicate(ent, "a"));
+    crate::agent::guard_write(ent, ferrum_logic::capability::Operation::Delete, &Doc::new(), false)?;
+    let sql = format!("/* ferrum:write */ delete from {} a where a.tenant_id = $1 and a.id = $2{}", q(&ent.table), entity_predicate(ent, "a"));
     let n = sqlx::query(AssertSqlSafe(sql)).bind(tenant).bind(id).execute(&mut **tx).await?.rows_affected();
     // A package's record takes the lines a customization added to it (custom records under its id, BD-06), also
     // while that customization is off; a custom record's go by the trigger that cascades in `custom_record`.
@@ -452,8 +479,18 @@ pub async fn set_values(tx: &mut Tx, ent: &EffEntity, tenant: Uuid, id: Uuid, va
     set_values_in(tx, &ent.table, ent, tenant, id, values).await
 }
 
-/// Like `set_values`, for a row of an explicit table (child tables live in per-parent tables).
+/// Like `set_values`, for a row of an explicit table (child tables live in per-parent tables). Inside an agent's request a
+/// line only through `Kernel::set_child_values_tx`, which guards its parent (A2-A3 §2.7.4).
 pub async fn set_values_in(tx: &mut Tx, table: &str, ent: &EffEntity, tenant: Uuid, id: Uuid, values: &Doc) -> Result<()> {
+    match table == ent.table {
+        true => crate::agent::guard_update(ent, values)?,
+        false => no_agent_lines(ent)?,
+    }
+    write_values_in(tx, table, ent, tenant, id, values).await
+}
+
+/// [`set_values_in`] for a caller that has guarded the row's parent.
+pub(crate) async fn write_values_in(tx: &mut Tx, table: &str, ent: &EffEntity, tenant: Uuid, id: Uuid, values: &Doc) -> Result<()> {
     // A custom entity's unique keys are kept by saves (`keep_keys`); derived values never touch them.
     if ent.custom
         && let Some(k) = values.keys().find(|k| ent.unique_keys().iter().flatten().any(|f| f == *k))
@@ -479,7 +516,7 @@ pub async fn set_values_in(tx: &mut Tx, table: &str, ent: &EffEntity, tenant: Uu
         param += 1;
     }
     assigns.push(format!("ext = a.ext || ${param}::jsonb"));
-    let sql = format!("update {} a set {} where a.tenant_id = $1 and a.id = $2{}", q(table), assigns.join(", "), entity_predicate(ent, "a"));
+    let sql = format!("/* ferrum:write */ update {} a set {} where a.tenant_id = $1 and a.id = $2{}", q(table), assigns.join(", "), entity_predicate(ent, "a"));
     let mut query = sqlx::query(AssertSqlSafe(sql)).bind(tenant).bind(id);
     if !sets.is_empty() {
         query = query.bind(Value::Object(values.clone()));

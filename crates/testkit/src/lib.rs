@@ -366,6 +366,14 @@ pub async fn agent_key(k: &Kernel, owner: &Ctx, grants: Value) -> (Uuid, String)
     (agent, key)
 }
 
+/// `work` run inside a run of agent `agent` allowing `classes` (A2-A3 2.4): its first change through the gate
+/// (`Kernel::invoke`) is the call, written in the call's own transaction; `queued`, it runs as the agent's queued work,
+/// every transaction of it the work's. What tests of agents' writes run in until the gate opens runs itself (AG-7).
+pub async fn agent_run<F: Future>(agent: Uuid, classes: &[ferrum_meta::agents::Class], queued: bool, work: F) -> F::Output {
+    let run = Arc::new(ferrum_kernel::agent::AgentRun::new(agent, classes.iter().copied().collect(), None, queued));
+    ferrum_kernel::Trace::in_run(run).scope(work).await
+}
+
 async fn sign_in(k: &Kernel, tenant: Uuid, slug: &str, email: &str) -> Ctx {
     let s = k.login(slug, email, PASSWORD).await.unwrap_or_else(|e| panic!("{email} signs in: {}", describe(&e)));
     k.load_ctx(tenant, s.user, Some(s.token_version), "it".into()).await.unwrap_or_else(|e| panic!("{email}'s context: {}", describe(&e)))
