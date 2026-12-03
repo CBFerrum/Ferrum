@@ -228,3 +228,33 @@ fn package_event_payload_keys_pass_field_rights() {
         assert_eq!(of(kit.k.poll(&ws.admin, &admins, None, Some(10_000)).await.unwrap())["pin"], json!("4411"), "an administrator's");
     });
 }
+
+/// Review N1: an agent's poll is never cut by its records per call or its rows a minute: deciding which events it may
+/// read returns no rows to it, so every event comes, and none is dropped with the cursor moved past it.
+#[test]
+fn an_agents_poll_loses_no_events_to_its_limits() {
+    run(async {
+        let (kit, ws) = workspace("feed-agent-limits").await;
+        let admin = ferrum_testkit::at_screen(&kit.k, &ws.admin).await;
+        let fields = json!({"name": "Reader", "owner": ws.admin.user, "grants": {"entities": {"*": ["read"]}},
+                            "limits": {"records_per_call": 2, "rows_per_minute": 3}});
+        let agent = uid(&kit.k.create_agent(&admin, &fields).await.expect("an agent"));
+        let actx = kit.k.agent_ctx(&ws.admin, agent).await.expect("its context");
+        let cursor = kit.k.feed_head(&actx, &["FeedNote.created".to_string()]).await.unwrap();
+        let mut made = Vec::new();
+        for n in 0..5 {
+            made.push(note(&kit, &ws.admin, &format!("note {n}")).await);
+        }
+        let mut seen: Vec<Uuid> = Vec::new();
+        let mut cursor = cursor;
+        for _ in 0..20 {
+            let page = kit.k.poll(&actx, &cursor, Some(50), Some(500)).await.expect("a page");
+            seen.extend(page["events"].as_array().unwrap().iter().filter_map(|e| e["record_id"].as_str()?.parse::<Uuid>().ok()));
+            cursor = page["next_cursor"].as_str().unwrap().to_string();
+            if seen.len() >= made.len() {
+                break;
+            }
+        }
+        assert_eq!(seen, made, "every note's event, past 2 records a call and 3 rows a minute (guard: feed-reads-uncapped)");
+    });
+}

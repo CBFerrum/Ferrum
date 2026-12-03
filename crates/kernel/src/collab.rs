@@ -613,8 +613,13 @@ impl Kernel {
                 limit: Some(PER_ENTITY),
                 ..Default::default()
             };
-            // An entity the caller cannot list after all (a field rule, a broken customization): skipped.
-            let Ok(page) = self.list(ctx, name, &query).await else { continue };
+            // An entity the caller may not list after all: skipped. Any other error is the caller's, never an empty
+            // list (review N1).
+            let page = match self.list(ctx, name, &query).await {
+                Ok(page) => page,
+                Err(Error::Forbidden(_) | Error::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            };
             for row in page.rows {
                 let Some(id) = row.get("id").and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok()) else { continue };
                 let Ok(doc) = self.get(ctx, name, id, false).await else { continue };

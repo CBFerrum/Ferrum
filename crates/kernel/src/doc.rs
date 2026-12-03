@@ -226,6 +226,27 @@ impl Kernel {
         Ok(page)
     }
 
+    /// Which of `ids` of `entity` `ctx` may read now, by the reader's own rules (row scopes, zones, owners): a check that
+    /// returns no rows to the caller, so an agent's records per call and rows a minute do not cut it (review N1). An error
+    /// is the caller's to handle: never "none readable".
+    pub(crate) async fn readable_ids(&self, ctx: &Ctx, entity: &str, ids: &[Uuid]) -> Result<std::collections::HashSet<Uuid>> {
+        let reader = Ctx { agent: None, ..ctx.clone() };
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let mut found = std::collections::HashSet::new();
+        for chunk in ids.chunks(query::MAX_LIMIT as usize) {
+            let q = ListQuery {
+                filters: vec![query::Filter { field: "id".into(), op: query::Op::In, value: json!(chunk) }],
+                fields: Some(vec!["id".into()]),
+                limit: Some(chunk.len() as u32),
+                ..Default::default()
+            };
+            let page = self.list_tx(&reader, &mut tx, entity, &q, Action::Read).await?;
+            found.extend(page.rows.iter().filter_map(|r| r.get("id").and_then(Value::as_str)?.parse::<Uuid>().ok()));
+        }
+        tx.commit().await?;
+        Ok(found)
+    }
+
     /// The one path a caller's list takes, whoever asks (a list route, the `.list` capability, a plugin's query, an export):
     /// the records `action`'s rules reach (`Action::Read`, or `Action::Export` for what leaves the workspace), filtered and
     /// sorted only by fields the caller may read (a filter or sort on another would reveal its values), a filter through a

@@ -11,7 +11,6 @@
 //! a package event keeps the keys its declared payload schema names). A cursor of another workspace, of this one before
 //! a move or a restore, or older than the events kept, is refused as `cursor_expired`: subscribe again.
 
-use crate::query::{Filter, ListQuery, Op};
 use crate::vault::{Keyed, Scope};
 use crate::{Ctx, Error, Kernel, Result};
 use base64::Engine;
@@ -191,28 +190,39 @@ impl Kernel {
         .await?;
         tx.commit().await?;
         c.at = now();
-        let Some(last) = rows.last() else { return Ok(vec![]) };
-        (c.xid, c.id) = (last.1.parse().map_err(Error::internal)?, last.0);
+        if rows.is_empty() {
+            return Ok(vec![]);
+        }
         // Each entity's records the reader may read now, asked as the reader: row scopes, zones and owner rules apply.
-        let mut ids: BTreeMap<&str, Vec<Uuid>> = BTreeMap::new();
+        let mut ids: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
         for (_, _, _, entity, record, ..) in &rows {
             if let (Some(e), Some(r)) = (entity, record) {
-                ids.entry(e.as_str()).or_default().push(*r);
+                ids.entry(e.clone()).or_default().push(*r);
             }
         }
         let mut readable: HashSet<Uuid> = HashSet::new();
+        let mut undecided: BTreeMap<String, Error> = BTreeMap::new();
         for (entity, ids) in ids {
-            let q = ListQuery {
-                filters: vec![Filter { field: "id".into(), op: Op::In, value: json!(ids) }],
-                fields: Some(vec!["id".into()]),
-                limit: Some(ids.len() as u32),
-                ..Default::default()
-            };
-            // An entity the reader cannot list (not its, gone, hidden by its zone) keeps none of its events.
-            if let Ok(page) = self.list(ctx, entity, &q).await {
-                readable.extend(page.rows.iter().filter_map(|r| r.get("id").and_then(Value::as_str)?.parse::<Uuid>().ok()));
+            match self.readable_ids(ctx, &entity, &ids).await {
+                Ok(found) => readable.extend(found),
+                // An entity the reader may not list (not its, gone, hidden by its zone): an answer, none of its events.
+                Err(Error::Forbidden(_) | Error::NotFound(_)) => {}
+                Err(e) => {
+                    undecided.insert(entity, e);
+                }
             }
         }
+        // An event whose readability could not be decided is never dropped (review N1): the page stops before it and the
+        // cursor stays there, so the next poll reads it again; when it is the first, the poll fails and moves nothing.
+        let mut rows = rows;
+        if let Some(n) = rows.iter().position(|(_, _, _, e, r, ..)| r.is_some() && e.as_ref().is_some_and(|e| undecided.contains_key(e))) {
+            if n == 0 {
+                return Err(undecided.into_values().next().unwrap_or_else(|| Error::internal("an undecided event")));
+            }
+            rows.truncate(n);
+        }
+        let last = rows.last().ok_or_else(|| Error::internal("a page of events with none"))?;
+        (c.xid, c.id) = (last.1.parse().map_err(Error::internal)?, last.0);
         let events = rows
             .into_iter()
             .filter(|(_, _, _, entity, record, ..)| match (entity, record) {
