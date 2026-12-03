@@ -238,7 +238,9 @@ async fn scenario() {
     hooks.add_callback("chatpkg", "phone", phone.clone());
     hooks.register("Task", counter.clone());
     let settings = KernelSettings { connection_hosts: vec!["127.0.0.1".into()], ..Default::default() };
-    let k = Kernel::boot(db, catalog, hooks, settings, None).await.expect("boot");
+    let k = Kernel::boot(db, catalog, hooks, settings.clone(), None).await.expect("boot");
+    // Answers from chat are built and off (S14-2b turns them on): this kernel, and only it, has them on.
+    k.allow_chat_answers();
     let workspace = |slug: &'static str| {
         let k = k.clone();
         async move {
@@ -650,6 +652,40 @@ async fn scenario() {
     assert_eq!(last_call(&k, chat).await, ("done".to_string(), None));
     let (seen, system) = counter.0.lock().unwrap().last().cloned().expect("counted");
     assert_eq!((seen, system.as_str()), (ours, ""), "an answer's operation runs in its workspace's own transaction, never a system one");
+
+    // ───────────── a kernel that has not turned answers on: none saved, none made, none taken ─────────────
+    let off = {
+        let url = std::env::var("FERRUM_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_test".into());
+        let db = Db::connect(DbConfig { url, max_connections: 4, ..Default::default() }).await.expect("connect");
+        let core = ferrum_meta::catalog::load_package_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/core")).expect("core");
+        let files: BTreeMap<String, String> =
+            [("package.yaml", PACKAGE), ("entities/tasks.yaml", ENTITIES)].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let catalog = Catalog::from_packages(vec![core, ferrum_meta::catalog::load_package_files(&files).expect("chatpkg")]).unwrap();
+        Kernel::boot(db, catalog, HookRegistry::default(), settings.clone(), None).await.expect("a kernel with answers off")
+    };
+    let refused = off
+        .save_connection_def(
+            &admin,
+            None,
+            &input(
+                "off_answers",
+                json!({"base": base.clone(), "auth": person_auth.clone(), "roles": ["Worker"],
+            "inbound": {"verify": verify, "json_in": "payload", "act": act("off_answers")}, "operations": post.clone()}),
+                Some(json!({"signing": SIGNING, "client": "client"})),
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("not available in this build"), "no connection that takes answers is saved: {refused}");
+    let live = ask(t2, "ask", "bob@acme.test").await.expect("a message, from the kernel that has answers on")["value"].as_str().unwrap().to_string();
+    let heard = sent.lock().unwrap().len();
+    off.update(&admin, "Task", t2, obj(json!({"ask": "ann@acme.test"})), None).await.unwrap();
+    while off.dispatch_outbox_once().await.unwrap() > 0 {}
+    assert_eq!(sent.lock().unwrap().len(), heard, "no token is made, nothing is sent");
+    let (h, body) = answer(&live, "U_BOB", "Off Track", "", 70);
+    off.connection_inbound(chat, &h, &none, body.as_bytes()).await.unwrap();
+    while off.run_jobs_once(4).await.unwrap() > 0 {}
+    assert_eq!(last_call(&k, chat).await.1.as_deref(), Some("answers from chat are not available in this build"), "no answer is taken");
 
     // ───────────── installation-wide callbacks (S14-3) ─────────────
     let mut twice = HookRegistry::default();

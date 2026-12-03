@@ -1527,7 +1527,13 @@ delivery id named, the same body is taken again once that many seconds have pass
 (the public address + `/api/connections/inbound/{id}`), with `?{param}={secret}` for a `query` connection, masked as
 every secret value is in the call log and captures.
 
-**Answers from chat** (S14-2, [BD-TBD](builder/decisions.md#bd-tbd-answers-from-chat-action-tokens)): a signature may
+**Answers from chat** (S14-2, [BD-TBD](builder/decisions.md#bd-tbd-answers-from-chat-action-tokens)) are **built and
+off**: saving a connection that takes answers, making a token and taking an answer are each refused ("answers from chat
+are not available in this build") unless the kernel turns them on, which only the test kit does. Why: the automation's
+author still picks the operation and destination of the call that carries a token, so the token can go where an
+administrator who knows the signing secret reads it, and editing `operations` resets nothing. S14-2b (a declared send,
+`act.send`, its destination the platform's; `operations` in the reset list; an identity-only sign-in for members' links)
+turns them on. What follows is what is built. A signature may
 say what is signed, `base` (a template of `{timestamp}` and `{body}`, the body exactly once; Slack's
 `"v0:{timestamp}:{body}"`; default `{timestamp}.{body}` with a timestamp, `{body}` without). `inbound.json_in` names a
 form field whose value is the JSON payload (Slack's `payload`), read once the call is verified; one that is not JSON is

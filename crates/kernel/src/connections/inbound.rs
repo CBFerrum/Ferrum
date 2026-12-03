@@ -828,6 +828,7 @@ impl Kernel {
     /// sign-in to `act.accounts`, who must be the token's person; then its capability as them, with their rights now,
     /// through the gate under the key `chat:{token}`. Any refusal rolls `tx` back, the use with it.
     async fn act_inbound(&self, tx: &mut Tx, conn: &Loaded, act: &Act, payload: &Value, delivery: &str) -> Result<Value> {
+        self.chat_answers_on()?;
         let tenant = conn.tenant;
         let digest = at(payload, Some(&act.token_at))
             .and_then(|t| t.strip_prefix(DIGEST).map(str::to_string))

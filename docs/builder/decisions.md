@@ -2295,6 +2295,13 @@ reach (A2-A3 2.1). A workspace made stricter later must bind every agent an owne
 
 Decided 3 December 2026 (S14-2, `gapclose/design/S14-S15-S16.md` A2.2; the independent read `gapclose/reports/S14-review.md`).
 
+* **Built and off**: S14-2 lands switched off (the kernel's `chat_answers`, turned on only by the test kit through the
+  feature `chat-answers`; no setting, environment or package reaches it). The fourth independent pass found that the
+  automation's author still picks the operation and destination of a token-carrying call, so a token can be sent where an
+  administrator who knows the signing secret reads it, and editing `operations` resets nothing. S14-2b turns it on: a
+  declared send (`act.send`) whose destination only the platform sets, `operations` in the reset list, and an
+  identity-only sign-in for members' links (L-e).
+
 * **What a token is**: one person's single-use grant to run one capability that changes something, on one record (its
   fixed `input.id`), the answer giving only the inputs left open (never an id). Only its SHA-256 is kept; at most 30 days.
 * **Only the platform makes one, as it sends that message to that person**: the `token` of an automation's `call` to a

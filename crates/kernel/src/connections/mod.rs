@@ -2535,6 +2535,9 @@ impl Kernel {
         if let Some(p) = self.description_problem(&ctx.schema, &input.description) {
             return Err(Error::field("description", p));
         }
+        if input.description.inbound_more.act.is_some() {
+            self.chat_answers_on().map_err(|e| Error::field("description", e.to_string()))?;
+        }
         if let Some(p) = input.description.inbound_more.act.as_ref().and_then(|a| answers_problem(&input.name, &input.description, a)) {
             return Err(Error::field("description", p));
         }
