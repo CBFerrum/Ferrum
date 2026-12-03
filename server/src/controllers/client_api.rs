@@ -270,6 +270,11 @@ fn cors(headers: &HeaderMap, method: &Method, key: &PublishableKey) -> Result<Op
     }
 }
 
+/// What a door route answers, its refusals included, with CORS for the key's origin (review L10).
+fn answered(origin: Option<String>, r: ApiResult<Response>) -> ApiResult<Response> {
+    Ok(with_cors(r.unwrap_or_else(IntoResponse::into_response), origin.as_deref()))
+}
+
 fn with_cors(mut res: Response, origin: Option<&str>) -> Response {
     let h = res.headers_mut();
     // Never a cookie, either way (R10).
@@ -405,21 +410,30 @@ struct TokenForm {
 async fn token(State(app): State<AppContext>, Path(value): Path<String>, headers: HeaderMap, axum::Form(form): axum::Form<TokenForm>) -> ApiResult<Response> {
     let st = app_state(&app)?;
     let f = front(&st, &value, &Method::POST, &headers).await?;
-    st.login_limiter.check(&f.net, &format!("{}|pk-token", f.net)).await?;
-    let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
-    let session = match form.grant_type.as_str() {
-        "authorization_code" => {
-            let (Some(code), Some(redirect), Some(verifier)) = (form.code.as_deref(), form.redirect_uri.as_deref(), form.code_verifier.as_deref()) else {
-                return Err(invalid_grant());
+    let origin = f.origin.clone();
+    // Its refusals too carry CORS, so the page can read them (review L10).
+    answered(
+        origin,
+        async {
+            st.login_limiter.check(&f.net, &format!("{}|pk-token", f.net)).await?;
+            let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+            let session = match form.grant_type.as_str() {
+                "authorization_code" => {
+                    let (Some(code), Some(redirect), Some(verifier)) = (form.code.as_deref(), form.redirect_uri.as_deref(), form.code_verifier.as_deref())
+                    else {
+                        return Err(invalid_grant());
+                    };
+                    let (user, _) = st.kernel.redeem_customer_code(&f.key, code, redirect, verifier).await.map_err(|_| invalid_grant())?;
+                    st.kernel.open_customer_session(&f.key, user, ua, &f.ip).await?
+                }
+                "refresh_token" => st.kernel.customer_refresh(&f.key, form.refresh_token.as_deref().unwrap_or_default()).await.map_err(|_| invalid_grant())?,
+                _ => return Err(refused("unsupported_grant_type", 400, "authorization_code or refresh_token")),
             };
-            let (user, _) = st.kernel.redeem_customer_code(&f.key, code, redirect, verifier).await.map_err(|_| invalid_grant())?;
-            st.kernel.open_customer_session(&f.key, user, ua, &f.ip).await?
+            let me = st.kernel.customer_ctx(f.key.tenant_id, session.user, None, "door".into(), None).await?;
+            Ok::<_, ApiError>(tokens(&st, &f.key, &session, &me.email, &me.full_name)?)
         }
-        "refresh_token" => st.kernel.customer_refresh(&f.key, form.refresh_token.as_deref().unwrap_or_default()).await.map_err(|_| invalid_grant())?,
-        _ => return Err(refused("unsupported_grant_type", 400, "authorization_code or refresh_token")),
-    };
-    let me = st.kernel.customer_ctx(f.key.tenant_id, session.user, None, "door".into(), None).await?;
-    Ok(with_cors(tokens(&st, &f.key, &session, &me.email, &me.full_name)?, f.origin.as_deref()))
+        .await,
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -434,40 +448,48 @@ async fn customer_code(State(app): State<AppContext>, Path(value): Path<String>,
     let started = Instant::now();
     let st = app_state(&app)?;
     let f = front(&st, &value, &Method::POST, &headers).await?;
-    let (token, nonce) = headers
-        .get("ferrum-guard")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.rsplit_once(':'))
-        .ok_or_else(|| refused("guard", 422, "solve the page's challenge and send it with Ferrum-Guard"))?;
-    let email = crate::extract::named_address(&ask.email);
-    let s = ferrum_kernel::guard::Submission { token, nonce, honeypot: None, client_ip: &f.ip, address: Some(&email) };
-    st.kernel.guard_check(f.key.tenant_id, "customer.code", &s).await?;
-    if !email.is_empty() {
-        let slug = st.shell.workspace(f.key.tenant_id).await?.slug.clone();
-        // Whatever happened (an unknown address, a member, a limit): the same answer, in the same time. With a name and a
-        // portal role open to public sign-up, a new address is sent the sign-up code (a portal person their sign-in code,
-        // anyone else nothing: `request_portal_signup`'s own rule); without, a portal person their sign-in code.
-        let name = ask.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
-        match (name, st.kernel.door_signup_role(f.key.tenant_id).await.ok().flatten()) {
-            (Some(name), Some(role)) => {
-                let req = ferrum_kernel::portal_signup::SignupRequest {
-                    tenant: slug,
-                    role,
-                    name: name.to_string(),
-                    email: email.clone(),
-                    passes: Default::default(),
-                };
-                let _ = st.kernel.request_portal_signup(&req, &f.net).await;
+    let origin = f.origin.clone();
+    // Its refusals too carry CORS, so the page can read them (review L10).
+    answered(
+        origin,
+        async {
+            let (token, nonce) = headers
+                .get("ferrum-guard")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.rsplit_once(':'))
+                .ok_or_else(|| refused("guard", 422, "solve the page's challenge and send it with Ferrum-Guard"))?;
+            let email = crate::extract::named_address(&ask.email);
+            let s = ferrum_kernel::guard::Submission { token, nonce, honeypot: None, client_ip: &f.ip, address: Some(&email) };
+            st.kernel.guard_check(f.key.tenant_id, "customer.code", &s).await?;
+            if !email.is_empty() {
+                let slug = st.shell.workspace(f.key.tenant_id).await?.slug.clone();
+                // Whatever happened (an unknown address, a member, a limit): the same answer, in the same time. With a name and a
+                // portal role open to public sign-up, a new address is sent the sign-up code (a portal person their sign-in code,
+                // anyone else nothing: `request_portal_signup`'s own rule); without, a portal person their sign-in code.
+                let name = ask.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+                match (name, st.kernel.door_signup_role(f.key.tenant_id).await.ok().flatten()) {
+                    (Some(name), Some(role)) => {
+                        let req = ferrum_kernel::portal_signup::SignupRequest {
+                            tenant: slug,
+                            role,
+                            name: name.to_string(),
+                            email: email.clone(),
+                            passes: Default::default(),
+                        };
+                        let _ = st.kernel.request_portal_signup(&req, &f.net).await;
+                    }
+                    _ => {
+                        let _ = st.kernel.send_sign_in_code_guarded(&slug, &email, true).await;
+                    }
+                }
             }
-            _ => {
-                let _ = st.kernel.send_sign_in_code_guarded(&slug, &email, true).await;
+            if let Some(left) = Duration::from_millis(600).checked_sub(started.elapsed()) {
+                tokio::time::sleep(left).await;
             }
+            Ok::<_, ApiError>(Json(json!({"sent": true})).into_response())
         }
-    }
-    if let Some(left) = Duration::from_millis(600).checked_sub(started.elapsed()) {
-        tokio::time::sleep(left).await;
-    }
-    Ok(with_cors(Json(json!({"sent": true})).into_response(), f.origin.as_deref()))
+        .await,
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -480,45 +502,77 @@ struct CodeAnswer {
 async fn customer_token_route(State(app): State<AppContext>, Path(value): Path<String>, headers: HeaderMap, Json(a): Json<CodeAnswer>) -> ApiResult<Response> {
     let st = app_state(&app)?;
     let f = front(&st, &value, &Method::POST, &headers).await?;
-    st.login_limiter.check(&f.net, &format!("{}|pk-code", f.net)).await?;
-    let slug = st.shell.workspace(f.key.tenant_id).await?.slug.clone();
-    let signed = st.kernel.sign_in_with_code(&slug, &crate::extract::named_address(&a.email), &a.code).await.map_err(|_| invalid_grant())?;
-    let user = match signed {
-        // A workspace that requires two-factor is never signed in by a code alone (review M8): only a whole session.
-        ferrum_kernel::auth::SignIn::Session(s) => s.user,
-        _ => return Err(invalid_grant()),
-    };
-    let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
-    let session = st.kernel.open_customer_session(&f.key, user, ua, &f.ip).await?;
-    let me = st.kernel.customer_ctx(f.key.tenant_id, user, None, "door".into(), None).await?;
-    Ok(with_cors(tokens(&st, &f.key, &session, &me.email, &me.full_name)?, f.origin.as_deref()))
+    let origin = f.origin.clone();
+    // Its refusals too carry CORS, so the page can read them (review L10).
+    answered(
+        origin,
+        async {
+            st.login_limiter.check(&f.net, &format!("{}|pk-code", f.net)).await?;
+            let slug = st.shell.workspace(f.key.tenant_id).await?.slug.clone();
+            let signed = st.kernel.sign_in_with_code(&slug, &crate::extract::named_address(&a.email), &a.code).await.map_err(|_| invalid_grant())?;
+            let user = match signed {
+                // A workspace that requires two-factor is never signed in by a code alone (review M8): only a whole session.
+                ferrum_kernel::auth::SignIn::Session(s) => s.user,
+                _ => return Err(invalid_grant()),
+            };
+            let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+            let session = st.kernel.open_customer_session(&f.key, user, ua, &f.ip).await?;
+            let me = st.kernel.customer_ctx(f.key.tenant_id, user, None, "door".into(), None).await?;
+            Ok::<_, ApiError>(tokens(&st, &f.key, &session, &me.email, &me.full_name)?)
+        }
+        .await,
+    )
 }
 
 /// `GET /api/pk/{key}/customer/me` → `{email, name}`.
 async fn customer_me(State(app): State<AppContext>, Path(value): Path<String>, headers: HeaderMap) -> ApiResult<Response> {
     let st = app_state(&app)?;
     let f = front(&st, &value, &Method::GET, &headers).await?;
-    let me = customer_of(&st, &headers, &f.key).await?.ok_or_else(|| ApiError(Error::Unauthorized("sign in first".into())))?;
-    Ok(with_cors(Json(json!({"email": me.email, "name": me.full_name})).into_response(), f.origin.as_deref()))
+    let origin = f.origin.clone();
+    // Its refusals too carry CORS, so the page can read them (review L10).
+    answered(
+        origin,
+        async {
+            let me = customer_of(&st, &headers, &f.key).await?.ok_or_else(|| ApiError(Error::Unauthorized("sign in first".into())))?;
+            Ok::<_, ApiError>(Json(json!({"email": me.email, "name": me.full_name})).into_response())
+        }
+        .await,
+    )
 }
 
 /// `POST /api/pk/{key}/customer/logout`: this session and its refresh family.
 async fn customer_logout(State(app): State<AppContext>, Path(value): Path<String>, headers: HeaderMap) -> ApiResult<Response> {
     let st = app_state(&app)?;
     let f = front(&st, &value, &Method::POST, &headers).await?;
-    let me = customer_of(&st, &headers, &f.key).await?.ok_or_else(|| ApiError(Error::Unauthorized("sign in first".into())))?;
-    let sid = session_of_token(&st, &headers).ok_or_else(|| ApiError(Error::Unauthorized("sign in first".into())))?;
-    st.kernel.logout_customer(me.tenant, me.user, sid).await?;
-    Ok(with_cors(StatusCode::NO_CONTENT.into_response(), f.origin.as_deref()))
+    let origin = f.origin.clone();
+    // Its refusals too carry CORS, so the page can read them (review L10).
+    answered(
+        origin,
+        async {
+            let me = customer_of(&st, &headers, &f.key).await?.ok_or_else(|| ApiError(Error::Unauthorized("sign in first".into())))?;
+            let sid = session_of_token(&st, &headers).ok_or_else(|| ApiError(Error::Unauthorized("sign in first".into())))?;
+            st.kernel.logout_customer(me.tenant, me.user, sid).await?;
+            Ok::<_, ApiError>(StatusCode::NO_CONTENT.into_response())
+        }
+        .await,
+    )
 }
 
 /// `POST /api/pk/{key}/customer/logout_all`: every customer session of the person; their screens stay signed in.
 async fn customer_logout_all(State(app): State<AppContext>, Path(value): Path<String>, headers: HeaderMap) -> ApiResult<Response> {
     let st = app_state(&app)?;
     let f = front(&st, &value, &Method::POST, &headers).await?;
-    let me = customer_of(&st, &headers, &f.key).await?.ok_or_else(|| ApiError(Error::Unauthorized("sign in first".into())))?;
-    st.kernel.logout_customer_everywhere(me.tenant, me.user).await?;
-    Ok(with_cors(StatusCode::NO_CONTENT.into_response(), f.origin.as_deref()))
+    let origin = f.origin.clone();
+    // Its refusals too carry CORS, so the page can read them (review L10).
+    answered(
+        origin,
+        async {
+            let me = customer_of(&st, &headers, &f.key).await?.ok_or_else(|| ApiError(Error::Unauthorized("sign in first".into())))?;
+            st.kernel.logout_customer_everywhere(me.tenant, me.user).await?;
+            Ok::<_, ApiError>(StatusCode::NO_CONTENT.into_response())
+        }
+        .await,
+    )
 }
 
 /// The body, within the workspace's, the network's and the replica's bytes in flight, at its pace (A11 2.8 "Budgets").
@@ -756,19 +810,35 @@ async fn invoke_with(st: &AppState, f: Front, id: &str, method: Method, query: V
 async fn list(State(app): State<AppContext>, Path(value): Path<String>, headers: HeaderMap) -> ApiResult<Response> {
     let st = app_state(&app)?;
     let f = front(&st, &value, &Method::GET, &headers).await?;
-    let customer = customer_of(&st, &headers, &f.key).await?;
-    let ids = st.kernel.door_catalog(&f.key, customer.as_ref().map(|c| c.user)).await?;
-    Ok(with_cors(Json(json!({"capabilities": ids})).into_response(), f.origin.as_deref()))
+    let origin = f.origin.clone();
+    // Its refusals too carry CORS, so the page can read them (review L10).
+    answered(
+        origin,
+        async {
+            let customer = customer_of(&st, &headers, &f.key).await?;
+            let ids = st.kernel.door_catalog(&f.key, customer.as_ref().map(|c| c.user)).await?;
+            Ok::<_, ApiError>(Json(json!({"capabilities": ids})).into_response())
+        }
+        .await,
+    )
 }
 
 /// `GET /api/pk/{key}/capabilities/{id}`: 404 for one not open to the caller.
 async fn describe(State(app): State<AppContext>, Path((value, id)): Path<(String, String)>, headers: HeaderMap) -> ApiResult<Response> {
     let st = app_state(&app)?;
     let f = front(&st, &value, &Method::GET, &headers).await?;
-    let customer = customer_of(&st, &headers, &f.key).await?;
-    let all = st.kernel.door_catalog(&f.key, customer.as_ref().map(|c| c.user)).await?;
-    let one = all.into_iter().find(|c| c["id"] == id.as_str()).ok_or_else(|| refused("not_found", 404, format!("there is no operation {id} here")))?;
-    Ok(with_cors(Json(one).into_response(), f.origin.as_deref()))
+    let origin = f.origin.clone();
+    // Its refusals too carry CORS, so the page can read them (review L10).
+    answered(
+        origin,
+        async {
+            let customer = customer_of(&st, &headers, &f.key).await?;
+            let all = st.kernel.door_catalog(&f.key, customer.as_ref().map(|c| c.user)).await?;
+            let one = all.into_iter().find(|c| c["id"] == id.as_str()).ok_or_else(|| refused("not_found", 404, format!("there is no operation {id} here")))?;
+            Ok::<_, ApiError>(Json(one).into_response())
+        }
+        .await,
+    )
 }
 
 /// `GET /api/pk/{key}/guard?scope=`: S4-P5's challenge for a guarded call (or a code sign-in, API-5).
@@ -780,11 +850,19 @@ async fn guard(
 ) -> ApiResult<Response> {
     let st = app_state(&app)?;
     let f = front(&st, &value, &Method::GET, &headers).await?;
-    let scope = query.get("scope").cloned().unwrap_or_default();
-    let c = st.kernel.guard_challenge(f.key.tenant_id, &scope).await?;
-    let mut res = Json(json!({"token": c.token, "bits": c.bits})).into_response();
-    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(with_cors(res, f.origin.as_deref()))
+    let origin = f.origin.clone();
+    // Its refusals too carry CORS, so the page can read them (review L10).
+    answered(
+        origin,
+        async {
+            let scope = query.get("scope").cloned().unwrap_or_default();
+            let c = st.kernel.guard_challenge(f.key.tenant_id, &scope).await?;
+            let mut res = Json(json!({"token": c.token, "bits": c.bits})).into_response();
+            res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            Ok::<_, ApiError>(res)
+        }
+        .await,
+    )
 }
 
 pub fn routes() -> Routes {

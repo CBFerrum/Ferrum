@@ -27,6 +27,10 @@ fn another_origin_gets_no_cors_headers_and_403() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(h.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()), Some("https://shop.example"));
         assert!(h.get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none(), "never with credentials");
+        // Guard: a sign-in route's refusal carries CORS too (`answered`, review L10), so the page reads `invalid_grant`.
+        let (status, h, body) = w.door(Method::GET, &pk, "/customer/me", &[("origin", "https://shop.example"), ("sec-fetch-mode", "cors")], None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(h.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()), Some("https://shop.example"), "a refusal the page cannot read");
         // Guard: the origin check in `cors`.
         let (status, h, body) = w
             .door(
