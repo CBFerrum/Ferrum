@@ -458,6 +458,10 @@ impl Kernel {
         let Some((tenant, user, token_version, locked, two_factor, required)) = person else {
             // Someone outside confirming their sign-up: made a portal person now, and signed in.
             let made = crate::portal_signup::confirm(&mut tx, tenant_slug, &email, &code).await?;
+            // The code it answered proved the address (N9).
+            if let Some(s) = &made {
+                self.prove_address(&mut tx, s.tenant, &email, "code_sign_up").await?;
+            }
             let required: bool = match &made {
                 Some(s) => {
                     sqlx::query_scalar("select coalesce(settings->'require_two_factor' = 'true'::jsonb, false) from tenant where id = $1")
@@ -499,6 +503,8 @@ impl Kernel {
             return Err(denied());
         }
         sqlx::query("update sign_in_code set used_at = now() where id = $1").bind(id).execute(&mut *tx).await?;
+        // The code it answered proved the account's address (N9).
+        self.prove_address(&mut tx, tenant, &email, "code_sign_in").await?;
         let session = Session { tenant, user, token_version };
         if two_factor {
             tx.commit().await?;

@@ -1826,6 +1826,16 @@ One that cannot be used is recorded `skipped` with why: no address, no phone num
 opted out, no channel configured, a limit. A code is six digits, kept as a salted digest, valid ten minutes, once,
 within five tries; five a recipient an hour. The template reads it as `values.code`.
 
+**Proven addresses** (N9, APIQ-3 first slice): an e-mail address proves itself in a workspace by answering a code sent
+to it: a code sign-in, a code sign-up, or `verify_code` for an e-mail recipient (never a number). The kernel keeps
+`proven_address (tenant_id, address, proven_at, how)` (`how`: `code_sign_in`, `code_sign_up`, `message_code`), written
+only by those three in the transaction that accepted the code. `Kernel::address_proven(&mut tx, tenant, email) ->
+bool` (lower-cased and trimmed) is what a sender of later mail (a journey step, a reminder, a digest) asks, in its own
+transaction, and it skips an address for which it is false, recording its own "not proven" outcome; mail an operation
+sends at once to the address just typed is not asked. The personal-data report lists the rows
+(`proven_addresses`); an erasure deletes them; the table travels with a move and a sandbox. Not yet: an app's own
+confirmation as a proof, invitation acceptance and password-reset links.
+
 **The log**: `GET /api/messages/log?entity=&record_id=` (whoever may read the record) or `?recipient=` (administrators;
 an address or a number) → `{sends: [{id, template, channel, recipient, user_id, entity, record_id, language, state,
 reason, provider_id, error, content, created_at, updated_at}]}`, newest first. `state`: `queued`, `held` (quiet hours),
