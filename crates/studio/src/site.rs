@@ -5,12 +5,12 @@
 //! | `POST /query` | a spec → `{columns, rows, totals, meta}` |
 //! | `GET /fields/{entity}` | groupable/aggregatable fields, functions, buckets |
 //! | `GET /sources` | built-in report catalog (chart sources) and readable entities |
-//! | `GET /reports`, `/charts`, `/cards`, `/dashboards`, `/spaces` | records the caller may open (`?module=`, `?entity=`) |
+//! | `GET /reports`, `/charts`, `/cards`, `/dashboards`, `/spaces` | records the caller may open (`?module=`, `?entity=`, `?package=`) |
 //! | `GET\|POST /reports/{id}/run` | `{filters?, search?, sort?, limit?, from?, to?}` → `{report, data}` |
 //! | `GET\|POST /reports/{id}/export` | same, `format=csv` → a CSV file |
 //! | `GET\|POST /charts/{id}/data`, `/cards/{id}/data` | runtime settings, `dashboard?` + `values?` |
 //! | `POST /charts/preview`, `/cards/preview` | `{record, filter_defs?, values?, ...}` for the builder |
-//! | `GET\|POST /dashboards/{id}/data` | `{values?}` (dashboard filter values) → every widget |
+//! | `GET\|POST /dashboards/{id}/data` | `{values?, fresh?}` (dashboard filter values; read again now) → every widget |
 //! | `GET /spaces/{id}/data` | every block, resolved for the caller |
 //!
 //! | `GET /catalog` | `?q=&entity=&effect=` → `{capabilities, events}` the caller may use (docs/logic) |
@@ -137,7 +137,7 @@ impl Site for StudioSite {
             ("GET", ["fields", entity]) => ok(query::fields(ctx, entity)?),
             ("GET", ["sources"]) => ok(sources(ctx)),
             ("GET", [seg]) if kind(seg).is_some() => {
-                ok(builder::list(k, ctx, kind(seg).unwrap_or(REPORT), param(&req, "module"), param(&req, "entity")).await?)
+                ok(builder::list(k, ctx, kind(seg).unwrap_or(REPORT), param(&req, "module"), param(&req, "entity"), param(&req, "package")).await?)
             }
             ("GET" | "POST", ["reports", id, "run"]) => ok(builder::run_report(k, ctx, uuid(id)?, &Runtime::parse(&settings(&req)?)?).await?),
             ("GET" | "POST", ["reports", id, "export"]) => {
@@ -176,10 +176,11 @@ impl Site for StudioSite {
                     Some(Value::Object(o)) => o.clone(),
                     Some(_) => return Err(Error::field("values", "must be an object of dashboard filter values")),
                 };
-                if let Some(extra) = s.as_object().and_then(|o| o.keys().find(|k| k.as_str() != "values")) {
+                if let Some(extra) = s.as_object().and_then(|o| o.keys().find(|k| !matches!(k.as_str(), "values" | "fresh"))) {
                     return Err(Error::field(extra, "unknown setting; send dashboard filter values as {\"values\": {...}}"));
                 }
-                ok(builder::dashboard_data(k, ctx, uuid(id)?, &values).await?)
+                let fresh = matches!(s.get("fresh"), Some(Value::Bool(true))) || s.get("fresh").and_then(Value::as_str) == Some("true");
+                ok(builder::dashboard_read(k, ctx, uuid(id)?, &values, fresh).await?)
             }
             ("GET", ["spaces", id, "data"]) => ok(builder::space_data(k, ctx, uuid(id)?).await?),
             ("GET", ["catalog"]) => ok(catalog(k, ctx, &req)),

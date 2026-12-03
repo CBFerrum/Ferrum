@@ -244,6 +244,12 @@ impl Kernel {
                 tx.commit().await?;
             }
         }
+        // Its Studio items, as standard items (design S8, F1); when Studio itself arrives, every installed package's.
+        let studio_too = closure.iter().any(|p| p == "studio");
+        for name in ctx.schema.packages.iter().filter(|p| studio_too || closure.contains(p)) {
+            let Some(pkg) = catalog.package(name).filter(|p| !p.manifest.studio.is_empty()) else { continue };
+            self.sync_package_studio(&ctx, name, &pkg.manifest.studio).await.map_err(|e| Error::Internal(format!("{name}: {e}")))?;
+        }
         self.report_conflicts(tenant).await?;
         Ok(Installed { packages: closure, kept_newer })
     }
