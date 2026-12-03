@@ -102,9 +102,7 @@ async fn chat_service() -> (u16, Sent) {
             let kept = kept.clone();
             tokio::spawn(async move {
                 let (mut buf, mut chunk) = (Vec::new(), [0u8; 8192]);
-                let mut path = String::new();
-                let mut head_auth = String::new();
-                let length = loop {
+                let (path, head_auth, length) = loop {
                     let n = socket.read(&mut chunk).await.unwrap_or(0);
                     if n == 0 {
                         return;
@@ -112,10 +110,11 @@ async fn chat_service() -> (u16, Sent) {
                     buf.extend_from_slice(&chunk[..n]);
                     if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                         let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
-                        path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
-                        head_auth = head.lines().find_map(|l| l.strip_prefix("authorization:")).unwrap_or_default().trim().to_string();
+                        let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                        let auth = head.lines().find_map(|l| l.strip_prefix("authorization:")).unwrap_or_default().trim().to_string();
+                        let length = head.lines().find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
                         buf.drain(..end + 4);
-                        break head.lines().find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                        break (path, auth, length);
                     }
                 };
                 while buf.len() < length {
