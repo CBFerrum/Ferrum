@@ -40,6 +40,8 @@ fn a_database_synced_before_the_fence_gets_it_at_its_next_start() {
             .execute(&mut *tx)
             .await
             .unwrap();
+        // And the fence on workspace entities' records, which DDL 8 adds (AG-6 f).
+        sqlx::query("drop trigger ferrum_agent_fence on custom_record").execute(&mut *tx).await.unwrap();
         sqlx::query("update cluster_state set value = regexp_replace(value, ':[0-9]+$', ':4') where key = 'catalog_fingerprint'")
             .execute(&mut *tx)
             .await
@@ -69,7 +71,24 @@ fn a_database_synced_before_the_fence_gets_it_at_its_next_start() {
         .fetch_one(&mut *tx)
         .await
         .unwrap();
+        // N12: the claim carries five arguments at DDL 6 (field, waiting, sending, ended, done).
+        let nargs: i16 = sqlx::query_scalar(
+            "select t.tgnargs from pg_trigger t join pg_class c on c.oid = t.tgrelid where c.relname = 'e_notice' and t.tgname = 'ferrum_agent_claim'",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
         assert_eq!(back, 2, "the stamp and the claim are back on the waiting table");
+        let mut tx = k.db.system_tx().await.unwrap();
+        let custom: i64 = sqlx::query_scalar(
+            "select count(*) from pg_trigger t join pg_class c on c.oid = t.tgrelid where c.relname = 'custom_record' and t.tgname = 'ferrum_agent_fence'",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(custom, 1, "the fence is on workspace entities' records at DDL 8");
+        assert_eq!(nargs, 5, "the claim is given the done values (DDL 6)");
     });
 }

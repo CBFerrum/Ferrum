@@ -9,7 +9,7 @@ use ferrum_kernel::jobs::{Job, JobHandler, NewJob};
 use ferrum_kernel::{Ctx, HookRegistry, Kernel, KernelSettings, Result, Trace};
 use ferrum_meta::Package;
 use ferrum_meta::agents::Class;
-use ferrum_testkit::{App, Kit, Workspace, agent_run, at_screen, database, obj, refused, run, run_jobs, uid};
+use ferrum_testkit::{App, Kit, Workspace, agent_call, agent_run, at_screen, database, obj, refused, run, run_jobs, uid};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -19,11 +19,29 @@ use uuid::Uuid;
 const PACKAGE: &str = r#"package: origintest
 version: 0.1.0
 depends: [core]
+money_tables:
+  - {table: origintest_credit, amount: amount, currency: currency}
 roles:
   - name: Clerk
     permissions:
       - {entity: Order, read: true, write: true, create: true, delete: true, submit: true, cancel: true}
       - {entity: Notice, read: true, write: true, create: true, delete: true}
+      - {entity: Invite, read: true, write: true, create: true, delete: true}
+"#;
+
+/// A sender that claims and finishes in one step (N12): no sending state.
+const INVITE: &str = r#"name: Invite
+label: Invite
+kind: master
+title_field: subject
+fields:
+  - {name: subject, label: Subject, type: data}
+  - {name: status, label: Status, type: select, options: [Draft, Scheduled, Sent, Bounced, Cancelled], default: Draft}
+agent:
+  money: false
+  decides: false
+  sends: {field: status, waiting: [Scheduled], sending: [], done: [Sent], ended: [Cancelled]}
+  external: [create, update]
 "#;
 
 /// Records the app sends later from a state, as Comms sends a queued mail (A2-A3 2.2 `sends`).
@@ -67,7 +85,42 @@ actions:
       returns: {type: object}
       completion: The order is approved
       agent: {money: false, destructive: false, decides: true}
+  - name: credit
+    label: Credit (says it moves no money)
+    permission: write
+    contract:
+      effect: transactional_action
+      returns: {type: object}
+      completion: A credit is written
+      agent: {money: false, destructive: false, decides: false}
+  - name: refund
+    label: Refund (says what it moves)
+    permission: write
+    params:
+      - {name: amount, label: Amount, type: decimal}
+    contract:
+      effect: transactional_action
+      returns: {type: object}
+      completion: A refund is written
+      agent: {money: {amount: params.amount, currency: doc.currency}, destructive: false, decides: false}
+  - name: settle
+    label: Settle (its hook approves as the system)
+    permission: write
+    contract:
+      effect: transactional_action
+      returns: {type: object}
+      completion: Settled
+      agent: {money: false, destructive: false, decides: false}
 "#;
+
+/// A ledger its app posts to (its own SQL makes the table).
+const POSTING: &str =
+    "name: OrderPosting\nlabel: Order Posting\nkind: ledger\ntable: origintest_posting\nfields:\n  - {name: amount, label: Amount, type: decimal}\n";
+const POSTING_SQL: &str = "create table origintest_posting (tenant_id uuid not null, id uuid not null, amount numeric, created_at timestamptz not null default now(), primary key (tenant_id, id));";
+
+/// The app's own money table (its manifest's `money_tables`).
+const CREDIT_SQL: &str =
+    "create table origintest_credit (tenant_id uuid not null, id uuid not null, amount numeric not null, currency text not null, primary key (tenant_id, id));";
 
 const LINE: &str = r#"name: OrderLine
 label: Order Line
@@ -82,6 +135,10 @@ fn package() -> Package {
         ("entities/order.yaml".to_string(), ENTITY.to_string()),
         ("entities/order_line.yaml".to_string(), LINE.to_string()),
         ("entities/notice.yaml".to_string(), NOTICE.to_string()),
+        ("entities/invite.yaml".to_string(), INVITE.to_string()),
+        ("sql/001_credit.sql".to_string(), CREDIT_SQL.to_string()),
+        ("entities/order_posting.yaml".to_string(), POSTING.to_string()),
+        ("sql/002_posting.sql".to_string(), POSTING_SQL.to_string()),
     ]);
     ferrum_meta::catalog::load_package_files(&files).expect("package")
 }
@@ -107,21 +164,138 @@ impl JobHandler for Work {
     }
 }
 
+/// Writes a credit row, as an app moving money in its own tables does.
+async fn write_credit(tx: &mut ferrum_kernel::Tx, tenant: Uuid) -> Result<()> {
+    sqlx::query("insert into origintest_credit (tenant_id, id, amount, currency) values ($1, $2, 5, 'EUR')")
+        .bind(tenant)
+        .bind(Uuid::now_v7())
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Order's actions: `credit` and `refund` write a credit row; `settle` approves the order as the system.
+struct Orders;
+
+#[async_trait::async_trait]
+impl ferrum_kernel::DocHook for Orders {
+    async fn action(&self, hc: &mut ferrum_kernel::HookCtx<'_>, name: &str, doc: &ferrum_kernel::Doc, _: &Value) -> Result<Option<Value>> {
+        match name {
+            "credit" | "refund" => {
+                write_credit(hc.tx, hc.ctx.tenant).await?;
+                Ok(Some(json!({"credited": true})))
+            }
+            "settle" => {
+                let system = Ctx::system(hc.ctx.tenant, hc.ctx.schema.clone());
+                let id = uid(doc);
+                hc.kernel.run_action_tx(&system, hc.tx, "Order", id, "approve", &json!({})).await?;
+                Ok(Some(json!({"settled": true})))
+            }
+            "approve" => Ok(Some(json!({"approved": true}))),
+            _ => Ok(None),
+        }
+    }
+    /// A submitted order writes its credit row: money its submit moves, in the submit's frame.
+    async fn on_submit(&self, hc: &mut ferrum_kernel::HookCtx<'_>, _: &ferrum_kernel::Doc) -> Result<()> {
+        write_credit(hc.tx, hc.ctx.tenant).await
+    }
+}
+
+/// A job writing a credit row as the agent's queued work.
+struct CreditJob;
+
+#[async_trait::async_trait]
+impl JobHandler for CreditJob {
+    fn kind(&self) -> &'static str {
+        "origintest.credit"
+    }
+    fn title(&self) -> &'static str {
+        "Credit"
+    }
+    fn agent_classes(&self) -> &'static [Class] {
+        &[Class::Transactional]
+    }
+    async fn run(&self, k: &Kernel, job: &Job) -> Result<Value> {
+        let mut tx = k.db.tenant_tx(job.tenant_id).await?;
+        write_credit(&mut tx, job.tenant_id).await?;
+        tx.commit().await?;
+        Ok(json!({}))
+    }
+}
+
 fn work(hooks: &mut HookRegistry) {
+    hooks.register("Order", Arc::new(Orders));
+    hooks.add_job_handler(Arc::new(CreditJob));
     hooks.add_job_handler(Arc::new(Work("origintest.ping", &[Class::External])));
     hooks.add_job_handler(Arc::new(Work("origintest.local", &[Class::Transactional])));
     hooks.add_job_handler(Arc::new(Work("origintest.any", &[Class::External, Class::Unclassified])));
 }
 
+/// Another app's package (`sinktest`), whose sinks are active only where it is installed: one that says nothing of what
+/// it does (`Undeclared`: its own app's records' events count as external and unclassified) and one that says Order's
+/// updates leave the installation (`Outside`).
+const SINKTEST: &str = r#"package: sinktest
+version: 0.1.0
+depends: [core]
+roles:
+  - name: Pinger
+    permissions:
+      - {entity: Ping, read: true, write: true, create: true}
+"#;
+
+const PING: &str =
+    "name: Ping\nlabel: Ping\nkind: master\nfields:\n  - {name: note, label: Note, type: data}\nagent:\n  money: false\n  decides: false\n  sends: false\n";
+
+fn sinktest() -> std::result::Result<Vec<Package>, ferrum_meta::MetaError> {
+    let files = BTreeMap::from([("package.yaml".to_string(), SINKTEST.to_string()), ("entities/ping.yaml".to_string(), PING.to_string())]);
+    Ok(vec![ferrum_meta::catalog::load_package_files(&files)?])
+}
+
+struct Undeclared;
+
+#[async_trait::async_trait]
+impl ferrum_kernel::EventSink for Undeclared {
+    async fn on_event(&self, _: &Kernel, _: &ferrum_kernel::outbox::Event) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct Outside;
+
+#[async_trait::async_trait]
+impl ferrum_kernel::EventSink for Outside {
+    async fn on_event(&self, _: &Kernel, _: &ferrum_kernel::outbox::Event) -> Result<()> {
+        Ok(())
+    }
+    async fn agent_classes(&self, _: &Kernel, _: Uuid, topic: &str) -> Option<ferrum_kernel::SinkUse> {
+        Some(match topic {
+            "Order.updated" => ferrum_kernel::SinkUse::Classes(vec![Class::External]),
+            _ => ferrum_kernel::SinkUse::Nothing,
+        })
+    }
+}
+
+fn sinks(hooks: &mut HookRegistry) {
+    hooks.add_event_sink(Arc::new(Undeclared));
+    hooks.add_event_sink(Arc::new(Outside));
+}
+
 static KIT: OnceCell<Kit> = OnceCell::const_new();
 
 async fn workspace(slug: &str) -> (&'static Kit, Workspace, Ctx) {
+    workspace_in(slug, &["origintest"]).await
+}
+
+/// A workspace with `packages` (`sinktest` makes its clerk a Pinger too).
+async fn workspace_in(slug: &str, packages: &[&str]) -> (&'static Kit, Workspace, Ctx) {
     let app = App { id: "origintest-work", packages: || Ok(vec![]), register: work, reports: Vec::new };
+    let sinks = App { id: "sinktest", packages: sinktest, register: sinks, reports: Vec::new };
     let kit = KIT
-        .get_or_init(|| async move { Kit::boot_with(&database("FERRUM_TEST_DATABASE_URL"), &[app], vec![package()], KernelSettings::default()).await })
+        .get_or_init(|| async move { Kit::boot_with(&database("FERRUM_TEST_DATABASE_URL"), &[app, sinks], vec![package()], KernelSettings::default()).await })
         .await;
-    let ws = kit.workspace(slug, &["origintest"], Value::Null).await;
-    let clerk = ws.user(&format!("clerk@{slug}.test"), &["Clerk"]).await;
+    let ws = kit.workspace(slug, packages, Value::Null).await;
+    let roles: &[&str] = if packages.contains(&"sinktest") { &["Clerk", "Pinger"] } else { &["Clerk"] };
+    let clerk = ws.user(&format!("clerk@{slug}.test"), roles).await;
     (kit, ws, clerk)
 }
 
@@ -152,8 +326,9 @@ fn only_the_kernels_writers_write_in_an_agents_call_and_only_in_its_own_transact
         let agent = Uuid::now_v7();
         let id = agent_run(agent, &[Class::Transactional], false, async {
             let made = k.invoke(&clerk, create("One", "fence-1")).await.expect("the call writes through the kernel's writers");
-            // Anything else the call opens is not the call: it writes nothing (a hook's own `invoke`, a task it spawns).
-            refused(k.invoke(&clerk, create("Two", "fence-2")).await, "agent fence", "only in its own transaction");
+            // Anything else the call opens is not the call: it writes nothing (a hook's own `invoke`, a task it spawns),
+            // refused before it opens a transaction (review L4; the fence holds its entity tables beneath).
+            refused(k.invoke(&clerk, create("Two", "fence-2")).await, "agent step", "not in another");
             uid(&made.result)
         })
         .await;
@@ -246,12 +421,11 @@ fn every_entity_and_child_table_has_the_fence_with_its_entitys_classification() 
     run(async {
         let (kit, ws, _clerk) = workspace("fence-tables").await;
         let schema = kit.k.registry.schema(ws.tenant).await.unwrap();
-        // Not fenced yet, by name, for AG-6's next pieces to empty: workspace (Studio) entities' and ledgers' tables.
-        let not_yet = |e: &ferrum_meta::EffEntity| e.custom || e.def.kind == ferrum_meta::EntityKind::Ledger;
+        // Every table: workspace entities' (custom_record) and ledgers' included since AG-6 f.
         let tables: Vec<String> = schema
             .entities
             .values()
-            .filter(|e| !e.table.is_empty() && !not_yet(e))
+            .filter(|e| !e.table.is_empty())
             .flat_map(|e| std::iter::once(e.table.clone()).chain(e.children.values().map(|c| c.table.clone())))
             .collect();
         let mut tx = kit.k.db.system_tx().await.unwrap();
@@ -541,5 +715,523 @@ fn nothing_reaches_outside_while_an_agents_call_runs() {
         let waits = agent_run(agent, &outside, true, k.outward(ws.tenant)).await;
         assert!(matches!(&waits, Err(ferrum_kernel::Error::Wait(why, _)) if why.contains("paused")), "a paused agent's queued work waits: {waits:?}");
         k.outward(ws.tenant).await.expect("a person's work reaches outside as before");
+    });
+}
+
+// ── AG-6 part d, events half (A2-A3 2.3 "Consumers", 2.4 rows 8 and 11, 2.7.4 `on_event`, 2.7.7) ──
+
+fn update(id: Uuid, note: &str, key: &str) -> Invocation {
+    Invocation::new("origintest.order.update", json!({"id": id, "values": {"note": note}})).key(key)
+}
+
+/// An active webhook of the workspace subscribed to `topic`.
+async fn webhook(k: &Kernel, tenant: Uuid, topic: &str) {
+    let mut tx = k.db.tenant_tx(tenant).await.unwrap();
+    sqlx::query("insert into webhook (tenant_id, id, name, url, topics) values ($1, $2, 'it', 'https://hooks.invalid/it', array[$3])")
+        .bind(tenant)
+        .bind(Uuid::now_v7())
+        .bind(topic)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// The last `topic` event of record `id` once the dispatcher has taken it: (done, attempts, last error, dead).
+async fn handled(k: &Kernel, tenant: Uuid, id: Uuid, topic: &str) -> (bool, i32, String, bool) {
+    let mut last = (false, 0, String::new(), false);
+    for _ in 0..40 {
+        k.dispatch_outbox_once().await.unwrap();
+        let mut tx = k.db.system_tx().await.unwrap();
+        let row: (bool, i32, Option<String>, bool) = sqlx::query_as(
+            "select processed_at is not null, attempts, last_error, dead from outbox where tenant_id = $1 and record_id = $2 and topic = $3 order by id desc limit 1",
+        )
+        .bind(tenant)
+        .bind(id)
+        .bind(topic)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        last = (row.0, row.1, row.2.unwrap_or_default(), row.3);
+        if last.0 || !last.2.is_empty() {
+            return last;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    last
+}
+
+/// What a run's call set going that reaches outside (the receipt's `queued`).
+fn queued_work(run: &ferrum_kernel::agent::AgentRun) -> Vec<String> {
+    run.queued_work.lock().unwrap().clone()
+}
+
+#[test]
+fn a_sink_that_reaches_outside_needs_external_before_the_answer() {
+    run(async {
+        let (kit, ws, clerk) = workspace_in("sink-outside", &["origintest", "sinktest"]).await;
+        let k = &kit.k;
+        let id = uid(&k.invoke(&clerk, create("Heard", "sink-outside-1")).await.unwrap().result);
+        let agent = Uuid::now_v7();
+        // Its sink says Order's updates leave the installation: a run allowing no more than transactional is refused at
+        // the call's step, before anything is written (guard: webhook-external's sibling, the sinks' answer in `topic`).
+        refused(agent_run(agent, &[Class::Transactional], false, k.invoke(&clerk, update(id, "a", "sink-outside-2"))).await, "agent step", "would be external");
+        // Allowed external: done, and the event is named in what the call set going.
+        let run = Arc::new(ferrum_kernel::agent::AgentRun::new(agent, [Class::Transactional, Class::External].into(), None, false));
+        Trace::in_run(run.clone()).scope(k.invoke(&clerk, update(id, "b", "sink-outside-3"))).await.expect("allowed external");
+        assert_eq!(queued_work(&run), ["event:Order.updated"], "named in the receipt's queued");
+        // A webhook subscribed to a topic is a consumer that reaches outside, the same way.
+        webhook(k, ws.tenant, "Order.created").await;
+        refused(
+            agent_run(agent, &[Class::Transactional], false, k.invoke(&clerk, create("Hooked", "sink-outside-4"))).await,
+            "agent step",
+            "would be external",
+        );
+    });
+}
+
+#[test]
+fn undeclared_sinks_and_job_kinds_count_as_external_and_unclassified() {
+    run(async {
+        let (kit, _ws, clerk) = workspace_in("sink-undeclared", &["origintest", "sinktest"]).await;
+        let k = &kit.k;
+        let agent = Uuid::now_v7();
+        let outside = [Class::Transactional, Class::External];
+        let ping = Invocation::new("sinktest.ping.create", json!({"values": {"note": "hello"}})).key("sink-undeclared-1");
+        refused(agent_run(agent, &outside, false, k.invoke(&clerk, ping)).await, "agent step", "would be unclassified");
+        refused(queued(k, &clerk, agent, &outside, "nobody.runs.this").await, "agent step", "which would be unclassified");
+    });
+}
+
+#[test]
+fn an_undeclared_sink_holds_only_its_own_apps_records() {
+    run(async {
+        let (kit, _ws, clerk) = workspace_in("sink-own", &["origintest", "sinktest"]).await;
+        let k = &kit.k;
+        let agent = Uuid::now_v7();
+        // Sinktest's undeclared sink says nothing of Origintest's records (guard: undeclared-own-app-only).
+        agent_run(agent, &[Class::Transactional], false, k.invoke(&clerk, create("Not theirs", "sink-own-1"))).await.expect("another app's records");
+        let ping = Invocation::new("sinktest.ping.create", json!({"values": {"note": "theirs"}})).key("sink-own-2");
+        refused(agent_run(agent, &[Class::Transactional, Class::External], false, k.invoke(&clerk, ping)).await, "agent step", "unclassified");
+    });
+}
+
+#[test]
+fn automations_on_an_agents_change_run_as_it() {
+    run(async {
+        let (kit, ws, clerk) = workspace("event-automation").await;
+        let k = &kit.k;
+        let (_admin, agent) = sender(kit, &ws, &clerk).await;
+        let id = uid(&k.invoke(&clerk, create("Automated", "event-automation-1")).await.unwrap().result);
+        let rule = json!({"name": "mark it", "entity": "Order", "event": "updated", "condition": "doc.note == 'by the agent'",
+            "actions": [{"type": "set_fields", "values": {"note": "'automated'"}}]});
+        ferrum_kernel::automation::save(k, &ws.admin, &obj(rule)).await.expect("an automation on Order's updates");
+        agent_run(agent, &[Class::Transactional], false, k.invoke(&clerk, update(id, "by the agent", "event-automation-2"))).await.expect("the agent's update");
+        let (done, _, error, _) = handled(k, ws.tenant, id, "Order.updated").await;
+        assert!(done, "handled as the agent's queued work: {error}");
+        let mut tx = k.db.tenant_tx(ws.tenant).await.unwrap();
+        let by: Option<Uuid> = sqlx::query_scalar(
+            "select agent_id from audit_event where tenant_id = $1 and record_id = $2 and diff::text like '%automated%' order by id desc limit 1",
+        )
+        .bind(ws.tenant)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(by, Some(agent), "the automation's write names the agent (guard: event-stop-rule's Go)");
+    });
+}
+
+#[test]
+fn a_paused_agents_queued_work_waits_and_resumes() {
+    run(async {
+        let (kit, ws, clerk) = workspace("event-wait").await;
+        let k = &kit.k;
+        let (admin, agent) = sender(kit, &ws, &clerk).await;
+        let id = uid(&k.invoke(&clerk, create("Waits", "event-wait-1")).await.unwrap().result);
+        webhook(k, ws.tenant, "Order.updated").await;
+        let outside = [Class::Transactional, Class::External];
+        agent_run(agent, &outside, false, k.invoke(&clerk, update(id, "heard", "event-wait-2"))).await.expect("an update a webhook hears");
+        // Paused: the event waits, costing no attempt (guard: event-stop-rule).
+        k.set_agent_state(&admin, agent, "pause").await.expect("paused");
+        let (done, attempts, error, dead) = handled(k, ws.tenant, id, "Order.updated").await;
+        assert!(!done && !dead && attempts == 0 && error.contains("paused"), "a paused agent's event waits: {done} {attempts} {error}");
+        // Resumed: handled, and its delivery carries the agent.
+        k.set_agent_state(&admin, agent, "resume").await.expect("resumed");
+        let mut tx = k.db.system_tx().await.unwrap();
+        sqlx::query("update outbox set available_at = now(), last_error = null where tenant_id = $1 and record_id = $2")
+            .bind(ws.tenant)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let (done, _, error, _) = handled(k, ws.tenant, id, "Order.updated").await;
+        assert!(done, "a resumed agent's event is handled: {error}");
+        let delivery = || async {
+            let mut tx = k.db.system_tx().await.unwrap();
+            let d: (Option<Uuid>, String, i32, Option<String>) =
+                sqlx::query_as("select agent_id, status, attempts, last_error from webhook_delivery where tenant_id = $1 and topic = 'Order.updated' order by created_at desc limit 1")
+                    .bind(ws.tenant)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+            tx.commit().await.unwrap();
+            d
+        };
+        assert_eq!(delivery().await.0, Some(agent), "the delivery is the agent's queued work");
+        // Paused again: the delivery waits too (guard: delivery-stop-rule).
+        k.set_agent_state(&admin, agent, "pause").await.expect("paused");
+        k.deliver_webhooks_once().await.unwrap();
+        let (_, status, attempts, error) = delivery().await;
+        assert!(status == "pending" && attempts == 0 && error.unwrap_or_default().contains("paused"), "a paused agent's delivery waits: {status} {attempts}");
+    });
+}
+
+#[test]
+fn a_revoked_agents_queued_work_ends() {
+    run(async {
+        let (kit, ws, clerk) = workspace("event-end").await;
+        let k = &kit.k;
+        let (admin, agent) = sender(kit, &ws, &clerk).await;
+        let id = uid(&k.invoke(&clerk, create("Ends", "event-end-1")).await.unwrap().result);
+        agent_run(agent, &[Class::Transactional], false, k.invoke(&clerk, update(id, "ends", "event-end-2"))).await.expect("the agent's update");
+        k.set_agent_state(&admin, agent, "revoke").await.expect("revoked");
+        let (done, _, error, dead) = handled(k, ws.tenant, id, "Order.updated").await;
+        assert!(done && !dead && error.contains("revoked"), "ended, saying why, nothing to replay: {done} {dead} {error}");
+    });
+}
+
+// ── AG-6 part e: the money fence, frames and the upload budget (A2-A3 2.2 `ferrum_agent_money`, 2.4 rows 4-6) ──
+
+fn act(id: Uuid, action: &str, params: Value, key: &str) -> Invocation {
+    Invocation::new(format!("origintest.order.{action}"), json!({"id": id, "params": params})).key(key)
+}
+
+#[test]
+fn money_tables_are_written_only_inside_a_money_frame() {
+    run(async {
+        let (kit, ws, clerk) = workspace("money-frame").await;
+        let k = &kit.k;
+        let (_admin, agent) = sender(kit, &ws, &clerk).await;
+        let id = uid(&k.invoke(&clerk, create("Credited", "money-frame-1")).await.unwrap().result);
+        let money = [Class::Transactional, Class::Money];
+        // An action that says it moves no money writing a money table: refused in the call (guard: money-fence-trigger).
+        refused(
+            agent_run(agent, &money, false, k.invoke(&clerk, act(id, "credit", json!({}), "money-frame-2"))).await,
+            "agent money",
+            "moves money only inside",
+        );
+        // One that says what it moves writes it in its frame (guard: frame-on-action).
+        agent_run(agent, &money, false, k.invoke(&clerk, act(id, "refund", json!({"amount": "5"}), "money-frame-3"))).await.expect("inside its money frame");
+        // A person's action is as it was: no agent, no fence.
+        k.run_action(&clerk, "Order", id, "credit", json!({})).await.expect("a person's credit");
+        // In a job of the agent's: refused too.
+        let job = queued(k, &clerk, agent, &[Class::Transactional], "origintest.credit").await.expect("queued");
+        run_jobs(k).await;
+        let (status, _, error) = job_now(k, ws.tenant, job).await;
+        assert!(status != "done" && error.contains("moves money only inside"), "a job's credit outside a money frame: {status} {error}");
+    });
+}
+
+#[test]
+fn money_moved_outside_an_operation_is_refused() {
+    run(async {
+        let (kit, ws, _clerk) = workspace("money-outside").await;
+        let k = &kit.k;
+        let agent = Uuid::now_v7();
+        let sql = "insert into origintest_credit (tenant_id, id, amount, currency) values ($1, $2, 9, 'EUR')";
+        refused(in_run(k, ws.tenant, agent, false, sql, Uuid::now_v7()).await, "agent money", "moves money only inside");
+        refused(in_run(k, ws.tenant, agent, true, sql, Uuid::now_v7()).await, "agent money", "moves money only inside");
+    });
+}
+
+#[test]
+fn effects_invoke_and_call_tx_are_classed() {
+    run(async {
+        let (kit, ws, clerk) = workspace("effects-invoke").await;
+        let k = &kit.k;
+        let id = uid(&k.invoke(&clerk, create("Invoked", "effects-invoke-1")).await.unwrap().result);
+        // A workspace's button whose effect invokes a deciding action: the button is what it invokes.
+        let admin = at_screen(k, &ws.admin).await;
+        let button = json!({"entity": "Order", "op": {"op": "add_action", "action": {"name": "x_okay", "label": "Okay", "roles": ["Clerk"],
+            "effects": [{"type": "invoke", "capability": "origintest.order.approve", "input": {"id": "doc.id", "params": {}}}]}}});
+        k.batch_customizations(&admin, vec![serde_json::from_value(button).unwrap()], false).await.map_err(|(_, e)| e).expect("the button");
+        let clerk = ws.user("clerk2@effects-invoke.test", &["Clerk"]).await;
+        let agent = Uuid::now_v7();
+        let plain = [Class::Transactional];
+        refused(agent_run(agent, &plain, false, k.invoke(&clerk, act(id, "x_okay", json!({}), "effects-invoke-2"))).await, "agent step", "would be decides");
+        // A capability run inside the call (invoke_tx, as call_tx runs one) passes the same step.
+        let inside = agent_run(agent, &plain, false, async {
+            let mut tx = k.db.tenant_tx(ws.tenant).await?;
+            if let Some(run) = claim_run() {
+                open_run(&mut tx, &run).await?;
+            }
+            k.invoke_tx(&clerk, &mut tx, &act(id, "approve", json!({}), "effects-invoke-3")).await
+        })
+        .await;
+        refused(inside, "agent step", "would be decides");
+    });
+}
+
+#[test]
+fn a_hook_deciding_as_the_system_inside_an_agents_call_is_refused() {
+    run(async {
+        let (kit, _ws, clerk) = workspace("hook-decides").await;
+        let k = &kit.k;
+        let id = uid(&k.invoke(&clerk, create("Settled", "hook-decides-1")).await.unwrap().result);
+        // `settle` says it decides nothing; its hook runs `approve` as the system, which the action's frame refuses
+        // (guard: frame-on-action).
+        let r = agent_run(Uuid::now_v7(), &[Class::Transactional], false, k.invoke(&clerk, act(id, "settle", json!({}), "hook-decides-2"))).await;
+        refused(r, "agent step", "Order approve would be decides");
+        k.run_action(&clerk, "Order", id, "settle", json!({})).await.expect("a person's settle approves as before");
+    });
+}
+
+// ── AG-6 part f: what was not fenced yet (workspace entities' records, ledgers) ──
+
+#[test]
+fn every_kernel_entity_writer_is_guarded_or_fenced() {
+    run(async {
+        let (kit, ws, clerk) = workspace("fence-all").await;
+        let k = &kit.k;
+        let agent = Uuid::now_v7();
+        let wide = [Class::Transactional, Class::Destructive, Class::External, Class::Money];
+        // The kernel's writers inside a run, each under its row guard: create, update, set_values, delete.
+        let id = uid(&agent_run(agent, &wide, false, k.invoke(&clerk, create("Written", "fence-all-1"))).await.expect("insert_row").result);
+        agent_run(agent, &wide, false, k.invoke(&clerk, update(id, "changed", "fence-all-2"))).await.expect("update_row");
+        let delete = Invocation::new("origintest.order.delete", json!({"id": id})).key("fence-all-3");
+        agent_run(agent, &wide, false, k.invoke(&clerk, delete)).await.expect("delete_row");
+        // A workspace's own entity: unclassified, so an agent's change of it is refused by the row guard, and app SQL on
+        // its table (custom_record) by the fence.
+        let admin = at_screen(k, &ws.admin).await;
+        let define = json!({"entity": "XNote", "op": {"op": "define_entity", "entity": {"name": "XNote", "label": "Note", "kind": "master",
+            "fields": [{"name": "body", "type": "data"}]}}});
+        k.batch_customizations(&admin, vec![serde_json::from_value(define).unwrap()], false).await.map_err(|(_, e)| e).expect("a workspace entity");
+        let perm = ferrum_meta::PermissionDef { entity: "XNote".into(), read: true, write: true, create: true, ..Default::default() };
+        k.set_role_permission(&admin, "Clerk", &perm).await.expect("clerks write notes");
+        let clerk = ws.user("clerk2@fence-all.test", &["Clerk"]).await;
+        refused(agent_run(agent, &wide, false, k.insert(&clerk, "XNote", obj(json!({"body": "x"})))).await, "agent step", "would be unclassified");
+        let custom = "insert into custom_record (tenant_id, id, entity) values ($1, $2, 'XNote')";
+        refused(in_run(k, ws.tenant, agent, false, custom, Uuid::now_v7()).await, "agent fence", "only the kernel writes here");
+        // A ledger's table: only the kernel's writers in the call, nothing by queued SQL (guard: ledger-fenced).
+        let posting = "insert into origintest_posting (tenant_id, id, amount) values ($1, $2, 1)";
+        refused(in_run(k, ws.tenant, agent, false, posting, Uuid::now_v7()).await, "agent fence", "only the kernel writes here");
+        refused(in_run(k, ws.tenant, agent, true, posting, Uuid::now_v7()).await, "agent fence", "OrderPosting");
+        // Both carry the fence (guard: custom-fenced).
+        let mut tx = k.db.system_tx().await.unwrap();
+        let fenced: Vec<String> = sqlx::query_scalar(
+            "select c.relname::text from pg_trigger t join pg_class c on c.oid = t.tgrelid where t.tgname = 'ferrum_agent_fence' \
+             and c.relname in ('custom_record', 'origintest_posting') order by 1",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(fenced, ["custom_record", "origintest_posting"], "a custom entity's table and a ledger table carry the fence");
+    });
+}
+
+#[test]
+fn a_versioned_engine_write_in_an_agents_call_is_row_guarded() {
+    run(async {
+        let (kit, ws, clerk) = workspace("guard-versioned").await;
+        let k = &kit.k;
+        let agent = Uuid::now_v7();
+        let plain = [Class::Transactional];
+        let id = uid(&agent_run(agent, &plain, false, k.invoke(&clerk, create("Versioned", "versioned-1"))).await.unwrap().result);
+        // N4: the versioned engine write, as the system inside the agent's call, deciding (approved_by): refused before
+        // its statement, as every kernel writer is.
+        let decided = agent_run(agent, &plain, false, async {
+            let mut tx = k.db.tenant_tx(ws.tenant).await?;
+            if let Some(run) = claim_run() {
+                open_run(&mut tx, &run).await?;
+            }
+            let system = ferrum_kernel::Ctx::system(ws.tenant, k.registry.schema(ws.tenant).await?);
+            k.set_values_versioned_tx(&system, &mut tx, "Order", id, obj(json!({"approved_by": "someone"}))).await
+        })
+        .await;
+        refused(decided, "agent step", "Order update would be decides");
+    });
+}
+
+#[test]
+fn a_one_step_sender_moves_from_waiting_to_done_inside_its_run() {
+    run(async {
+        let (kit, ws, clerk) = workspace("one-step").await;
+        let k = &kit.k;
+        let (_admin, agent) = sender(kit, &ws, &clerk).await;
+        let make = Invocation::new("origintest.invite.create", json!({"values": {"subject": "Join", "status": "Scheduled"}})).key("one-step-1");
+        let id = uid(&agent_run(agent, &[Class::Transactional, Class::External], false, k.invoke(&clerk, make)).await.expect("left waiting").result);
+        let stamp = |k: &Kernel| {
+            let tenant = ws.tenant;
+            async move {
+                let mut tx = k.db.tenant_tx(tenant).await.unwrap();
+                let (status, stamp): (String, Option<Value>) = sqlx::query_as("select status, agent_stamp from e_invite where tenant_id = $1 and id = $2")
+                    .bind(tenant)
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+                (status, stamp.unwrap_or(Value::Null))
+            }
+        };
+        assert!(stamp(k).await.1.is_object(), "stamped with its agent");
+        // Outside its run: FA003.
+        refused(k.update(&clerk, "Invite", id, obj(json!({"status": "Sent"})), None).await, "agent fence", "moves only inside Kernel::restore_record");
+        // Inside it, into a value neither done nor ended: FA006, naming the done values it may move to.
+        let bounced = k.restore_record(ws.tenant, "Invite", id, || k.update(&clerk, "Invite", id, obj(json!({"status": "Bounced"})), None)).await;
+        refused(bounced, "agent fence", "is claimed (Sent) before anything else");
+        // Inside it, straight to done: the stamp cleared.
+        let sent = k.restore_record(ws.tenant, "Invite", id, || k.update(&clerk, "Invite", id, obj(json!({"status": "Sent"})), None)).await;
+        assert!(matches!(sent, Ok(Restored::Done(_))), "a_one_step_sender_moves_from_waiting_to_done_inside_its_run: {sent:?}");
+        assert_eq!(stamp(k).await, ("Sent".to_string(), Value::Null), "sent: the stamp is gone");
+    });
+}
+
+// ── The twins through the gate (AG-7 "done when"): the call paths above, as an agent's request makes them now ──
+
+/// An agent of `owner`'s the administrator made, granted every verb, its classes `classes` over the workspace's: its id
+/// and its context as its requests have it, for [`agent_call`] (the gate opens the run, no test's `agent_run`).
+async fn gated(kit: &Kit, ws: &Workspace, owner: &Ctx, classes: Value) -> (Uuid, Ctx) {
+    let admin = at_screen(&kit.k, &ws.admin).await;
+    let fields = json!({"name": format!("Gated {}", &Uuid::now_v7().simple().to_string()[20..]), "owner": owner.user, "classes": classes,
+        "grants": {"entities": {"*": ["read", "write", "create", "submit", "cancel", "delete"]}}});
+    let agent = uid(&kit.k.create_agent(&admin, &fields).await.expect("an agent"));
+    (agent, kit.k.agent_ctx(owner, agent).await.expect("its context"))
+}
+
+/// The request a receipt says waits for a person.
+fn pending(r: &ferrum_kernel::capability::Receipt) -> bool {
+    r.request.as_ref().is_some_and(|q| q["status"] == json!("pending"))
+}
+
+#[test]
+fn a_change_beyond_its_classes_waits_for_a_person_through_the_gate() {
+    run(async {
+        let (kit, ws, clerk) = workspace("twin-guard").await;
+        let k = &kit.k;
+        let (agent, actx) = gated(kit, &ws, &clerk, json!({})).await;
+        let made = agent_call(k, &actx, "origintest.order.create", json!({"values": {"title": "Gated", "currency": "EUR", "total": "10.00"}}), "twin-guard-1")
+            .await
+            .expect("a plain create runs at once");
+        assert_eq!((made.agent, made.request.clone()), (Some(agent), None), "run as the agent, nothing asked");
+        let id = uid(&made.result);
+        // Deciding and moving money wait for a person: nothing is written meanwhile.
+        let approve = agent_call(k, &actx, "origintest.order.approve", json!({"id": id, "params": {}}), "twin-guard-2").await.expect("asked");
+        let submit = agent_call(k, &actx, "origintest.order.submit", json!({"id": id}), "twin-guard-3").await.expect("asked");
+        assert!(pending(&approve) && pending(&submit), "{approve:?} {submit:?}");
+        let order = k.get(&clerk, "Order", id, false).await.unwrap();
+        assert_eq!((order["docstatus"].clone(), order["approved_by"].clone()), (json!(0), Value::Null), "still a draft, approved by no one");
+    });
+}
+
+#[test]
+fn a_record_left_waiting_through_the_gate_carries_its_agent() {
+    run(async {
+        let (kit, ws, clerk) = workspace("twin-stamp").await;
+        let k = &kit.k;
+        let (agent, actx) = gated(kit, &ws, &clerk, json!({"external": "allowed"})).await;
+        let made = agent_call(k, &actx, "origintest.notice.create", json!({"values": {"subject": "twin", "status": "Queued"}}), "twin-stamp-1")
+            .await
+            .expect("left waiting");
+        let (status, stamp) = stamped(k, ws.tenant, uid(&made.result)).await;
+        assert_eq!((status.as_str(), stamp["agent"].as_str()), ("Queued", Some(agent.to_string().as_str())), "{stamp}");
+        // Not allowed what leaves: the gate asks a person, and nothing waits to be sent.
+        let (_, plain) = gated(kit, &ws, &clerk, json!({})).await;
+        let asked = agent_call(k, &plain, "origintest.notice.create", json!({"values": {"subject": "asks", "status": "Queued"}}), "twin-stamp-2").await;
+        assert!(pending(&asked.expect("asked")), "external waits for a person");
+    });
+}
+
+#[test]
+fn a_sink_that_reaches_outside_waits_or_is_queued_through_the_gate() {
+    run(async {
+        let (kit, ws, clerk) = workspace_in("twin-sink", &["origintest", "sinktest"]).await;
+        let k = &kit.k;
+        let id = uid(&k.invoke(&clerk, create("Heard", "twin-sink-1")).await.unwrap().result);
+        let (_, plain) = gated(kit, &ws, &clerk, json!({})).await;
+        let input = |note: &str| json!({"id": id, "values": {"note": note}});
+        let asked = agent_call(k, &plain, "origintest.order.update", input("a"), "twin-sink-2").await.expect("asked");
+        assert!(pending(&asked), "its consumer reaches outside: a person decides first: {asked:?}");
+        let (_, outside) = gated(kit, &ws, &clerk, json!({"external": "allowed"})).await;
+        let done = agent_call(k, &outside, "origintest.order.update", input("b"), "twin-sink-3").await.expect("allowed external");
+        assert_eq!(done.queued, ["event:Order.updated"], "named in the receipt's queued");
+    });
+}
+
+#[test]
+fn a_hook_deciding_as_the_system_through_the_gate_is_refused() {
+    run(async {
+        let (kit, ws, clerk) = workspace("twin-hook").await;
+        let k = &kit.k;
+        let id = uid(&k.invoke(&clerk, create("Settled", "twin-hook-1")).await.unwrap().result);
+        let (_, actx) = gated(kit, &ws, &clerk, json!({})).await;
+        // `settle` says it decides nothing, so the gate runs it; its hook's approval as the system is refused in its frame.
+        refused(
+            agent_call(k, &actx, "origintest.order.settle", json!({"id": id, "params": {}}), "twin-hook-2").await,
+            "agent step",
+            "Order approve would be decides",
+        );
+        let order = k.get(&clerk, "Order", id, false).await.unwrap();
+        assert_eq!(order["approved_by"], Value::Null, "nothing of it was written");
+    });
+}
+
+#[test]
+fn money_tables_through_the_gate_are_written_only_inside_a_money_frame() {
+    run(async {
+        let (kit, ws, clerk) = workspace("twin-money").await;
+        let k = &kit.k;
+        let id = uid(&k.invoke(&clerk, create("Credited", "twin-money-1")).await.unwrap().result);
+        let (_, actx) = gated(kit, &ws, &clerk, json!({})).await;
+        // `credit` says it moves no money, so the gate runs it at once; its write of the money table is refused.
+        refused(
+            agent_call(k, &actx, "origintest.order.credit", json!({"id": id, "params": {}}), "twin-money-2").await,
+            "agent money",
+            "moves money only inside",
+        );
+    });
+}
+
+#[test]
+fn automations_on_an_agents_change_through_the_gate_run_as_it() {
+    run(async {
+        let (kit, ws, clerk) = workspace("twin-automation").await;
+        let k = &kit.k;
+        let id = uid(&k.invoke(&clerk, create("Automated", "twin-automation-1")).await.unwrap().result);
+        let rule = json!({"name": "mark it", "entity": "Order", "event": "updated", "condition": "doc.note == 'by the agent'",
+            "actions": [{"type": "set_fields", "values": {"note": "'automated'"}}]});
+        ferrum_kernel::automation::save(k, &ws.admin, &obj(rule)).await.expect("an automation on Order's updates");
+        let (agent, actx) = gated(kit, &ws, &clerk, json!({})).await;
+        let done = agent_call(k, &actx, "origintest.order.update", json!({"id": id, "values": {"note": "by the agent"}}), "twin-automation-2").await;
+        assert!(done.expect("the agent's update").request.is_none(), "run at once");
+        let (handled_it, _, error, _) = handled(k, ws.tenant, id, "Order.updated").await;
+        assert!(handled_it, "handled as the agent's queued work: {error}");
+        let mut tx = k.db.tenant_tx(ws.tenant).await.unwrap();
+        let by: Option<Uuid> = sqlx::query_scalar(
+            "select agent_id from audit_event where tenant_id = $1 and record_id = $2 and diff::text like '%automated%' order by id desc limit 1",
+        )
+        .bind(ws.tenant)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(by, Some(agent), "the automation's write names the agent");
+    });
+}
+
+/// Review M1: an agent's request with no run (a read: a query action, a preview) reaches nothing outside.
+#[test]
+fn an_agents_read_reaches_nothing_outside() {
+    run(async {
+        let (kit, ws, _clerk) = workspace("read-outside").await;
+        let marked = Trace { agent: Arc::new(std::sync::OnceLock::from(Uuid::now_v7())), ..Trace::default() };
+        refused(marked.scope(kit.k.outward(ws.tenant)).await, "agent outside", "an agent's read reaches nothing outside");
+        kit.k.outward(ws.tenant).await.expect("a person's request as before");
     });
 }

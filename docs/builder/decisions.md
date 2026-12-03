@@ -2309,7 +2309,51 @@ channels (`message_channels:`), installed turned off when an administrator takes
 routes on it; one log keeps erasure, the report and the conversation whole. Matching on what the platform sent keeps a
 stranger from writing into a record by naming it.
 
-## BD-94. The public guard: one challenge, once, with work, and hourly limits
+## BD-95. Answers from chat: action tokens
+
+Decided 3 December 2026 (S14-2, `gapclose/design/S14-S15-S16.md` A2.2; the independent read `gapclose/reports/S14-review.md`).
+
+* **On since S14-2b** (S14-2 landed switched off): the fourth independent pass found that the automation's author picked
+  the operation and destination of a token-carrying call, so a token could be sent where an administrator who knows the
+  signing secret reads it, and editing `operations` reset nothing. Now a connection that takes answers declares its one
+  send (`act.send`): an operation declaring the inputs `account` and `token`, both set by the platform (the person's own
+  account, the token); an automation gives only its other declared inputs, and a `call` with a token to any other
+  operation, or giving `account` or `token`, is refused when the automation is saved and again when it runs. Members
+  link with an identity-only sign-in (`act.identify`: its own authorize and token addresses and scopes, the account at
+  `account_at`, the connection's client), never the connection's own sign-in (at some providers an install); an
+  administrator links their own account the same way (`POST /api/connections/{id}/connect?link=true`), apart from the
+  workspace's sign-in.
+
+* **What a token is**: one person's single-use grant to run one capability that changes something, on one record (its
+  fixed `input.id`), the answer giving only the inputs left open (never an id). Only its SHA-256 is kept; at most 30 days.
+* **Only the platform makes one, as it sends that message to that person**: the `token` of an automation's `call` to a
+  connection that takes answers, for the person `for` names, sent with the workspace's own sign-in (`auth: oauth, owner:
+  workspace`) to that person's account. A connection that takes answers uses only accounts people linked to it themselves
+  (`act.accounts` naming itself, `conn_token.connected_by` the person); a link keeps the account's id, never the member's
+  provider tokens. `accounts` naming another connection is refused when it is saved, when a token is made and when an
+  answer comes. One live token per call, by a unique index; the call key comes from the run and step.
+* **A connection moved is a connection reset**: changing its hosts or address, verification, secrets, provider or
+  operations (the send among them; `act.send` and `act.identify` sit in `inbound`) uses up every live token and removes
+  members' links in the same transaction.
+  Nothing makes one on request or for another person (the design's `action_token` effect and `issue_action_token` for
+  apps are not offered). It is bound to that connection and that account.
+* **Narrower than the design**: `for` is required (ITSM's "Take it" in a shared channel mints one per person instead),
+  a token is used once (no `uses`), and `$actor` inputs are not offered.
+* **An answer is accepted only** on the connection the token went out on, signed with a timestamp, from the account it
+  was sent to, which must map to that same person on that connection (one person to an account). The capability runs as
+  them with their rights then, through the gate, in the workspace's own transaction (row-level security holds). The
+  audit line's request id says `chat:{connection}:{delivery}`; events carry `origin: chat:{connection}`. A refusal gives
+  the use back.
+* **Kept nowhere**: the inbound call is stored with the digest in the token's place and every other token-shaped text
+  masked; a queued call's job keeps the request, not the token; logs, captures and what a call gives back mask it.
+* **The residual, plainly**: an administrator who holds the signing secret can answer as a linked member only with a
+  token sent to that member, so only by reading what was sent to the member's own account (their direct messages at the
+  provider), or by rewriting the send (which removes every link) and then getting members to link again. Every change
+  to the connection is on the administration trail; every answer's audit line names the connection. Rotating the signing
+  secret (a reset) ends a departed administrator's reach. Not checked: whether `act.identify` asks the provider for more
+  than who someone is (its scopes are the description's), nor where the send's free inputs are written in its templates.
+* `ferrum.approval.decide` (the design's) is not built here: nothing waiting on S14 needs it.
+## BD-96. The public guard: one challenge, once, with work, and hourly limits
 
 **Decision.** A public write (portal sign-up, a code request after five wrong codes, an app's request form) passes the
 platform's guard (`crates/kernel/src/guard.rs`): a challenge signed with the platform's key for `public-guard` in the
@@ -2323,6 +2367,33 @@ closed refuses guarded writes (503). No third party: no captcha, nothing to see 
 app (design S4 §2.8). A wrong code must never lock its person out (A11 D10), so the way past the hour's block on an
 address is work a stranger must spend per request, not a lock.
 
+## BD-97. A role every member holds
+
+**Decision.** A package role may say `member_default: true` (N1). Every active member (kind neither `portal` nor
+`guest`; a customer context takes the portal's roles) holds it without being given it: it is in `Ctx.default_roles`,
+counts for entity rights and a record's action and transition roles (`Ctx::has_record_role`), and nowhere a role is
+asked for by name (a task's role, a connection's or a capability's roles, a recipient, a conflict rule). It holds only
+`read` and named `actions`, never a portal or visitor mark; the package sets it, always (an upgrade without the mark
+takes it from everyone, on the audit trail); no route changes it. Studio ships `Dashboard Viewer`: every member may run
+the data of dashboards, charts and number cards shared with them; an item not shared answers `not_found`.
+
+**Why.** Sharing a dashboard with a person who holds no Studio role showed it but refused its figures at the gate;
+giving every person a role by hand is what a workspace forgets. Read and named actions only keep the default as narrow
+as what every member already sees.
+## BD-98. A package's new dependency reaches the workspaces that have the package
+
+**Decision.** At boot, after the catalog loads and the migrations ran, the build that migrates
+(`Kernel::close_installed_packages`, under `pg_try_advisory_xact_lock(hashtext('ferrum:closure'))`: one replica, the
+others return) installs, into each active workspace not held by a move, what the closure of its installed packages
+adds: `install_packages(tenant, installed)`, idempotent, nothing uninstalled, role edits kept; one audit line
+`Package:install` `{"package", "by": "dependency of <package>"}` per package added. A workspace whose packages name
+one this build does not have is skipped with a warning naming both, never an error at boot. (Number to confirm at
+landing: the next free BD.)
+
+**Why.** A dependency declared by a new version (Commerce on Payments, S1-payments P0b) must hold where the package
+already runs, or the package's code meets tables and roles that are not there; installing it is what a fresh install
+of the same version does, so the workspace ends where a new one would.
+
 ## BD-103. An identity is bound by whoever answers the code sent to the record's address
 
 **Decision.** An identity field (APIQ-2) is bound to the signed-in outside person who answers the code sent to the
@@ -2334,40 +2405,3 @@ context outside the workspace, review L12), so the address it goes to is one sta
 every such record into a support case, while the proof already shows the person holds the record's address now (and
 the bind refuses once that address changes, or the field names someone else). Letting a customer send the code would
 let anyone who can type into the address field choose where it goes.
-
-## BD-95. Answers from chat: action tokens
-
-Decided 3 December 2026 (S14-2, `gapclose/design/S14-S15-S16.md` A2.2; the independent read `gapclose/reports/S14-review.md`).
-
-* **Built and off**: S14-2 lands switched off (the kernel's `chat_answers`, turned on only by the test kit through the
-  feature `chat-answers`; no setting, environment or package reaches it). The fourth independent pass found that the
-  automation's author still picks the operation and destination of a token-carrying call, so a token can be sent where an
-  administrator who knows the signing secret reads it, and editing `operations` resets nothing. S14-2b turns it on: a
-  declared send (`act.send`) whose destination only the platform sets, `operations` in the reset list, and an
-  identity-only sign-in for members' links (L-e).
-
-* **What a token is**: one person's single-use grant to run one capability that changes something, on one record (its
-  fixed `input.id`), the answer giving only the inputs left open (never an id). Only its SHA-256 is kept; at most 30 days.
-* **Only the platform makes one, as it sends that message to that person**: the `token` of an automation's `call` to a
-  connection that takes answers, for the person `for` names, sent with the workspace's own sign-in (`auth: oauth, owner:
-  workspace`) to that person's account. A connection that takes answers uses only accounts people linked to it themselves
-  (`act.accounts` naming itself, `conn_token.connected_by` the person); a link keeps the account's id, never the member's
-  provider tokens. `accounts` naming another connection is refused when it is saved, when a token is made and when an
-  answer comes. One live token per call, by a unique index; the call key comes from the run and step.
-* **A connection moved is a connection reset**: changing its hosts or address, verification, secrets or provider uses up
-  every live token and removes members' links in the same transaction.
-  Nothing makes one on request or for another person (the design's `action_token` effect and `issue_action_token` for
-  apps are not offered). It is bound to that connection and that account.
-* **Narrower than the design**: `for` is required (ITSM's "Take it" in a shared channel mints one per person instead),
-  a token is used once (no `uses`), and `$actor` inputs are not offered.
-* **An answer is accepted only** on the connection the token went out on, signed with a timestamp, from the account it
-  was sent to, which must map to that same person on that connection (one person to an account). The capability runs as
-  them with their rights then, through the gate, in the workspace's own transaction (row-level security holds). The
-  audit line's request id says `chat:{connection}:{delivery}`; events carry `origin: chat:{connection}`. A refusal gives
-  the use back.
-* **Kept nowhere**: the inbound call is stored with the digest in the token's place and every other token-shaped text
-  masked; a queued call's job keeps the request, not the token; logs, captures and what a call gives back mask it.
-* **The residual, plainly**: an administrator who changes the connection AND then gets a member to link their account
-  again can answer as that member. The change is on the administration trail; every answer's audit line names the
-  connection. Admins link no account of their own to such a connection (connecting it is the workspace's sign-in).
-* `ferrum.approval.decide` (the design's) is not built here: nothing waiting on S14 needs it.

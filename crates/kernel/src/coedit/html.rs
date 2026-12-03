@@ -266,6 +266,19 @@ impl<T: ReadTxn> Html<'_, T> {
                     let _ = write!(out, "<time datetime=\"{d}\">{d}</time>");
                 }
             }
+            // An equation as its source, in the delimiters a math renderer on the reader's page recognises, and readable
+            // without one; escaped as text and as an attribute, never written raw.
+            "mathInline" | "mathBlock" => {
+                if let Some(tex) = format::math_tex(&e, txn) {
+                    let mut t = String::new();
+                    esc(&tex, &mut t);
+                    if &*tag == "mathBlock" {
+                        let _ = writeln!(out, "<div class=\"math\" data-tex=\"{t}\">\\[{t}\\]</div>");
+                    } else {
+                        let _ = write!(out, "<span class=\"math\" data-tex=\"{t}\">\\({t}\\)</span>");
+                    }
+                }
+            }
             other => {
                 let html = match other {
                     "listItem" => Some("li"),

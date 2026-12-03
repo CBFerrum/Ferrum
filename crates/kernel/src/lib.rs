@@ -10,6 +10,7 @@ pub mod action_link;
 pub mod action_token;
 pub mod actions;
 pub mod agent;
+pub mod agent_gate;
 pub mod api;
 pub mod api_usage;
 pub mod approvals;
@@ -113,12 +114,14 @@ pub mod webpush;
 pub mod window;
 pub mod workspace_move;
 pub mod zones;
+// The event feed agents and programs poll (A4-P5).
+pub mod feed;
 
 pub use ctx::{Access, Action, Ctx, Made, PermSet, row_scope};
 pub use db::{Db, DbConfig, Trace, Tx, with_retry};
 pub use error::{Error, FieldError, Result};
 pub use ferrum_logic::calendar::Calendar;
-pub use hooks::{ApprovalDecided, DocAccess, DocHook, DocHost, EventSink, HookCtx, HookRegistry, Site, SiteRequest, SiteResponse};
+pub use hooks::{ApprovalDecided, DocAccess, DocHook, DocHost, EventSink, HookCtx, HookRegistry, SinkUse, Site, SiteRequest, SiteResponse};
 pub use process::load_calendar;
 pub use query::{Filter, ListQuery, Op, Page};
 pub use registry::Registry;
@@ -379,8 +382,6 @@ pub struct Kernel {
     pub(crate) background: tokio::sync::Semaphore,
     /// The event sinks at work on this replica, and their share of those turns (outbox.rs).
     pub(crate) sinks: outbox::Sinks,
-    /// Answers from chat (S14-2), off unless the test kit turns them on (crate::action_token).
-    pub(crate) chat_answers: std::sync::atomic::AtomicBool,
     /// Agents shut out of this kernel as a build without them shuts them out (crate::agent::Kernel::close_agents).
     pub(crate) agents_closed: std::sync::atomic::AtomicBool,
     /// Calls counted and logged through the doors, waiting to be written (crate::api_usage; flushed each minute by
@@ -569,11 +570,17 @@ impl Kernel {
             marker: Default::default(),
             background,
             sinks: Default::default(),
-            chat_answers: Default::default(),
             agents_closed: Default::default(),
             usage: Default::default(),
         });
         kernel.notice_restore().await?;
+        // A package that gained a dependency installs it where the package is (BD-81): by the build that migrated.
+        if kernel.settings.migrate_at_start
+            && kernel.booted.guest.is_none()
+            && let Err(e) = kernel.close_installed_packages().await
+        {
+            tracing::warn!("installing packages' new dependencies: {e}");
+        }
         Ok(kernel)
     }
 
@@ -657,6 +664,7 @@ impl Kernel {
         step("closing expired support access", self.expire_support().await);
         step("removing ended role grants", self.expire_roles().await);
         step("ending what lapsed agents left waiting", self.end_lapsed_agents_waiting().await);
+        step("expiring and emptying agents' requests", self.agent_requests_upkeep().await);
         step("starting backfills", self.start_backfills().await.map(|n| n as u64));
         step("telling administrators of narrowed field groups", self.tell_of_narrowed_groups().await);
         step("settling message deliveries that stopped mid-call", self.settle_stalled_messages().await);

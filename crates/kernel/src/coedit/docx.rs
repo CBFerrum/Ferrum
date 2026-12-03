@@ -297,6 +297,13 @@ impl Writer<'_> {
                 out.push_str("<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"1\" w:color=\"D0D7DE\"/></w:pBdr></w:pPr></w:p>")
             }
             "pageBreak" => out.push_str("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>"),
+            "mathBlock" => {
+                if let Some(tex) = format::math_tex(e, txn) {
+                    out.push_str("<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr>");
+                    text_run(&format!("$${tex}$$"), "<w:rStyle w:val=\"Math\"/>", "w:t", out);
+                    out.push_str("</w:p>");
+                }
+            }
             "columnBreak" => out.push_str("<w:p><w:r><w:br w:type=\"column\"/></w:r></w:p>"),
             "tableOfContents" => self.contents(e, txn, out),
             // Bodies go to the footnotes part, in the order of their references.
@@ -446,6 +453,13 @@ impl Writer<'_> {
                             && let Ok(day) = chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d")
                         {
                             text_run(&day.format("%-d %B %Y").to_string(), if bold { "<w:b/>" } else { "" }, "w:t", out);
+                        }
+                    }
+                    // An equation as its source, in the character style `Math` (Cambria Math).
+                    "mathInline" => {
+                        if let Some(tex) = format::math_tex(&c, txn) {
+                            let rpr = format!("<w:rStyle w:val=\"Math\"/>{}", if bold { "<w:b/>" } else { "" });
+                            text_run(&format!("${tex}$"), &rpr, "w:t", out);
                         }
                     }
                     "footnoteRef" => {
@@ -1005,6 +1019,7 @@ const STYLES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:style w:type="paragraph" w:styleId="Footer"><w:name w:val="footer"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:before="0" w:after="0" w:line="301" w:lineRule="auto"/></w:pPr><w:rPr><w:color w:val="555555"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:style>
 <w:style w:type="paragraph" w:styleId="FootnoteText"><w:name w:val="footnote text"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:rPr><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:style>
 <w:style w:type="character" w:styleId="FootnoteReference"><w:name w:val="footnote reference"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>
+<w:style w:type="character" w:styleId="Math"><w:name w:val="Math"/><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr></w:style>
 <w:style w:type="paragraph" w:styleId="TOCHeading"><w:name w:val="TOC Heading"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/><w:pPr><w:keepNext/><w:spacing w:before="240" w:after="120"/></w:pPr><w:rPr><w:b/><w:sz w:val="28"/><w:szCs w:val="28"/></w:rPr></w:style>
 <w:style w:type="paragraph" w:styleId="TOC1"><w:name w:val="toc 1"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:spacing w:after="60"/></w:pPr></w:style>
 <w:style w:type="paragraph" w:styleId="TOC2"><w:name w:val="toc 2"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:spacing w:after="60"/><w:ind w:left="220"/></w:pPr></w:style>

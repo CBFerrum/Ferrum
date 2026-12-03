@@ -1,5 +1,5 @@
 package: studio
-version: 0.1.1
+version: 0.1.2
 label: Studio
 description: Analytics engine, report builder, charts, number cards, dashboards and spaces, all customizable without code
 depends: [core]
@@ -23,6 +23,13 @@ roles:
   - name: Solution Author
     description: Builds customer solutions (rules, decisions, processes) as drafts, checks and simulates them, and keeps releases for an administrator to review. Never reviews or activates.
     permissions: []
+  - name: Dashboard Viewer
+    description: Runs the data of dashboards, charts and number cards shared with the person
+    member_default: true
+    permissions:
+      - {entity: Dashboard, actions: [data]}
+      - {entity: DashboardChart, actions: [data]}
+      - {entity: NumberCard, actions: [data]}
   - name: Studio Manager
     description: Manages every report, chart, number card, dashboard and space of the workspace.
     permissions:

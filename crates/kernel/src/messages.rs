@@ -2805,6 +2805,8 @@ impl Kernel {
 
     /// Whether `code` is the one sent to `to` for `purpose`: once, before it expires, within [`CODE_TRIES`] tries.
     pub async fn verify_code(&self, tx: &mut Tx, ctx: &Ctx, purpose: &str, to: &Recipient, code: &str) -> Result<bool> {
+        // A dry run tries no code: its try would be counted outside its rollback, or not at all (N4).
+        crate::sandbox::not_dry("a code's try")?;
         let (cfg, _) = workspace(tx, ctx.tenant).await?;
         let key = code_recipient(to, &cfg)?;
         // The code this try is for, as the caller's transaction sees it (one it made itself, not yet committed, too).
@@ -2863,7 +2865,36 @@ impl Kernel {
             .execute(&mut **tx)
             .await?
             .rows_affected();
-        Ok(used == 1)
+        let right = used == 1;
+        // An e-mail address that answered its code proved itself (N9); a number never counts as one.
+        if right && to.phone.is_none() {
+            self.prove_address(tx, ctx.tenant, &key, "message_code").await?;
+        }
+        Ok(right)
+    }
+
+    /// Records that `email` proved itself in workspace `tenant` (N9): it answered a code sent to it. Only the kernel's
+    /// three code writers call it (a code sign-in, a code sign-up, a verified message code), in the transaction that
+    /// accepted the code.
+    pub(crate) async fn prove_address(&self, tx: &mut Tx, tenant: Uuid, email: &str, how: &str) -> Result<()> {
+        sqlx::query("insert into proven_address (tenant_id, address, how) values ($1, lower(trim($2)), $3) on conflict (tenant_id, address) do nothing")
+            .bind(tenant)
+            .bind(email)
+            .bind(how)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
+    /// Whether `email` proved itself in this workspace: it answered a code sent to it (code sign-in, code sign-up, a
+    /// verified message code). Lower-cased and trimmed here. Asked in the sender's transaction (N9): a sender of later
+    /// mail skips an address for which this is false.
+    pub async fn address_proven(&self, tx: &mut Tx, tenant: Uuid, email: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar("select exists (select 1 from proven_address where tenant_id = $1 and address = lower(trim($2)))")
+            .bind(tenant)
+            .bind(email)
+            .fetch_one(&mut **tx)
+            .await?)
     }
 
     /// [`Kernel::verify_code`], answering with the proof that `to`'s address answered (APIQ-2): none for a wrong, used

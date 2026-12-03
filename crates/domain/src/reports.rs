@@ -336,14 +336,70 @@ pub fn period(p: &Params<'_>, co: &ReportCompany) -> Result<(NaiveDate, NaiveDat
 }
 
 pub async fn run(k: &Kernel, ctx: &Ctx, name: &str, raw: &HashMap<String, String>) -> Result<Value> {
+    // For an agent (re-read M6): its totals and groups over everything it may read, by its own rules, never over a page
+    // cut to its records per call; only the rows it is given are cut, saying so, and counted to its rows a minute.
+    let Some(a) = ctx.agent.clone() else { return run_as(k, ctx, name, raw).await };
+    let reader = Ctx { agent: None, ..ctx.clone() };
+    let mut out = run_as(k, &reader, name, raw).await?;
+    let (cut, given) = cut_rows(&mut out, a.limits.records_per_call as usize);
+    if cut {
+        out["truncated"] = json!(true);
+    }
+    let rows = k.db.count_hits(&format!("agent-rows|{}|{}", ctx.tenant, a.id), std::time::Duration::from_secs(60), given as i32).await?;
+    if rows > i64::from(a.limits.rows_per_minute) {
+        return Err(Error::TooManyRequests("this agent read more rows this minute than its limit allows".into()));
+    }
+    Ok(out)
+}
+
+async fn run_as(k: &Kernel, ctx: &Ctx, name: &str, raw: &HashMap<String, String>) -> Result<Value> {
     // Periods and "as of" dates default to the workspace's today. A report that fails on a replica runs once more on
     // the primary.
     k.db.reading(|| TODAY.scope(ctx.today(), run_source(k, ctx, name, raw))).await
 }
 
+/// Every array named `rows` in `v`, at any depth, cut to `most`: whether any was cut, and how many rows are left in all.
+pub fn cut_rows(v: &mut Value, most: usize) -> (bool, usize) {
+    let (mut cut, mut given) = (false, 0);
+    match v {
+        Value::Object(m) => {
+            for (key, x) in m.iter_mut() {
+                if key == "rows"
+                    && let Some(rows) = x.as_array_mut()
+                {
+                    if rows.len() > most {
+                        rows.truncate(most);
+                        cut = true;
+                    }
+                    given += rows.len();
+                }
+                let (c, g) = cut_rows(x, most);
+                (cut, given) = (cut || c, given + g);
+            }
+        }
+        Value::Array(a) => {
+            for x in a.iter_mut() {
+                let (c, g) = cut_rows(x, most);
+                (cut, given) = (cut || c, given + g);
+            }
+        }
+        _ => {}
+    }
+    (cut, given)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Re-read M6: every rows array of a report is cut for an agent, not only a top-level one.
+    #[test]
+    fn every_rows_array_is_cut() {
+        let mut report = json!({"rows": [1, 2, 3], "sections": [{"title": "a", "rows": [1, 2, 3]}], "totals": {"rows": [1, 2]}});
+        assert_eq!(cut_rows(&mut report, 2), (true, 6));
+        assert_eq!(report, json!({"rows": [1, 2], "sections": [{"title": "a", "rows": [1, 2]}], "totals": {"rows": [1, 2]}}), "guard: report-rows-nested");
+        assert_eq!(cut_rows(&mut report, 5), (false, 6), "nothing over: nothing cut");
+    }
 
     #[test]
     fn fiscal_year_start() {

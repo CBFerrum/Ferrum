@@ -3440,6 +3440,7 @@ dependencies = [
  "ferrum-domain",
  "ferrum-kernel",
  "ferrum-meta",
+ "ferrum-testkit",
  "hex",
  "serde_json",
  "sha2 0.10.9",

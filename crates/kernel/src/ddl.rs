@@ -69,8 +69,10 @@ fn short_hash(s: &str) -> String {
 
 /// What this file makes of a catalog, beside the catalog itself: a new version syncs every database
 /// once, though no package changed. 2: indexes in lists' default order. 4: the agents' fence on every entity and child
-/// table (A2-A3 AG-6). 5: the stamp and the claim on every table whose records wait to be sent (AG-6).
-const DDL_VERSION: u32 = 5;
+/// table (A2-A3 AG-6). 5: the stamp and the claim on every table whose records wait to be sent (AG-6). 6: the claim
+/// given the done values too (N12, one-step senders). 7: the money fence on money tables (AG-6 e). 8: the fence on
+/// workspace entities' records and ledger tables (AG-6 f).
+const DDL_VERSION: u32 = 8;
 
 /// Constraint/index name that fits Postgres' 63-byte limit and is stable.
 fn obj_name(kind: &str, table: &str, cols: &[&str]) -> String {
@@ -246,15 +248,42 @@ impl Ddl<'_> {
         .await
     }
 
+    /// The money fence on a package's money table `m` (A2-A3 2.4 row 4, `ferrum_agent_money` after every write of a row
+    /// while a transaction carries an agent and no copy runs), unless it is there as it would be made.
+    async fn money(&mut self, m: &ferrum_meta::agents::MoneyTable) -> Result<()> {
+        let args = match &m.currency {
+            ferrum_meta::agents::TableCurrency::Column(c) => vec![m.amount.clone(), c.clone()],
+            ferrum_meta::agents::TableCurrency::Link { link, entity } => vec![m.amount.clone(), link.clone(), entity.clone()],
+        };
+        let args = args.iter().map(|a| format!("'{}'", a.replace('\'', "''"))).collect::<Vec<_>>().join(", ");
+        let there = self
+            .triggers
+            .get(&(m.table.clone(), "ferrum_agent_money".to_string()))
+            .is_some_and(|(def, enabled)| *enabled && def.ends_with(&format!(" EXECUTE FUNCTION ferrum_agent_money({args})")) && def.contains("ferrum.copy"));
+        if there {
+            return Ok(());
+        }
+        self.exec(format!(
+            "create or replace trigger ferrum_agent_money after insert or update or delete on {} for each row \
+             when ({STANDS_ASIDE} and current_setting('ferrum.agent', true) > '') execute function ferrum_agent_money({args})",
+            q(&m.table)
+        ))
+        .await
+    }
+
     /// The stamp and the claim on `table`, whose records wait to be sent as `s` says (A2-A3 2.4 rows 9-10,
     /// `ferrum_agent_stamp` before every insert or update, `ferrum_agent_claim` before every update), each unless it is
     /// there as it would be made.
     async fn stamp(&mut self, table: &str, s: &ferrum_meta::agents::Sends) -> Result<()> {
         for (name, events, lists) in
-            [("ferrum_agent_stamp", "insert or update", [&s.waiting, &s.done, &s.ended]), ("ferrum_agent_claim", "update", [&s.waiting, &s.sending, &s.ended])]
+            // The claim's fifth argument, the done values (N12): a one-step sender moves from waiting straight to done.
+            [
+                ("ferrum_agent_stamp", "insert or update", vec![&s.waiting, &s.done, &s.ended]),
+                ("ferrum_agent_claim", "update", vec![&s.waiting, &s.sending, &s.ended, &s.done]),
+            ]
         {
             let args = std::iter::once(s.field.clone())
-                .chain(lists.map(|l| l.join(",")))
+                .chain(lists.into_iter().map(|l| l.join(",")))
                 .map(|a| format!("'{}'", a.replace('\'', "''")))
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -531,6 +560,19 @@ fn fingerprint(catalog: &Catalog) -> String {
 pub async fn is_current(db: &Db, catalog: &Catalog) -> Result<bool> {
     let current: Option<String> = sqlx::query_scalar("select value from cluster_state where key = 'catalog_fingerprint'").fetch_optional(&db.pool).await?;
     Ok(current.as_deref() == Some(fingerprint(catalog).as_str()))
+}
+
+/// The tables the fence holds beside [`managed`]'s and their children's (A2-A3 AG-6 f): `(table, entity, decides)`.
+pub(crate) fn fenced_beside(schema: &Schema) -> Vec<(String, String, &'static str)> {
+    std::iter::once((ferrum_meta::effective::CUSTOM_RECORD_TABLE.to_string(), "custom_record".to_string(), ""))
+        .chain(
+            schema
+                .entities
+                .values()
+                .filter(|e| e.def.kind == EntityKind::Ledger && !e.custom && !e.table.is_empty())
+                .map(|e| (e.table.clone(), e.def.name.clone(), "*")),
+        )
+        .collect()
 }
 
 /// The entities that have tables of their own.
@@ -941,6 +983,22 @@ async fn sync_locked(conn: &mut PgConnection, catalog: &Catalog, force: bool) ->
                 .await?;
             tx.commit().await?;
             ddl.report.sql_files_applied.push(format!("{}/{file}", pkg.name()));
+        }
+    }
+    // The money fence on each table a package names in `money_tables`, once its SQL has made it (A2-A3 2.4 row 4).
+    for pkg in catalog.packages() {
+        for m in &pkg.manifest.money_tables {
+            ddl.money(m).await?;
+        }
+    }
+    // The fence on the tables `managed()` makes no table for (AG-6 f): `custom_record`, where every workspace entity's
+    // records are (no `agent:` block: no decides, no money, so an agent's change of one is unclassified and needs a person),
+    // and each ledger entity's table once its package's SQL has made it, written only by the kernel's writers in an agent's
+    // call and fenced whole in its queued work, as a money record's lines are.
+    for (table, entity, decides) in fenced_beside(&schema) {
+        let made: bool = sqlx::query_scalar("select to_regclass($1) is not null").bind(&table).fetch_one(&mut *ddl.conn).await?;
+        if made {
+            ddl.fence(&table, &entity, decides, "", "").await?;
         }
     }
 

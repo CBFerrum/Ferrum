@@ -192,6 +192,35 @@ Each of these is read by a person before a pin, and some fail a check until it i
 
 The maintainers' list before pinning is [24](24-review-checklist.md).
 
+## 12. Agents: the fences, the stamp, the claim, the doors
+
+An agent's call runs in one transaction the gate opens (its run), and what it may do there is what its classes allow.
+An app keeps to these so that an agent's work cannot slip past the gate:
+
+- **The fence.** During an agent's call a record, a job or an event is written only by the kernel's writers, and only
+  in the call's own transaction; app SQL writing an entity's table there is refused (`agent_fence`). In the agent's
+  queued work app SQL may still write records, but never a field that decides, a money record's amount, `docstatus` or
+  the workflow state. A package's own tables are listed in `money_tables` or `plain_tables`; a money table is written
+  during an agent's work only inside an operation that says it moves money (`agent_money`).
+- **A hook writes in the call's transaction.** Inside an agent's call a hook changes records with `invoke_tx` (or the
+  kernel's `*_tx` writers), never `invoke`, which would open another transaction (`agent_step`).
+- **The stamp.** A record with `sends` that an agent's work leaves waiting carries `agent_stamp`; it moves out of its
+  waiting state only inside the stamp's run (`Kernel::restore_record`), never while held; selections of waiting records
+  ask `ferrum_agent_free`.
+- **The claim.** Only the gate opens an agent's run (`claim_run`, `open_run`); an app never does.
+- **The doors.** Nothing leaves the installation from an agent's call before it commits: `Kernel::outward` refuses
+  (`agent_outside`) an agent's request that has no queued run, a read's included. A sink or job that reaches outside
+  declares `external` (guide [06](06-events-jobs-and-logic.md), *What an app declares for agents*).
+- **A person decides at a screen.** A guard that means "a person decides" asks `Ctx::at_screen()` (or `person_only`),
+  which no key, agent, job, automation, assistant or app context passes; the kernel's own decisions (approvals, tasks,
+  device commands) ask `decides_as_person`, which refuses the same and queued work. Known gap: it still admits a
+  person's context loaded outside a request (`Kernel::load_ctx`), until the suites that decide with one move to
+  `testkit::at_screen` and `person_only` replaces it.
+
+Checked: the fence and the stamp in the database (triggers ddl.rs installs); `scripts/agent_parity.py --app .` (doors:
+SQL writing an entity's table, a spawned task, a client of the app's own, a table in neither list); the platform's
+agent suites (`agent_origin_it`, `agent_gate_it`). Reviewed: that a guard meaning "a person decides" asks `at_screen()`.
+
 ## Reporting a vulnerability
 
 Privately to the maintainers, never in a public issue ([docs/security.md](../security.md)). Every app repository has a

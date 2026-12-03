@@ -479,6 +479,24 @@ pub async fn set_values(tx: &mut Tx, ent: &EffEntity, tenant: Uuid, id: Uuid, va
     set_values_in(tx, &ent.table, ent, tenant, id, values).await
 }
 
+/// The record `id` of `ent` locked for update: its version and values, or none (N4).
+pub async fn lock_version(tx: &mut Tx, schema: &Schema, ent: &EffEntity, tenant: Uuid, id: Uuid) -> Result<Option<(i64, Doc)>> {
+    let doc = load(tx, schema, ent, tenant, id, true).await?;
+    Ok(doc.map(|d| (d.get("version").and_then(Value::as_i64).unwrap_or(1), d)))
+}
+
+/// Raises record `id`'s version by one (N4): the new version. Only after [`set_values`] wrote the change in `tx`, which
+/// guarded the row (the agents' row guard, as an update of those values).
+pub async fn bump_version(tx: &mut Tx, ent: &EffEntity, tenant: Uuid, id: Uuid) -> Result<i64> {
+    let sql = format!(
+        "/* ferrum:write */ update {} a set version = version + 1 where a.tenant_id = $1 and a.id = $2{} returning version",
+        q(&ent.table),
+        entity_predicate(ent, "a")
+    );
+    let v: Option<i64> = sqlx::query_scalar(AssertSqlSafe(sql)).bind(tenant).bind(id).fetch_optional(&mut **tx).await?;
+    v.ok_or_else(|| crate::Error::NotFound(ent.def.name.clone()))
+}
+
 /// Like `set_values`, for a row of an explicit table (child tables live in per-parent tables). Inside an agent's request a
 /// line only through `Kernel::set_child_values_tx`, which guards its parent (A2-A3 §2.7.4).
 pub async fn set_values_in(tx: &mut Tx, table: &str, ent: &EffEntity, tenant: Uuid, id: Uuid, values: &Doc) -> Result<()> {

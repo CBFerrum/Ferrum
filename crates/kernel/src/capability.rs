@@ -79,7 +79,7 @@ impl Invocation {
 }
 
 /// What came of it.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct Receipt {
     pub capability: String,
     pub version: String,
@@ -94,6 +94,39 @@ pub struct Receipt {
     /// A `list`'s next page (A11 2.4 "Lists"): pass it back as `cursor`; none at the end.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    /// The agent whose call this was (A2-A3 2.5).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Uuid>,
+    /// The person who approved the agent's request this run carried out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<Uuid>,
+    /// The agent that asked for a request its approver ran as themselves (a decision is a person's own, 2.7.6).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<Uuid>,
+    /// The call waits for a person: `{id, status: "pending", reason, expires_at}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request: Option<Value>,
+    /// What the call set going that reaches outside, each checked before the answer (`job:<kind>`, `event:<topic>`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub queued: Vec<String>,
+}
+
+/// Keys beginning so are the agents' gate's own (`~agent:{id}:{key}`, A2-A3 2.5): refused from anyone else.
+pub(crate) const AGENT_KEYS: &str = "~agent:";
+
+fn reserved_key(inv: &Invocation) -> Result<()> {
+    match inv.effect_key.as_deref().is_some_and(|k| k.trim_start().starts_with(AGENT_KEYS)) {
+        true => Err(refused(Code::SchemaInvalid, "keys beginning ~agent: are the agents' gate's own").into_pointer("/effect_key")),
+        false => Ok(()),
+    }
+}
+
+/// Whether an agent's context may not use `cap` (A2-A3 2.9.2): outside its `operations` when it names any, and a platform
+/// capability unless named. Its grants' verbs are its narrowed rights, asked as anyone's.
+fn agent_refuses(ctx: &Ctx, cap: &Capability) -> bool {
+    let Some(a) = &ctx.agent else { return false };
+    let named = |id: &str| a.operations.iter().any(|o| o == id || o.strip_suffix(".*").is_some_and(|p| id.starts_with(&format!("{p}."))));
+    (cap.id.starts_with("ferrum.") && !named(&cap.id)) || (!a.operations.is_empty() && !named(&cap.id))
 }
 
 fn refused(code: Code, message: impl Into<String>) -> Error {
@@ -119,6 +152,9 @@ pub fn allowed(ctx: &Ctx, cap: &Capability) -> bool {
 /// because the account is an administrator (FLC-CAP-005). Every other permission still comes from the
 /// account's role.
 fn allowed_as(ctx: &Ctx, cap: &Capability, granted: bool) -> bool {
+    if agent_refuses(ctx, cap) {
+        return false;
+    }
     // Level 2 of zones: a capability of a package the caller's zone leaves out is not theirs, nor of whatever acts
     // for them, however it was granted (`ferrum.…` is the platform's own, held by its permissions alone).
     if let Some(limit) = &ctx.perms.limit {
@@ -338,6 +374,16 @@ fn entity_capabilities(k: &Kernel, ctx: &Ctx, ent: &EffEntity) -> Vec<Capability
             stored.clone(),
             "Cancelled, with its postings reversed by its app, committed with this receipt",
         ));
+        out.push(cap(
+            "amend",
+            Operation::Amend,
+            format!("Amend a cancelled {label}"),
+            Effect::TransactionalAction,
+            "create",
+            by_id(&[]),
+            stored.clone(),
+            "A new draft amending the cancelled record, committed with this receipt",
+        ));
     }
     for a in &ent.def.actions {
         // An action meant only for code stays out, unless its app says what it promises.
@@ -529,7 +575,71 @@ fn platform_capabilities() -> Vec<Capability> {
     );
     // A provider has no key of ours: a send whose outcome is unknown is settled by a person from the log.
     message.unknown_outcome = UnknownOutcome::Manual;
-    vec![notify, mail, marketing, call, message]
+    // A record's comments, assignments and tags (AG-8): rights are asked as each runs (the record read, the entity
+    // written for tags), so they are listed to everyone. Each stays in the installation (an assignment tells its
+    // person in the app only).
+    let on_record = |extra: Vec<(&str, Value)>, required: &[&str]| {
+        let mut props = Map::from_iter([
+            ("entity".to_string(), json!({"type": "string", "description": "The record's entity"})),
+            ("id".to_string(), json!({"type": "string", "format": "uuid", "description": "The record"})),
+        ]);
+        props.extend(extra.into_iter().map(|(k, v)| (k.to_string(), v)));
+        object_schema(props, ["entity", "id"].iter().chain(required).map(|r| r.to_string()).collect())
+    };
+    let comment = capability(
+        "ferrum.comment".into(),
+        version,
+        "ferrum",
+        None,
+        Operation::Comment,
+        "Comment on a record".into(),
+        Effect::TransactionalAction,
+        vec![],
+        on_record(
+            vec![
+                ("body", json!({"type": "string", "minLength": 1, "maxLength": 20000})),
+                ("mentions", json!({"type": "array", "maxItems": 20, "items": {"type": "string", "format": "uuid"}})),
+            ],
+            &["body"],
+        ),
+        json!({"type": "object", "properties": {"comment_id": {"type": "string"}}}),
+        "The comment is on the record, committed with this receipt",
+    );
+    let assign = capability(
+        "ferrum.assign".into(),
+        version,
+        "ferrum",
+        None,
+        Operation::Assign,
+        "Assign a record to a person".into(),
+        Effect::TransactionalAction,
+        vec![],
+        on_record(
+            vec![
+                ("user", json!({"type": "string", "format": "uuid"})),
+                ("note", json!({"type": "string", "maxLength": 2000})),
+                ("due_date", json!({"type": "string", "format": "date"})),
+                ("priority", json!({"enum": ["Low", "Medium", "High"]})),
+            ],
+            &["user"],
+        ),
+        json!({"type": "object", "properties": {"assignment_id": {"type": "string"}}}),
+        "The record is assigned and its person told in the app, committed with this receipt",
+    );
+    let tags = capability(
+        "ferrum.tags".into(),
+        version,
+        "ferrum",
+        None,
+        Operation::Tags,
+        "Replace a record's tags".into(),
+        Effect::TransactionalAction,
+        vec![],
+        on_record(vec![("tags", json!({"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 60}}))], &["tags"]),
+        json!({"type": "object", "properties": {"tags": {"type": "array"}}}),
+        "The record's tags are these, committed with this receipt",
+    );
+    vec![notify, mail, marketing, call, message, comment, assign, tags]
 }
 
 impl Kernel {
@@ -662,12 +772,28 @@ impl Kernel {
 
     /// The same for a run, `granted` when it acts as its solution's own account (see [`allowed_as`]).
     pub(crate) async fn invoke_as(&self, ctx: &Ctx, inv: Invocation, granted: bool) -> Result<Receipt> {
+        // An agent's call goes through the agents' gate, which opens its run (A2-A3 2.7.5, AG-7).
+        if ctx.agent.is_some() && crate::db::Trace::run().is_none() {
+            return crate::agent_gate::invoke(self, ctx, inv, granted).await;
+        }
+        reserved_key(&inv)?;
         let cap = self.capability_as(ctx, &inv.capability, granted)?;
         // Inside an agent's run the first call's transaction is the run's own (A2-A3 2.4): the gate's, until AG-7 opens
         // runs itself.
         let run = cap.effect.changes().then(crate::agent::claim_run).flatten();
+        // A change inside a call's run that is not the call (a hook's own `invoke`): it would commit apart from the call,
+        // in tables the fence does not hold (comments, tags, effects). It runs in the call's transaction (`invoke_tx`) or
+        // not at all (review L4). Queued work's transactions are each the work's own.
+        if cap.effect.changes() && run.is_none() && crate::db::Trace::run().is_some_and(|r| !r.queued) {
+            return Err(Error::Refused {
+                code: "agent_step",
+                status: 403,
+                message: "inside an agent's call a change runs in the call's own transaction (invoke_tx), not in another".into(),
+                pointer: None,
+            });
+        }
         let run = &run;
-        with_retry(|| async {
+        let out = with_retry(|| async {
             let mut tx = self.db.tenant_tx(ctx.tenant).await?;
             if let Some(run) = run {
                 crate::agent::open_run(&mut tx, run).await?;
@@ -676,11 +802,13 @@ impl Kernel {
                 // A read promises not to write; the database holds it to that.
                 sqlx::query("set transaction read only").execute(&mut *tx).await?;
             }
-            let out = self.invoke_tx_as(ctx, &mut tx, &inv, granted).await?;
+            let out = self.invoke_tx_inner(ctx, &mut tx, &inv, granted).await?;
             tx.commit().await?;
             Ok(out)
         })
-        .await
+        .await?;
+        // An outside answer is asked once the transaction is gone: no connection is held while the service answers (N3).
+        self.answered_outside(ctx, &cap.operation, cap.entity.as_deref(), out).await
     }
 
     /// Runs a capability in the caller's transaction, with its receipt.
@@ -689,8 +817,35 @@ impl Kernel {
     }
 
     async fn invoke_tx_as(&self, ctx: &Ctx, tx: &mut Tx, inv: &Invocation, granted: bool) -> Result<Receipt> {
+        refuse_agent_outside_gate(ctx)?;
+        reserved_key(inv)?;
+        let cap = self.capability_as(ctx, &inv.capability, granted)?;
+        let (operation, entity) = (cap.operation.clone(), cap.entity.clone());
+        let done = self.run_capability(ctx, tx, cap, inv, None).await?;
+        // In a caller's transaction an outside answer is asked in place (N3).
+        self.answered_outside(ctx, &operation, entity.as_deref(), done).await
+    }
+
+    /// [`Kernel::invoke_tx_as`] without the outside answer: [`Kernel::invoke_as`] asks for it after its transaction.
+    async fn invoke_tx_inner(&self, ctx: &Ctx, tx: &mut Tx, inv: &Invocation, granted: bool) -> Result<Receipt> {
         let cap = self.capability_as(ctx, &inv.capability, granted)?;
         self.run_capability(ctx, tx, cap, inv, None).await
+    }
+
+    /// `receipt` with its result answered by the service outside (N3) when `operation` is an action declared `outside`:
+    /// the first hook of the entity that answers `answer_outside` with what the read prepared. Any other: as it is.
+    pub(crate) async fn answered_outside(&self, ctx: &Ctx, operation: &Operation, entity: Option<&str>, mut receipt: Receipt) -> Result<Receipt> {
+        let (Operation::Action(name), Some(entity)) = (operation, entity) else { return Ok(receipt) };
+        if !crate::receipt::action_def(ctx, entity, name).is_some_and(|a| a.outside) {
+            return Ok(receipt);
+        }
+        for h in self.hooks.for_tenant(entity, &ctx.schema.packages) {
+            if let Some(v) = h.answer_outside(self, ctx, name, &receipt.result).await? {
+                receipt.result = v;
+                return Ok(receipt);
+            }
+        }
+        Err(Error::NotFound(format!("handler for the outside answer of {name}")))
     }
 
     /// App `handle`'s call of another app's operation, for `ctx`'s person, in the caller's transaction `tx`
@@ -703,8 +858,10 @@ impl Kernel {
     /// in `tx` (a savepoint around it), and what the caller wrote before it stays: the caller may carry on and commit.
     pub async fn call_tx(&self, handle: &Vault, ctx: &Ctx, tx: &mut Tx, inv: &Invocation) -> Result<Receipt> {
         let app = handle.given(self)?;
+        refuse_agent_outside_gate(ctx)?;
+        reserved_key(inv)?;
         let catalog = self.registry.catalog();
-        let ranges: Vec<&str> = ctx
+        let uses: Vec<&ferrum_meta::UseDef> = ctx
             .schema
             .packages
             .iter()
@@ -712,14 +869,20 @@ impl Kernel {
             .filter_map(|p| catalog.package(p))
             .flat_map(|p| &p.manifest.uses)
             .filter(|u| u.capability == inv.capability)
-            .map(|u| u.version.as_str())
             .collect();
+        let ranges: Vec<&str> = uses.iter().map(|u| u.version.as_str()).collect();
         if ranges.is_empty() {
             return Err(refused(Code::PermissionDenied, format!("{app} does not use {} here: none of its packages installed declares it", inv.capability)));
         }
         // The calling app, named on the context its operation runs with (BD-83); effects inside it name none.
         let system = Ctx { app: Some(app.to_string()), ..crate::actions::system(ctx) };
-        let cap = self.capability_as(&system, &inv.capability, false)?;
+        let cap = match self.capability_as(&system, &inv.capability, false) {
+            // An optional use of an app not installed here: the caller reads this as "absent" (nothing was written).
+            Err(Error::Refused { code, .. }) if code == Code::CapabilityUnavailable.as_str() && uses.iter().any(|u| u.optional) => {
+                return Err(refused(Code::CapabilityUnavailable, format!("{} is not installed here", inv.capability)));
+            }
+            found => found?,
+        };
         let installed = semver::Version::parse(&cap.version).ok();
         let within = |range: &&str| semver::VersionReq::parse(range).is_ok_and(|r| installed.as_ref().is_some_and(|v| r.matches(v)));
         if !ranges.iter().any(within) {
@@ -728,27 +891,36 @@ impl Kernel {
                 format!("{} is at {} here, and {app} was built for {}", cap.id, cap.version, ranges.join(" or ")),
             ));
         }
-        if let Operation::Action(name) = &cap.operation
-            && let Some(a) = crate::receipt::action_def(ctx, cap.entity.as_deref().unwrap_or_default(), name)
-        {
-            crate::doc::given_params(&a.name, &a.params, inv.input.get("params").unwrap_or(&Value::Null))?;
-        }
         let key = inv.effect_key.as_deref().filter(|k| !k.trim().is_empty()).map(|k| format!("{app}:{k}"));
         // A refusal takes back all the call wrote, its receipt too, and nothing the caller wrote before it: a caller that
         // carries on commits none of it. Savepoints nest, so a call made inside another's operation is undone alone.
         sqlx::query("savepoint app_call").execute(&mut **tx).await?;
-        // A query answers as the caller (the person, a records key, an agent): it never reads past their reach. What
-        // changes something runs as the system for the person, as approved at install.
-        // An outside caller's query runs as the system too (A11 2.14.2, API-3b): the handler's read of another app's state
-        // is the app's, held by `api::reach` to what the caller holds, and reaches them only through the calling
-        // operation's pruned `returns`. A member's program keeps its queries its own. (With N2: `asking` for a staff
-        // caller, the system for an outside one.)
+        // A query answers as the caller (the person, a records key, an agent): it never reads past their reach, except
+        // the one action query the app declared and was granted, which the use itself grants (N2): the app's handler
+        // bounds its answer to its contract. A record's `list` or `get` stays the person's. What changes something runs
+        // as the system for the person, as approved at install.
+        let asking = match (&cap.operation, cap.effect.changes()) {
+            (Operation::Action(name), false) => Some(Ctx {
+                app: Some(app.to_string()),
+                perms: std::sync::Arc::new(ctx.perms.granting_action(cap.entity.as_deref().unwrap_or_default(), name)),
+                ..ctx.clone()
+            }),
+            (_, false) => Some(Ctx { app: Some(app.to_string()), ..ctx.clone() }),
+            _ => None,
+        };
+        // An outside caller's query runs as the system (A11 2.14.2, API-3b): the handler's read is the app's, held by
+        // `api::reach` to what the caller holds, and reaches them only through the calling operation's pruned `returns`.
         let outside = crate::db::Trace::call().is_some_and(|c| c.audience != crate::api::Audience::Staff);
-        let runner = if cap.effect.changes() || outside { &system } else { ctx };
+        let runner = match (&asking, outside) {
+            (Some(a), false) => a,
+            _ => &system,
+        };
+        let (operation, entity) = (cap.operation.clone(), cap.entity.clone());
         let done = match self.run_capability(runner, tx, cap, &Invocation { effect_key: key, ..inv.clone() }, Some(app)).await {
             Ok(done) if done.result.get("_approval").is_some() => {
                 Err(refused(Code::PermissionDenied, format!("{} waits for an approval here, and a call from {app} does it or fails", done.capability)))
             }
+            Ok(done) => self.answered_outside(runner, &operation, entity.as_deref(), done).await,
             done => done,
         };
         // Rolled back to, a savepoint stays: released as well, so that a refusal of the call around this one rolls back
@@ -760,11 +932,13 @@ impl Kernel {
 
     /// Capability `cap` run in `tx` as `inv` asks, its receipt naming `caller`, the app whose call it is
     /// ([`Kernel::call_tx`]); none for everyone else.
-    async fn run_capability(&self, ctx: &Ctx, tx: &mut Tx, cap: Capability, inv: &Invocation, caller: Option<&str>) -> Result<Receipt> {
+    pub(crate) async fn run_capability(&self, ctx: &Ctx, tx: &mut Tx, cap: Capability, inv: &Invocation, caller: Option<&str>) -> Result<Receipt> {
         // Inside an agent's run every capability run (the call, an effect's invoke, call_tx) is within what the run
-        // allows (A2-A3 §2.4 row 1, §2.7.4 `step`); its consumers are the kernel's to ask once queued work is (part d).
+        // allows (A2-A3 §2.4 row 1, §2.7.4 `step`), what reacts to its events included.
         if let Some(run) = crate::db::Trace::run() {
-            let classes = ferrum_meta::agents::classes(&ctx.schema, &cap, &inv.input, &ferrum_meta::agents::Alone);
+            // What reacts to its events, read once for the call and kept on its run (closes the review's L-2).
+            let consumers = self.run_consumers(tx, ctx, &run).await?;
+            let classes = ferrum_meta::agents::classes(&ctx.schema, &cap, &inv.input, consumers.as_ref());
             if let Some(c) = classes.iter().find(|c| !run.allow.contains(c)) {
                 let message = format!("{} would be {}, which this call was not allowed", cap.label, c.as_str());
                 return Err(Error::Refused { code: "agent_step", status: 403, message, pointer: None });
@@ -776,35 +950,22 @@ impl Kernel {
             return Err(refused(Code::CapabilityUnavailable, format!("{} is bound to version {v}; this workspace has {}", cap.id, cap.version)));
         }
         cap.check_input(&inv.input)?;
+        let inv = &Invocation { input: checked_input(ctx, &cap, &inv.input)?, ..inv.clone() };
         if !cap.effect.changes() {
             let (result, next_cursor) = match &cap.operation {
                 Operation::List => self.list_page(ctx, tx, &cap, &inv.input).await?,
                 _ => (self.carry_out(ctx, tx, &cap, &inv.input, None).await?, None),
             };
-            return Ok(Receipt { capability: cap.id, version: cap.version, effect_key: None, repeated: false, result, answered_once: None, next_cursor });
+            return Ok(Receipt { capability: cap.id, version: cap.version, result, next_cursor, ..Default::default() });
         }
         let Some(key) = inv.effect_key.as_deref().filter(|k| !k.trim().is_empty()) else {
             return Err(refused(Code::SchemaInvalid, format!("{} changes something, so it needs a logical effect key", cap.id)));
         };
-        // An action's secret parameters are digested only keyed with the workspace's key for receipts, from the vault.
         let action = match &cap.operation {
             Operation::Action(name) => crate::receipt::action_def(ctx, cap.entity.as_deref().unwrap_or_default(), name),
             _ => None,
         };
-        let digest = match (action, inv.input.get("params"), inv.input.get("values")) {
-            (Some(a), Some(params), _) if a.params.iter().any(|p| p.secret) => {
-                let mut input = inv.input.clone();
-                input["params"] = self.digestible_params(ctx, cap.entity.as_deref().unwrap_or_default(), &a.name, params).await?;
-                cap.input_digest(&input)?
-            }
-            // A record's secret field values too (TP-S2): a receipt is kept for its retention, 400 days by default.
-            (_, _, Some(values)) if matches!(cap.operation, Operation::Create | Operation::Update) => {
-                let mut input = inv.input.clone();
-                input["values"] = self.digestible_record(ctx, cap.entity.as_deref().unwrap_or_default(), values).await?;
-                cap.input_digest(&input)?
-            }
-            _ => cap.input_digest(&inv.input)?,
-        };
+        let digest = self.receipt_digest(ctx, &cap, &inv.input).await?;
         let claimed = sqlx::query(
             "insert into logic_effect (tenant_id, environment, capability, effect_key, input_digest, version, capability_digest, actor, caller, retention_days) \
              values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) on conflict do nothing",
@@ -856,14 +1017,28 @@ impl Kernel {
         .bind(record)
         .execute(&mut **tx)
         .await?;
-        Ok(Receipt {
-            capability: cap.id,
-            version: cap.version,
-            effect_key: Some(key.to_string()),
-            repeated: false,
-            result,
-            answered_once: None,
-            next_cursor: None,
+        Ok(Receipt { capability: cap.id, version: cap.version, effect_key: Some(key.to_string()), result, ..Default::default() })
+    }
+
+    /// The digest a receipt keeps of `input` (checked: [`checked_input`]): an action's secret parameters, and a record's
+    /// secret field values (TP-S2), digested only keyed with the workspace's key for receipts, from the vault.
+    pub(crate) async fn receipt_digest(&self, ctx: &Ctx, cap: &Capability, input: &Value) -> Result<String> {
+        let action = match &cap.operation {
+            Operation::Action(name) => crate::receipt::action_def(ctx, cap.entity.as_deref().unwrap_or_default(), name),
+            _ => None,
+        };
+        Ok(match (action, input.get("params"), input.get("values")) {
+            (Some(a), Some(params), _) if a.params.iter().any(|p| p.secret) => {
+                let mut input = input.clone();
+                input["params"] = self.digestible_params(ctx, cap.entity.as_deref().unwrap_or_default(), &a.name, params).await?;
+                cap.input_digest(&input)?
+            }
+            (_, _, Some(values)) if matches!(cap.operation, Operation::Create | Operation::Update) => {
+                let mut input = input.clone();
+                input["values"] = self.digestible_record(ctx, cap.entity.as_deref().unwrap_or_default(), values).await?;
+                cap.input_digest(&input)?
+            }
+            _ => cap.input_digest(input)?,
         })
     }
 
@@ -874,8 +1049,18 @@ impl Kernel {
 
     /// The key was used before: the same input gets what was done, with the caller's own view of it;
     /// other input is refused, and so is a key another caller claimed (an app's keys are its own).
-    async fn repeat(&self, ctx: &Ctx, tx: &mut Tx, cap: &Capability, environment: &str, key: &str, digest: &str, caller: Option<&str>) -> Result<Receipt> {
-        let (was, result, entity, record, actor, by): (String, Value, Option<String>, Option<Uuid>, Option<Uuid>, Option<String>) = sqlx::query_as(
+    pub(crate) async fn repeat(
+        &self,
+        ctx: &Ctx,
+        tx: &mut Tx,
+        cap: &Capability,
+        environment: &str,
+        key: &str,
+        digest: &str,
+        caller: Option<&str>,
+    ) -> Result<Receipt> {
+        type Kept = (String, Value, Option<String>, Option<Uuid>, Option<Uuid>, Option<String>);
+        let kept: Option<Kept> = sqlx::query_as(
             "select input_digest, result, record_entity, record_id, actor, caller from logic_effect \
              where tenant_id = $1 and environment = $2 and capability = $3 and effect_key = $4",
         )
@@ -883,8 +1068,10 @@ impl Kernel {
         .bind(environment)
         .bind(&cap.id)
         .bind(key)
-        .fetch_one(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await?;
+        // Purged past its retention (or claimed by a transaction not yet committed, which the claim's wait settles first).
+        let (was, result, entity, record, actor, by) = kept.ok_or_else(|| Error::Conflict(format!("the receipt of {key} is no longer kept")))?;
         if was != digest {
             return Err(refused(Code::InputChanged, format!("the key {key} was used for {} with other input: use a new key for a new request", cap.id)));
         }
@@ -911,7 +1098,7 @@ impl Kernel {
             repeated: true,
             result: shown,
             answered_once,
-            next_cursor: None,
+            ..Default::default()
         })
     }
 
@@ -974,6 +1161,41 @@ impl Kernel {
             }
             Operation::Action(name) => self.run_action_tx(ctx, tx, entity, id()?, name, &Value::Object(object("params")?)).await?,
             Operation::Transition(name) => record(self.transition_tx(ctx, tx, entity, id()?, name, version).await?),
+            Operation::Amend => record(self.amend_tx(ctx, tx, entity, id()?).await?),
+            Operation::Comment | Operation::Assign | Operation::Tags => {
+                // The record is named in the input: these are the platform's, on any entity.
+                let on =
+                    input.get("entity").and_then(Value::as_str).ok_or_else(|| refused(Code::SchemaInvalid, "entity is required").into_pointer("/entity"))?;
+                let text = |k: &str| input.get(k).and_then(Value::as_str);
+                let ids = |k: &str| -> Vec<Uuid> {
+                    input.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str()?.parse().ok()).collect()).unwrap_or_default()
+                };
+                match &cap.operation {
+                    Operation::Comment => {
+                        json!({"comment_id": self.add_comment_tx(ctx, tx, on, id()?, text("body").unwrap_or_default(), &ids("mentions"), false).await?})
+                    }
+                    Operation::Assign => {
+                        let user: Uuid = text("user")
+                            .and_then(|s| s.parse().ok())
+                            .ok_or_else(|| refused(Code::SchemaInvalid, "user must be a person's id").into_pointer("/user"))?;
+                        let due = match text("due_date") {
+                            Some(d) => Some(
+                                d.parse::<chrono::NaiveDate>().map_err(|_| refused(Code::SchemaInvalid, "due_date is YYYY-MM-DD").into_pointer("/due_date"))?,
+                            ),
+                            None => None,
+                        };
+                        json!({"assignment_id": self.assign_tx(ctx, tx, on, id()?, user, text("note"), due, text("priority")).await?})
+                    }
+                    _ => {
+                        let tags: Vec<String> = input
+                            .get("tags")
+                            .and_then(Value::as_array)
+                            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                            .unwrap_or_default();
+                        json!({"tags": self.set_tags_tx(ctx, tx, on, id()?, &tags).await?})
+                    }
+                }
+            }
             Operation::Notify => {
                 let user: Uuid = input
                     .get("user")
@@ -1019,6 +1241,35 @@ impl Kernel {
     }
 }
 
+/// `input` as the capability is given it (API-0 part B): an action only the parameters it declares, each it declares
+/// there (null when not given), refused for a required one missing, an undeclared one or a wrong shape.
+pub(crate) fn checked_input(ctx: &Ctx, cap: &Capability, input: &Value) -> Result<Value> {
+    let mut input = input.clone();
+    if let Operation::Action(name) = &cap.operation
+        && let Some(a) = crate::receipt::action_def(ctx, cap.entity.as_deref().unwrap_or_default(), name)
+    {
+        let checked = crate::doc::given_params(&a.name, &a.params, input.get("params").unwrap_or(&Value::Null))?;
+        if let Some(o) = input.as_object_mut() {
+            o.insert("params".into(), checked);
+        }
+    }
+    Ok(input)
+}
+
+/// An agent's change runs through the gate, which opens its run: never inside someone else's transaction, where no
+/// request could be made (A2-A3 2.7.5).
+fn refuse_agent_outside_gate(ctx: &Ctx) -> Result<()> {
+    match ctx.agent.is_some() && crate::db::Trace::run().is_none() {
+        true => Err(Error::Refused {
+            code: "agent_step",
+            status: 403,
+            message: "an agent's change runs through the gate (invoke), not inside another transaction".into(),
+            pointer: None,
+        }),
+        false => Ok(()),
+    }
+}
+
 trait IntoPointer {
     fn into_pointer(self, pointer: &str) -> Error;
 }
@@ -1052,5 +1303,270 @@ mod tests {
         assert!(!allowed(&ctx, &cap(Operation::Action("see".into()))), "any other role: grant");
         (ctx.roles, ctx.default_roles) = (vec!["Patients".into()], vec![]);
         assert!(allowed(&ctx, &cap(Operation::Action("see".into()))), "given");
+    }
+}
+
+/// What a dry run would do (A4-A5-A10 A5.5): its result, the records it would change (field names only, never values),
+/// the events it would raise, whether its key was used before, and why it would be refused, if it would.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct DryRun {
+    pub result: Value,
+    pub changes: Vec<Value>,
+    pub events: Vec<String>,
+    pub would_repeat: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+/// A batch's answer (A5.6): each step's receipt, and whether the batch's key had been used before with these steps.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct BatchReceipt {
+    pub repeated: bool,
+    pub receipts: Vec<Receipt>,
+}
+
+/// Most steps one batch takes.
+pub const MAX_BATCH_STEPS: usize = 50;
+
+/// What an agent's dry run or batch runs in (A2-A3 8): the agent's table decides first, a forbidden class is refused, and
+/// the run's allowance is `allow` of the classes; both settings are on `tx`. None for anyone else.
+async fn agent_run_on(
+    k: &Kernel,
+    ctx: &Ctx,
+    tx: &mut Tx,
+    allow: impl FnOnce(&crate::agent::AgentCtx) -> std::collections::BTreeSet<ferrum_meta::agents::Class>,
+) -> Result<Option<std::sync::Arc<crate::agent::AgentRun>>> {
+    let Some(a) = ctx.agent.clone() else { return Ok(None) };
+    let run = std::sync::Arc::new(crate::agent::AgentRun::new(a.id, allow(&a), None, false));
+    let _ = run.money.set(crate::agent::RunMoney { tenant: ctx.tenant, day: ctx.today(), ceilings: a.limits.money.clone() });
+    let consumers = std::sync::Arc::new(crate::agent::KernelConsumers::load(k, tx, &ctx.schema, ctx.tenant, None).await?);
+    let _ = run.consumers.set(consumers);
+    sqlx::query("select set_config('ferrum.agent', $1, true), set_config('ferrum.agent_run', $2, true)")
+        .bind(a.id.to_string())
+        .bind(run.setting())
+        .execute(&mut **tx)
+        .await?;
+    crate::agent::open_run(tx, &run).await?;
+    Ok(Some(run))
+}
+
+/// `fut` inside `run` when there is one.
+async fn in_run<T>(run: Option<std::sync::Arc<crate::agent::AgentRun>>, fut: impl std::future::Future<Output = T>) -> T {
+    match run {
+        Some(r) => crate::db::Trace::in_run(r).scope(fut).await,
+        None => fut.await,
+    }
+}
+
+/// An agent's key in the gate's own namespace (`~agent:{id}:{key}`); anyone else's as given.
+fn scoped_key(ctx: &Ctx, key: &str) -> String {
+    match &ctx.agent {
+        Some(a) => format!("{AGENT_KEYS}{}:{key}", a.id),
+        None => key.to_string(),
+    }
+}
+
+impl Kernel {
+    /// A dry run of `inv` (A5.5): run in its transaction as the real call would, with the same rights, what it would
+    /// change and raise read from that transaction's audit lines and events, then rolled back, always. Nothing outside is
+    /// reached (`sandbox::DRY_RUN`: calls, the vault's writing verbs, the file store), no number burnt, its key left free.
+    /// A refusal inside it is its answer. For an agent its table decides first (forbidden: refused) and it runs within
+    /// the call's own classes (A2-A3 8).
+    pub async fn invoke_dry(&self, ctx: &Ctx, inv: Invocation) -> Result<DryRun> {
+        reserved_key(&inv)?;
+        let cap = self.capability_as(ctx, &inv.capability, false)?;
+        if !matches!(cap.effect, Effect::TransactionalAction | Effect::ExternalEffect) || matches!(cap.operation, Operation::Call) {
+            return Err(refused(Code::SchemaInvalid, format!("a dry run cannot run {}: only a change made in a transaction is tried", cap.id)));
+        }
+        crate::sandbox::dry_run(async {
+            let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+            let mut classes = std::collections::BTreeSet::new();
+            if let Some(a) = &ctx.agent {
+                let consumers = crate::agent::KernelConsumers::load(self, &mut tx, &ctx.schema, ctx.tenant, None).await?;
+                classes = ferrum_meta::agents::classes(&ctx.schema, &cap, &inv.input, &consumers);
+                if ferrum_meta::agents::decide(&a.table, &classes) == ferrum_meta::agents::Decision::Forbidden {
+                    return Err(refused(Code::PermissionDenied, format!("{} is forbidden for this agent", cap.label)));
+                }
+            }
+            crate::agent_gate::precheck(self, ctx, &mut tx, &cap, &inv.input).await?;
+            classes.insert(ferrum_meta::agents::Class::Transactional);
+            let run = agent_run_on(self, ctx, &mut tx, |_| classes).await?;
+            let key = scoped_key(ctx, inv.effect_key.as_deref().filter(|k| !k.trim().is_empty()).unwrap_or("dry-run"));
+            let step = Invocation { effect_key: Some(key), ..inv.clone() };
+            let out = in_run(run, self.run_capability(ctx, &mut tx, cap, &step, None)).await;
+            let (result, would_repeat, refused) = match out {
+                Ok(r) => (r.result, r.repeated, None),
+                Err(e) if matches!(e, Error::Db(_) | Error::Retryable(_)) => return Err(e),
+                Err(e) => (Value::Null, false, Some(format!("would be refused: {e}"))),
+            };
+            let changes: Vec<Value> = sqlx::query_scalar(
+                "select jsonb_build_object('entity', entity, 'record_id', record_id, 'action', action, \
+                   'fields', coalesce((select jsonb_agg(k) from jsonb_object_keys(case when jsonb_typeof(diff) = 'object' then diff else '{}' end) k), '[]')) \
+                 from audit_event where tenant_id = $1 and xid = pg_current_xact_id() order by id",
+            )
+            .bind(ctx.tenant)
+            .fetch_all(&mut *tx)
+            .await?;
+            let events: Vec<Value> = sqlx::query_scalar(
+                "select jsonb_build_object('topic', topic, 'entity', entity, 'record_id', record_id) from outbox \
+                 where tenant_id = $1 and xid = pg_current_xact_id() order by id",
+            )
+            .bind(ctx.tenant)
+            .fetch_all(&mut *tx)
+            .await?;
+            let (changes, events) = self.dry_seen(ctx, &mut tx, changes, events).await?;
+            tx.rollback().await?;
+            Ok(DryRun { result, changes, events, would_repeat, refused })
+        })
+        .await
+    }
+
+    /// What a dry run may tell its caller of what it changed and raised (N4): only records the caller may read now, as
+    /// their rules stand, asked in the dry run's own transaction (so a record it made counts as made); of a change only
+    /// the fields the caller may read (an outside person: what the `api` blocks show); an event naming no record is left
+    /// out. What the system wrote for the call to a record the caller cannot read is never named.
+    async fn dry_seen(&self, ctx: &Ctx, tx: &mut Tx, changes: Vec<Value>, events: Vec<Value>) -> Result<(Vec<Value>, Vec<String>)> {
+        let reader = Ctx { agent: None, ..ctx.clone() };
+        let of = |v: &Value| Some((v["entity"].as_str()?.to_string(), v["record_id"].as_str()?.parse::<Uuid>().ok()?));
+        let mut wanted: std::collections::BTreeMap<String, Vec<Uuid>> = std::collections::BTreeMap::new();
+        for (e, id) in changes.iter().chain(events.iter()).filter_map(of) {
+            wanted.entry(e).or_default().push(id);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (entity, ids) in wanted {
+            for chunk in ids.chunks(crate::query::MAX_LIMIT as usize) {
+                let q = crate::query::ListQuery {
+                    filters: vec![crate::query::Filter { field: "id".into(), op: crate::query::Op::In, value: json!(chunk) }],
+                    fields: Some(vec!["id".into()]),
+                    limit: Some(chunk.len() as u32),
+                    ..Default::default()
+                };
+                // An entity the caller may not list (refused before any statement) is one they read nothing of.
+                let Ok(page) = self.list_tx(&reader, tx, &entity, &q, Action::Read).await else { continue };
+                seen.extend(page.rows.iter().filter_map(|r| Some((entity.clone(), r.get("id")?.as_str()?.parse::<Uuid>().ok()?))));
+            }
+        }
+        let kept = |v: &Value| of(v).is_some_and(|k| seen.contains(&k));
+        let changes = changes
+            .into_iter()
+            .filter(kept)
+            .map(|mut v| {
+                let ent = v["entity"].as_str().and_then(|e| ctx.schema.entity(e)).cloned();
+                if let (Some(ent), Some(fields)) = (ent, v.get_mut("fields").and_then(Value::as_array_mut)) {
+                    fields.retain(|f| f.as_str().is_some_and(|f| crate::query::readable(&reader, &ent, f)));
+                }
+                v
+            })
+            .collect();
+        let events = events.into_iter().filter(kept).filter_map(|v| v["topic"].as_str().map(str::to_string)).collect();
+        Ok((changes, events))
+    }
+
+    /// `steps` (capability, input) under one key (A5.6): in one transaction, each step's receipt under `{key}#{n}`, all
+    /// or nothing; a step that would wait for an approval refuses the batch. The same key with the same steps answers
+    /// each step's receipt again (under the caller's rights now); with other steps, `input_changed`. `dry`: tried and
+    /// rolled back. For an agent: one run allowing what its table allows (a step needing a person refuses the batch, no
+    /// request is made), its money counted over the whole batch, its key `~agent:{id}:{key}` (A2-A3 8).
+    pub async fn invoke_batch(&self, ctx: &Ctx, key: &str, steps: &[(String, Value)], dry: bool) -> Result<BatchReceipt> {
+        let key = key.trim();
+        if !(8..=200).contains(&key.chars().count()) || key.starts_with(AGENT_KEYS) {
+            return Err(refused(Code::SchemaInvalid, "idempotency_key: 8 to 200 characters, not beginning ~agent:"));
+        }
+        if steps.is_empty() || steps.len() > MAX_BATCH_STEPS {
+            return Err(refused(Code::SchemaInvalid, format!("a batch takes 1 to {MAX_BATCH_STEPS} steps")));
+        }
+        // An agent's batch is as many calls as it has steps (A2-A3 2.9.3): its request was the first.
+        self.count_agent_calls(ctx, (steps.len() - 1) as u32).await?;
+        let scoped = scoped_key(ctx, key);
+        let body: Vec<Value> = steps.iter().map(|(c, i)| json!({"capability": c, "input": ferrum_logic::capability::digestible(i)})).collect();
+        let digest = ferrum_logic::canonical::digest("ferrum.batch/1", &Value::Array(body)).map_err(|e| Error::internal(format!("{e:?}")))?;
+        let batch = async {
+            with_retry(|| async {
+                let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+                let claimed = sqlx::query(
+                    "insert into logic_effect (tenant_id, environment, capability, effect_key, input_digest, version, capability_digest, actor, caller, retention_days) \
+                     values ($1, 'production', 'ferrum.batch', $2, $3, $4, '', $5, null, 400) on conflict do nothing",
+                )
+                .bind(ctx.tenant)
+                .bind(&scoped)
+                .bind(&digest)
+                .bind(env!("CARGO_PKG_VERSION"))
+                .bind((!ctx.user.is_nil()).then_some(ctx.user))
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                    == 1;
+                if !claimed {
+                    let out = self.batch_again(ctx, &mut tx, &scoped, &digest, steps).await?;
+                    tx.commit().await?;
+                    return Ok(out);
+                }
+                let run = agent_run_on(self, ctx, &mut tx, |a| {
+                    a.table.iter().filter(|(_, d)| **d == ferrum_meta::agents::Decision::Allowed).map(|(c, _)| *c).collect()
+                })
+                .await?;
+                let mut receipts = Vec::with_capacity(steps.len());
+                for (n, (capability, input)) in steps.iter().enumerate() {
+                    let cap = self.capability_as(ctx, capability, false)?;
+                    // An agent's step: the gate's own pre-checks, as a call alone (review M5).
+                    crate::agent_gate::precheck(self, ctx, &mut tx, &cap, input).await?;
+                    let step = Invocation { effect_key: Some(format!("{scoped}#{n}")), ..Invocation::new(capability, input.clone()) };
+                    let r = in_run(run.clone(), self.run_capability(ctx, &mut tx, cap, &step, None)).await?;
+                    if r.result.get("_approval").is_some() {
+                        return Err(refused(Code::Conflict, format!("a batch does it or fails; step {n} waits for an approval")));
+                    }
+                    receipts.push(Receipt { agent: ctx.agent.as_ref().map(|a| a.id), ..r });
+                }
+                if let Some(a) = &ctx.agent {
+                    crate::agent_gate::still(&mut tx, ctx.tenant, a).await?;
+                }
+                sqlx::query("update logic_effect set result = $3 where tenant_id = $1 and environment = 'production' and capability = 'ferrum.batch' and effect_key = $2")
+                    .bind(ctx.tenant)
+                    .bind(&scoped)
+                    .bind(json!(receipts.len()))
+                    .execute(&mut *tx)
+                    .await?;
+                match dry {
+                    true => tx.rollback().await?,
+                    false => tx.commit().await?,
+                }
+                Ok(BatchReceipt { repeated: false, receipts })
+            })
+            .await
+        };
+        match dry {
+            true => crate::sandbox::dry_run(batch).await,
+            false => batch.await,
+        }
+    }
+
+    /// A batch's key used before (A5.6, A2-A3 8): other steps are `input_changed`; the same ones answer each step's
+    /// receipt again through `repeat`, as the caller may see it now.
+    async fn batch_again(&self, ctx: &Ctx, tx: &mut Tx, scoped: &str, digest: &str, steps: &[(String, Value)]) -> Result<BatchReceipt> {
+        let was: String = sqlx::query_scalar(
+            "select input_digest from logic_effect where tenant_id = $1 and environment = 'production' and capability = 'ferrum.batch' and effect_key = $2",
+        )
+        .bind(ctx.tenant)
+        .bind(scoped)
+        .fetch_one(&mut **tx)
+        .await?;
+        if was != digest {
+            return Err(refused(Code::InputChanged, "this batch's key was used for other steps: use a new key for a new batch"));
+        }
+        let mut receipts = Vec::with_capacity(steps.len());
+        for (n, (capability, _)) in steps.iter().enumerate() {
+            let cap = self.capability_as(ctx, capability, false)?;
+            let step_key = format!("{scoped}#{n}");
+            let step_digest: String = sqlx::query_scalar(
+                "select input_digest from logic_effect where tenant_id = $1 and environment = 'production' and capability = $2 and effect_key = $3",
+            )
+            .bind(ctx.tenant)
+            .bind(&cap.id)
+            .bind(&step_key)
+            .fetch_one(&mut **tx)
+            .await?;
+            receipts.push(self.repeat(ctx, tx, &cap, "production", &step_key, &step_digest, None).await?);
+        }
+        Ok(BatchReceipt { repeated: true, receipts })
     }
 }

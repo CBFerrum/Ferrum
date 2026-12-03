@@ -55,6 +55,14 @@ async fn every_controller_mounts_once_and_is_reached() {
         (Method::DELETE, format!("/api/agents/{id}/keys/{{key}}")),
         (Method::GET, format!("/api/agents/{id}/usage")),
         (Method::GET, format!("/api/agents/{id}/activity")),
+        // Requests, approved work and readiness (agents.rs; AG-10).
+        (Method::POST, format!("/api/agents/{id}/end-approved-work")),
+        (Method::GET, "/api/agents/readiness".to_string()),
+        (Method::GET, "/api/agent-requests".to_string()),
+        (Method::GET, format!("/api/agent-requests/{id}")),
+        (Method::POST, format!("/api/agent-requests/{id}/decide")),
+        (Method::POST, format!("/api/agent-requests/{id}/take-over")),
+        (Method::POST, format!("/api/agent-requests/{id}/cancel")),
         // A person's webhooks and the gate over REST (webhooks.rs, capabilities.rs; S14-1).
         (Method::GET, "/api/webhooks".to_string()),
         (Method::POST, "/api/webhooks".to_string()),

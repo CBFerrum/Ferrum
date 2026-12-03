@@ -175,9 +175,18 @@ impl Kit {
         start(connect(&self.url).await, &self.url, &self.apps, &self.packages, &self.settings, &self.files, &self.mail).await.0
     }
 
-    /// A workspace `slug` with `packages` (and what they depend on), and `settings` (`Value::Null` for none), its
-    /// administrator `admin@{slug}.test` signed in.
+    /// A workspace `slug` with `packages` (and what they depend on), and `settings` (`Value::Null` for none; agents on
+    /// unless they name `agents`), its administrator `admin@{slug}.test` signed in.
     pub async fn workspace(&self, slug: &str, packages: &[&str], settings: Value) -> Workspace {
+        // Agents are off in a workspace until it turns them on (AG-9); a suite's workspace has them on unless its
+        // settings say otherwise.
+        let mut settings = settings;
+        if settings.get("agents").is_none() {
+            if !settings.is_object() {
+                settings = serde_json::json!({});
+            }
+            settings["agents"] = serde_json::json!({"enabled": true});
+        }
         let email = format!("admin@{slug}.test");
         let tenant = self
             .k
@@ -224,6 +233,19 @@ impl Workspace {
         sign_in(&self.k, self.tenant, &self.slug, email).await
     }
 
+    /// Offers event `event_id` (an `outbox` id) of this workspace again, as if never delivered (N11): the one supported way
+    /// to re-deliver a sent event in a test; apps write no raw SQL on `outbox`.
+    pub async fn offer_again(&self, event_id: i64) {
+        let mut tx = self.k.db.system_tx().await.expect("a transaction");
+        sqlx::query("update outbox set processed_at = null, attempts = 0, last_error = null, available_at = now() where tenant_id = $1 and id = $2")
+            .bind(self.tenant)
+            .bind(event_id)
+            .execute(&mut *tx)
+            .await
+            .expect("offered again");
+        tx.commit().await.expect("commit");
+    }
+
     /// Dispatches events until none of this workspace's is left undelivered. The dispatcher takes any workspace's
     /// events, as a server's replicas do, so those of a scenario running beside this one may be handling some of this
     /// one's: those are waited for, not taken for done. Fails after [`DRAIN_LIMIT`], naming what is left.
@@ -237,7 +259,8 @@ impl Workspace {
             let claimed = self.k.dispatch_outbox_once().await.unwrap_or(0);
             let mut tx = self.k.db.tenant_tx(self.tenant).await.expect("a transaction");
             let left: Option<String> = sqlx::query_scalar(
-                "select string_agg(topic || coalesce(' (' || last_error || ')', ''), ', ' order by id) from outbox \
+                "select string_agg(topic || coalesce(' (' || last_error || ')', '') \
+                   || case when available_at > now() then ' leased until ' || available_at else '' end, ', ' order by id) from outbox \
                  where tenant_id = $1 and processed_at is null and not dead",
             )
             .bind(self.tenant)
@@ -372,6 +395,14 @@ pub async fn agent_key(k: &Kernel, owner: &Ctx, grants: Value) -> (Uuid, String)
 pub async fn agent_run<F: Future>(agent: Uuid, classes: &[ferrum_meta::agents::Class], queued: bool, work: F) -> F::Output {
     let run = Arc::new(ferrum_kernel::agent::AgentRun::new(agent, classes.iter().copied().collect(), None, queued));
     ferrum_kernel::Trace::in_run(run).scope(work).await
+}
+
+/// Agent `agent`'s call (its context, [`Kernel::agent_ctx`]) of `capability` with `input` under `key`, through the agents'
+/// gate as its request makes it (A2-A3 2.7.5, AG-7): the request marked as the agent's.
+pub async fn agent_call(k: &Kernel, agent: &Ctx, capability: &str, input: Value, key: &str) -> Result<ferrum_kernel::capability::Receipt> {
+    let id = agent.agent.as_ref().map(|a| a.id).unwrap_or_default();
+    let trace = ferrum_kernel::Trace { agent: Arc::new(std::sync::OnceLock::from(id)), ..Default::default() };
+    trace.scope(k.invoke(agent, ferrum_kernel::capability::Invocation::new(capability, input).key(key))).await
 }
 
 async fn sign_in(k: &Kernel, tenant: Uuid, slug: &str, email: &str) -> Ctx {

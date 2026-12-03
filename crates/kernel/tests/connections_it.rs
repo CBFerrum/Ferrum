@@ -487,6 +487,35 @@ async fn secret_inputs(k: &Kernel, admin: &Ctx, seen: &Seen) {
     assert_ne!(secret_digest, plain_digest, "never the digest anyone can make from the inputs");
 }
 
+/// N8, a_secret_call_says_whether_it_was_sent: `call_answer_with_secrets` says `sent == false` for a refusal before a
+/// byte left (a changing operation without a key), `sent && later` for a 503 after sending, and the secret is in neither
+/// the error nor the debug capture.
+async fn secret_answers(k: &Kernel, admin: &Ctx, base: &str) {
+    const PIN: &str = "pin-9031-said";
+    let desc = json!({"base": base, "auth": {"type": "none"}, "timeout_ms": 1000, "max_bytes": 1000,
+        "operations": {"send": {"path": "/down", "method": "POST", "body": "{\"ref\": {{ inputs.ref | json }}, \"note\": {{ inputs.note | json }}}",
+                                "inputs": ["ref", "note"], "error_at": "/error"}}});
+    let down = k.save_connection_def(admin, None, &input("down_secret", desc, None)).await.unwrap();
+    k.debug_connection(admin, down, 10).await.unwrap();
+    let marked = [PIN.to_string()];
+    let inputs = json!({"ref": PIN, "note": format!("ref {PIN}")});
+    let before = connections::call_answer_with_secrets(k, admin, None, &call("down_secret", "send", inputs.clone(), None), &marked).await.unwrap();
+    assert!(!before.sent && before.error.is_some(), "a_secret_call_says_whether_it_was_sent: refused before sending, {before:?}");
+    let after = connections::call_answer_with_secrets(k, admin, None, &call("down_secret", "send", inputs, Some("down-pin")), &marked).await.unwrap();
+    assert!(after.sent && after.later, "a_secret_call_says_whether_it_was_sent: a 503 after sending, {after:?}");
+    for said in [&before.error, &after.error] {
+        assert!(!said.as_deref().unwrap_or_default().contains(PIN), "a_secret_call_says_whether_it_was_sent: the error holds the secret, {said:?}");
+    }
+    let mut tx = k.db.tenant_tx(admin.tenant).await.unwrap();
+    let capture: Option<Value> = sqlx::query_scalar("select debug from conn_call where tenant_id = $1 and key = 'down-pin' and debug is not null")
+        .bind(admin.tenant)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(!capture.unwrap().to_string().contains(PIN), "a_secret_call_says_whether_it_was_sent: the capture masks it");
+}
+
 /// A test key (RSA, 2048 bits, PKCS#8) made for this suite alone and used nowhere else: RS256 cannot be generated in a
 /// test by the libraries the kernel has.
 const RSA_TEST_KEY: &str = "\
@@ -1955,6 +1984,7 @@ async fn scenario() {
     assert!(log.iter().all(|l| !l.to_string().contains(SECRET)));
 
     secret_inputs(&k, &admin, &seen).await;
+    secret_answers(&k, &admin, &base).await;
     let signed = signing_tokens(&k, &admin, &base, &seen).await;
     being_called(&k, &admin).await;
     answering(&k, &admin).await;

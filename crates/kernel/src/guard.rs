@@ -1,4 +1,4 @@
-//! The public guard (S4-P5, design S4 §2.8, BD-94): what a write from someone outside must pass, with no third party. A
+//! The public guard (S4-P5, design S4 §2.8, BD-96): what a write from someone outside must pass, with no third party. A
 //! challenge the page was given (signed with the platform's key for `public-guard` in the workspace, at least
 //! `MIN_SECS` and at most two hours old), spent once (`guard_spent`), with a proof of work (`bits` leading zero bits of
 //! SHA-256 of `token:nonce`, solved by `/_shell/v1/guard.js` while the person types), a honeypot that marks the write

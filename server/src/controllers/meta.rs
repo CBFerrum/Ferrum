@@ -52,7 +52,8 @@ async fn index(Auth(ctx): Auth, State(app): State<AppContext>) -> ApiResult<Resp
         "entities": entities,
         "warnings": if ctx.is_admin { json!(ctx.schema.warnings) } else { json!([]) },
         // Whether AI assistants connect here as agents (A2-A3): what the Account page offers them by.
-        "agents": {"open": st.kernel.agents_open(ctx.tenant).await?},
+        // and whether members make their own (AG-11 hides "make an agent" where they may not).
+        "agents": st.kernel.agents_index(ctx.tenant).await?,
     }))
     .into_response())
 }

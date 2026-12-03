@@ -133,6 +133,11 @@ impl Kernel {
         digest: &str,
     ) -> Result<(Value, bool)> {
         let def = action_def(ctx, entity, action);
+        // Refused before the key is claimed, and the action given only what it declares (API-0 part B).
+        let params = match def {
+            Some(d) => crate::doc::given_params(action, &d.params, &params)?,
+            None => params,
+        };
         with_retry(|| async {
             let mut tx = self.db.tenant_tx(ctx.tenant).await?;
             if let Some(mut answer) = claim(&mut tx, ctx, key, digest).await? {

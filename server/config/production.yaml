@@ -94,6 +94,7 @@ settings:
   user_requests_per_minute: <%= get_env(name="FERRUM_USER_REQUESTS_PER_MINUTE", default="3000") %>
   address_requests_per_minute: <%= get_env(name="FERRUM_ADDRESS_REQUESTS_PER_MINUTE", default="6000") %>
   tenant_requests: <%= get_env(name="FERRUM_TENANT_REQUESTS", default="null") %>
+  workspace_sandboxes: <%= get_env(name="FERRUM_WORKSPACE_SANDBOXES", default="0") %>
   proxy_hops: <%= get_env(name="FERRUM_PROXY_HOPS", default="1") %>
   run_background: <%= get_env(name="FERRUM_RUN_BACKGROUND", default="true") %>
   migrate_at_start: <%= get_env(name="FERRUM_MIGRATE_AT_START", default="true") %>

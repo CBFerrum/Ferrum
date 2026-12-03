@@ -23,8 +23,8 @@ tracing = { workspace = true }
 ferrum-app-erp = { git = "https://github.com/CBFerrum/ferrum-app-erp", branch = "main" }
 tokio = { workspace = true }
 sqlx = { workspace = true }
-# Agents are admitted in this crate's tests, as in the test kit's (crates/kernel/src/agent.rs): an OAuth grant is an agent's.
-ferrum-kernel = { path = "../kernel", features = ["agents-preview"] }
+# Agents made at a screen and their calls through the gate (crates/mcp/tests/agents_it.rs).
+ferrum-testkit = { path = "../testkit" }
 
 [lints]
 workspace = true

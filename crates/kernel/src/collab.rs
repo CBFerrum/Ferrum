@@ -234,6 +234,15 @@ impl Kernel {
     /// record's shared comments are then told. What an outside person writes is shared whatever they ask, needs their
     /// rule to say `add`, and tells the record's followers (its members).
     pub async fn add_comment_shared(&self, ctx: &Ctx, entity: &str, id: Uuid, body: &str, mentions: &[Uuid], shared: bool) -> Result<Uuid> {
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let cid = self.add_comment_tx(ctx, &mut tx, entity, id, body, mentions, shared).await?;
+        tx.commit().await?;
+        Ok(cid)
+    }
+
+    /// [`Kernel::add_comment_shared`] in the caller's transaction: what `ferrum.comment` carries out (AG-8).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn add_comment_tx(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, body: &str, mentions: &[Uuid], shared: bool) -> Result<Uuid> {
         let body = body.trim();
         if body.is_empty() || body.chars().count() > 20_000 {
             return Err(Error::field("body", "a comment needs 1 to 20000 characters"));
@@ -257,7 +266,6 @@ impl Kernel {
         let what = format!("{} {}", label(ctx, entity), title);
         let snippet: String = body.chars().take(200).collect();
         let cid = Uuid::now_v7();
-        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         sqlx::query("insert into record_comment (tenant_id, id, entity, record_id, body, created_by, shared) values ($1, $2, $3, $4, $5, $6, $7)")
             .bind(ctx.tenant)
             .bind(cid)
@@ -266,11 +274,11 @@ impl Kernel {
             .bind(body)
             .bind(ctx.user)
             .bind(shared)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         for &u in &notify_users {
             notify::send_kind(
-                &mut tx,
+                tx,
                 ctx.tenant,
                 u,
                 "mention",
@@ -282,10 +290,10 @@ impl Kernel {
             )
             .await?;
         }
-        for u in followers(&mut tx, ctx.tenant, entity, id, ctx.user).await? {
+        for u in followers(tx, ctx.tenant, entity, id, ctx.user).await? {
             if !notify_users.contains(&u) {
                 notify::send_kind(
-                    &mut tx,
+                    tx,
                     ctx.tenant,
                     u,
                     "comment",
@@ -301,13 +309,12 @@ impl Kernel {
         if ctx.outside {
             // What an outside person writes is for the record's members, who follow it; they follow nothing.
         } else {
-            follow_tx(&mut tx, ctx.tenant, entity, id, ctx.user).await?;
+            follow_tx(tx, ctx.tenant, entity, id, ctx.user).await?;
             if shared {
-                self.tell_outside(ctx, &mut tx, entity, id, &title, body).await?;
+                self.tell_outside(ctx, tx, entity, id, &title, body).await?;
             }
         }
-        announce(&mut tx, ctx.tenant, entity, id, "commented", ctx.user).await?;
-        tx.commit().await?;
+        announce(tx, ctx.tenant, entity, id, "commented", ctx.user).await?;
         Ok(cid)
     }
 
@@ -448,6 +455,25 @@ impl Kernel {
         due: Option<chrono::NaiveDate>,
         priority: Option<&str>,
     ) -> Result<Uuid> {
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let aid = self.assign_tx(ctx, &mut tx, entity, id, user, note, due, priority).await?;
+        tx.commit().await?;
+        Ok(aid)
+    }
+
+    /// [`Kernel::assign`] in the caller's transaction: what `ferrum.assign` carries out (AG-8).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn assign_tx(
+        &self,
+        ctx: &Ctx,
+        tx: &mut Tx,
+        entity: &str,
+        id: Uuid,
+        user: Uuid,
+        note: Option<&str>,
+        due: Option<chrono::NaiveDate>,
+        priority: Option<&str>,
+    ) -> Result<Uuid> {
         if ctx.user.is_nil() && !ctx.is_system {
             return Err(Error::Forbidden("assignments need a signed-in user".into()));
         }
@@ -464,7 +490,6 @@ impl Kernel {
         }
         let what = format!("{} {}", label(ctx, entity), record_title(ctx, entity, &doc));
         let aid = Uuid::now_v7();
-        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         let inserted = sqlx::query(
             "insert into record_assignment (tenant_id, id, entity, record_id, user_id, assigned_by, note, due_date, priority) \
              values ($1, $2, $3, $4, $5, $6, $7, $8, $9) on conflict do nothing",
@@ -478,7 +503,7 @@ impl Kernel {
         .bind(note)
         .bind(due)
         .bind(priority)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?
         .rows_affected();
         if inserted == 0 {
@@ -486,12 +511,11 @@ impl Kernel {
         }
         if user != ctx.user {
             let by = if ctx.full_name.is_empty() { "Someone".to_string() } else { ctx.full_name.clone() };
-            notify::send_kind(&mut tx, ctx.tenant, user, "assignment", "inapp", &format!("{by} assigned {what} to you"), note, Some(entity), Some(id)).await?;
+            notify::send_kind(tx, ctx.tenant, user, "assignment", "inapp", &format!("{by} assigned {what} to you"), note, Some(entity), Some(id)).await?;
         }
-        follow_tx(&mut tx, ctx.tenant, entity, id, user).await?;
-        crate::audit::record(&mut tx, ctx, entity, id, "assign", None, json!({"user": user, "assignment": aid})).await?;
-        announce(&mut tx, ctx.tenant, entity, id, "assigned", ctx.user).await?;
-        tx.commit().await?;
+        follow_tx(tx, ctx.tenant, entity, id, user).await?;
+        crate::audit::record(tx, ctx, entity, id, "assign", None, json!({"user": user, "assignment": aid})).await?;
+        announce(tx, ctx.tenant, entity, id, "assigned", ctx.user).await?;
         Ok(aid)
     }
 
@@ -589,8 +613,13 @@ impl Kernel {
                 limit: Some(PER_ENTITY),
                 ..Default::default()
             };
-            // An entity the caller cannot list after all (a field rule, a broken customization): skipped.
-            let Ok(page) = self.list(ctx, name, &query).await else { continue };
+            // An entity the caller may not list after all: skipped. Any other error is the caller's, never an empty
+            // list (review N1).
+            let page = match self.list(ctx, name, &query).await {
+                Ok(page) => page,
+                Err(Error::Forbidden(_) | Error::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            };
             for row in page.rows {
                 let Some(id) = row.get("id").and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok()) else { continue };
                 let Ok(doc) = self.get(ctx, name, id, false).await else { continue };
@@ -696,6 +725,14 @@ impl Kernel {
 
     /// Replaces a record's tags (needs write access to the entity and the record).
     pub async fn set_tags(&self, ctx: &Ctx, entity: &str, id: Uuid, tags: &[String]) -> Result<Vec<String>> {
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let tags = self.set_tags_tx(ctx, &mut tx, entity, id, tags).await?;
+        tx.commit().await?;
+        Ok(tags)
+    }
+
+    /// [`Kernel::set_tags`] in the caller's transaction: what `ferrum.tags` carries out (AG-8).
+    pub(crate) async fn set_tags_tx(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, tags: &[String]) -> Result<Vec<String>> {
         ctx.require(entity, Action::Write)?;
         self.readable(ctx, entity, id).await?;
         let mut clean: Vec<String> = Vec::new();
@@ -708,13 +745,12 @@ impl Kernel {
         if clean.len() > MAX_TAGS {
             return Err(Error::field("tags", format!("at most {MAX_TAGS} tags per record")));
         }
-        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         sqlx::query("delete from record_tag where tenant_id = $1 and entity = $2 and record_id = $3 and not (tag = any($4))")
             .bind(ctx.tenant)
             .bind(entity)
             .bind(id)
             .bind(&clean)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         sqlx::query(
             "insert into record_tag (tenant_id, entity, record_id, tag, created_by) select $1, $2, $3, t, $5 from unnest($4::text[]) t on conflict do nothing",
@@ -724,12 +760,10 @@ impl Kernel {
         .bind(id)
         .bind(&clean)
         .bind(ctx.user)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        announce(&mut tx, ctx.tenant, entity, id, "tagged", ctx.user).await?;
-        let tags = tags_tx(&mut tx, ctx.tenant, entity, id).await?;
-        tx.commit().await?;
-        Ok(tags)
+        announce(tx, ctx.tenant, entity, id, "tagged", ctx.user).await?;
+        tags_tx(tx, ctx.tenant, entity, id).await
     }
 
     /// Adds and removes tags on a record in the caller's transaction (BD-43): an app tagging what it saves. Asked as
@@ -953,18 +987,41 @@ impl Kernel {
     /// it is attached to); returns the storage key so the caller removes the object.
     pub async fn delete_file(&self, ctx: &Ctx, file: Uuid) -> Result<String> {
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
-        let row: Option<(Option<String>, Option<Uuid>, Option<Uuid>, String)> =
-            sqlx::query_as("select entity, record_id, created_by, storage_key from file_object where tenant_id = $1 and id = $2 for update")
+        let key = self.drop_file_in(ctx, &mut tx, file).await?;
+        tx.commit().await?;
+        Ok(key)
+    }
+
+    /// Removes one attachment of a record the caller may change, in `tx`: its row now, its bytes after the deletion lag
+    /// (released with the caller's commit, never if it rolls back).
+    pub async fn drop_file_tx(&self, ctx: &Ctx, tx: &mut Tx, id: Uuid) -> Result<()> {
+        let key = self.drop_file_in(ctx, tx, id).await?;
+        crate::outbox::release_objects(tx, ctx.tenant, &[key]).await
+    }
+
+    /// [`Kernel::delete_file`]'s checks and delete in `tx`; the storage key of what it deleted.
+    async fn drop_file_in(&self, ctx: &Ctx, tx: &mut Tx, file: Uuid) -> Result<String> {
+        let row: Option<(Option<String>, Option<Uuid>, Option<Uuid>, String, String)> =
+            sqlx::query_as("select entity, record_id, created_by, storage_key, scan_status from file_object where tenant_id = $1 and id = $2 for update")
                 .bind(ctx.tenant)
                 .bind(file)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut **tx)
                 .await?;
-        // A kind of file an app keeps for its own work is its app's to let go (crate::files::FileKind): not found here.
-        let (entity, record, by, key) = row.filter(|r| !r.0.as_deref().is_some_and(crate::files::is_kind)).ok_or_else(|| Error::NotFound("file".into()))?;
+        let (entity, record, by, key, status) = row.ok_or_else(|| Error::NotFound("file".into()))?;
+        if entity.as_deref().is_some_and(crate::files::is_kind) {
+            // A kind of file an app keeps for its own work is its app's to let go (crate::files::FileKind): not found here,
+            // except to an administrator deleting one the malware scanner holds back (S7 review L5).
+            if !(ctx.is_admin && status == "infected") {
+                return Err(Error::NotFound("file".into()));
+            }
+            sqlx::query("delete from file_object where tenant_id = $1 and id = $2").bind(ctx.tenant).bind(file).execute(&mut **tx).await?;
+            crate::audit::record_admin(tx, ctx, "File", file, "delete", None, json!({"infected": true, "kind": entity})).await?;
+            return Ok(key);
+        }
         // An attachment belongs to its record: only someone who can edit the record removes it
         // (an uploader who lost access must not delete evidence). Loose uploads are their uploader's.
         let allowed = match (&entity, record) {
-            (Some(e), Some(r)) => ctx.require(e, Action::Write).is_ok() && self.get(ctx, e, r, false).await.is_ok(),
+            (Some(e), Some(r)) => ctx.require(e, Action::Write).is_ok() && self.get_tx(ctx, tx, e, r, false).await.is_ok(),
             _ => by == Some(ctx.user) || ctx.is_admin,
         };
         if !allowed {
@@ -974,11 +1031,16 @@ impl Kernel {
                 "only its uploader can delete this file".into()
             }));
         }
-        sqlx::query("delete from file_object where tenant_id = $1 and id = $2").bind(ctx.tenant).bind(file).execute(&mut *tx).await?;
         if let (Some(e), Some(r)) = (&entity, record) {
-            crate::audit::record(&mut tx, ctx, e, r, "delete_file", None, json!({"file": file})).await?;
+            let held: bool = sqlx::query_scalar("select ferrum_record_held($1, $2, $3)").bind(ctx.tenant).bind(e).bind(r).fetch_one(&mut **tx).await?;
+            if held {
+                return Err(Error::Conflict("a legal hold covers this record; release it first".into()));
+            }
         }
-        tx.commit().await?;
+        sqlx::query("delete from file_object where tenant_id = $1 and id = $2").bind(ctx.tenant).bind(file).execute(&mut **tx).await?;
+        if let (Some(e), Some(r)) = (&entity, record) {
+            crate::audit::record(tx, ctx, e, r, "delete_file", None, json!({"file": file})).await?;
+        }
         Ok(key)
     }
 }

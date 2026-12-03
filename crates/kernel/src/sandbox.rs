@@ -80,8 +80,11 @@ const NOT_COPIED: &[&str] = &[
     // A companion's client and the sign-ins through it (crate::oidc): a sandbox signs nobody in to a program outside.
     "oauth_companion",
     "oidc_sign_in",
-    // An agent's days are the live workspace's history (A2-A3 F10).
+    // An agent's days are the live workspace's history (A2-A3 F10); its requests and spend too, with what they hold of
+    // people (review L8).
     "agent_day",
+    "agent_request",
+    "agent_spend",
 ];
 
 /// Tables whose rows the outside world calls by their id alone (a provider's callback, a channel's inbound messages,
@@ -150,6 +153,30 @@ tokio::task_local! {
 /// Runs `f` as work of `tenant`: anything it calls outside through the kernel's clients asks whether `tenant` may.
 pub fn in_hand<F: std::future::Future>(tenant: Uuid, f: F) -> tokio::task::futures::TaskLocalFuture<Uuid, F> {
     IN_HAND.scope(tenant, f)
+}
+
+tokio::task_local! {
+    /// A dry run in hand (A4-A5-A10 A5.5, `Kernel::invoke_dry`): its transaction is rolled back, so nothing that would
+    /// outlive it (a call outside, a secret, a stored object) is done.
+    static DRY_RUN: ();
+}
+
+/// Runs `f` as a dry run: every door outside, the vault's writing verbs and the file store refuse.
+pub fn dry_run<F: std::future::Future>(f: F) -> tokio::task::futures::TaskLocalFuture<(), F> {
+    DRY_RUN.scope((), f)
+}
+
+/// Whether the work in hand is a dry run.
+pub fn dry_running() -> bool {
+    DRY_RUN.try_with(|_| ()).is_ok()
+}
+
+/// Refused (409 `dry_run_outside`) inside a dry run: `what` would outlive its rollback.
+pub(crate) fn not_dry(what: &str) -> Result<()> {
+    match dry_running() {
+        true => Err(Error::Refused { code: "dry_run_outside", status: 409, message: format!("a dry run reaches nothing outside: {what}"), pointer: None }),
+        false => Ok(()),
+    }
 }
 
 tokio::task_local! {
@@ -247,8 +274,21 @@ impl Kernel {
     /// (what leaves is queued, and goes after it commits); its queued work only while the stop rule lets it on and its run
     /// allows `external`, asked now (A2-A3 2.4 row 12, 2.7.7 `outward`).
     pub async fn outward(&self, tenant: Uuid) -> Result<()> {
+        not_dry("a call outside the installation")?;
         self.sandbox_outward(tenant).await?;
-        let Some(run) = crate::db::Trace::run() else { return Ok(()) };
+        let Some(run) = crate::db::Trace::run() else {
+            // An agent's request with no run (its reads: a query action, a preview, a calculation) reaches nothing
+            // outside (review M1): what leaves goes through the gate, as a change, and is queued.
+            if crate::db::Trace::agent().is_some() {
+                return Err(Error::Refused {
+                    code: "agent_outside",
+                    status: 403,
+                    message: "an agent's read reaches nothing outside the installation".into(),
+                    pointer: None,
+                });
+            }
+            return Ok(());
+        };
         if !run.queued {
             return Err(Error::Refused {
                 code: "agent_outside",
@@ -300,7 +340,7 @@ impl Kernel {
     /// Sets an event aside, dead, saying why, where administrators look (`dead_events`); a replay is asked again.
     pub(crate) async fn set_event_aside(&self, id: i64, lease: chrono::DateTime<chrono::Utc>, why: &str) -> Result<()> {
         let mut tx = self.db.system_tx().await?;
-        sqlx::query("update outbox set dead = true, last_error = $2 where id = $1 and available_at = $3")
+        sqlx::query("update outbox set dead = true, last_error = $2, available_at = now() where id = $1 and available_at = $3")
             .bind(id)
             .bind(why)
             .bind(lease)

@@ -8,9 +8,9 @@ import { readFileSync } from "node:fs";
 const src = readFileSync(new URL("./runtime.js", import.meta.url), "utf8");
 const block = src.slice(src.indexOf("// ── Pure helpers"), src.indexOf("// ── end of the pure helpers"));
 assert.ok(block.length > 100, "the block is where the markers say");
-const { originStep, stillToSend, movedUrl, titleMarked, addressEntries, afterSignOut, ownOrigin, isStepUp, replayPlan, stepUpGate, proveItsYou, sendProof, stepUpChoices, windowWay, providerProof, finderHint, embedPosts } =
+const { originStep, stillToSend, movedUrl, titleMarked, addressEntries, afterSignOut, ownOrigin, isStepUp, replayPlan, stepUpGate, proveItsYou, sendProof, stepUpChoices, windowWay, providerProof, finderHint, embedPosts, isUiOutdated, outdatedOnce, nativeBridge, deviceCapabilities, pushWay, webauthnUsable, unsentCount, forgetPlan, sessionMessageSteps } =
   new Function(
-    `${block}; return { originStep, stillToSend, movedUrl, titleMarked, addressEntries, afterSignOut, ownOrigin, isStepUp, replayPlan, stepUpGate, proveItsYou, sendProof, stepUpChoices, windowWay, providerProof, finderHint, embedPosts };`,
+    `${block}; return { originStep, stillToSend, movedUrl, titleMarked, addressEntries, afterSignOut, ownOrigin, isStepUp, replayPlan, stepUpGate, proveItsYou, sendProof, stepUpChoices, windowWay, providerProof, finderHint, embedPosts, isUiOutdated, outdatedOnce, nativeBridge, deviceCapabilities, pushWay, webauthnUsable, unsentCount, forgetPlan, sessionMessageSteps };`,
   )();
 
 test("the origin guard keeps a workspace's storage while its host is leaving, and wipes it for the next owner", () => {
@@ -292,4 +292,104 @@ test("posts_height_only_to_named_origins", () => {
   assert.deepEqual(embedPosts(["*", "", null, "javascript:x", "https://a.example/path"], 10), []);
   assert.deepEqual(embedPosts(undefined, 10), []);
   assert.deepEqual(embedPosts(origins, Number.NaN), []);
+});
+
+// ───────────── S13 R1: outdated writes, sign-out forgetting, the native bridge ─────────────
+
+test("a_409_ui_outdated_shows_the_reload_notice_once", () => {
+  const json = "application/json";
+  assert.equal(isUiOutdated(409, json, { error: "ui_outdated", code: "ui_outdated", app: "crm" }), true);
+  assert.equal(isUiOutdated(409, json, { error: "conflict" }), false, "another conflict is the page's");
+  assert.equal(isUiOutdated(403, json, { code: "ui_outdated" }), false);
+  assert.equal(isUiOutdated(409, "text/html", { code: "ui_outdated" }), false);
+  const state = { shown: false };
+  assert.equal(outdatedOnce(state), true, "the first refusal asks for the version");
+  assert.equal(outdatedOnce(state), false, "the next ones do not");
+});
+
+test("sign_out_asks_when_work_is_not_sent", () => {
+  const ws = "w1";
+  const me = "p1";
+  const none = { outboxSteps: 0, local: [], databases: [], pos: [] };
+  assert.equal(unsentCount(none, ws, me, "ann@x.test"), 0, "nothing to ask about");
+  const held = {
+    outboxSteps: 2,
+    local: [
+      [`ferrum.offline.${ws}.fieldservice.person-${me}.pending`, JSON.stringify([{ a: 1 }, { a: 2 }])],
+      [`ferrum.offline.${ws}.fieldservice.person-other.pending`, JSON.stringify([{ a: 1 }])],
+      [`ferrum.offline.w2.fieldservice.person-${me}.pending`, JSON.stringify([{ a: 1 }])],
+      [`ferrum.offline.${ws}.reads.cache`, JSON.stringify([1, 2, 3])],
+      [`ferrum.offline.${ws}.notes.person-${me}.draft`, "not json"],
+    ],
+    databases: [`ferrum.offline.${ws}.outbox.person-${me}.steps`, `ferrum.offline.${ws}.docs.person-${me}.d1`, `ferrum.offline.${ws}.docs.person-other.d1`],
+    pos: [{ by: "ann@x.test" }, { by: "bob@x.test" }],
+  };
+  // 2 outbox steps + 2 pending items + 1 document database + 1 till ticket; the outbox's own database counted by its steps.
+  assert.equal(unsentCount(held, ws, me, "ann@x.test"), 6);
+});
+
+test("sign_out_forgets_cached_reads_and_page_caches_but_not_pending", () => {
+  const ws = "w1";
+  const plan = forgetPlan(
+    ws,
+    [`ferrum.offline.${ws}.reads.contacts`, `ferrum.offline.${ws}.lease`, `ferrum.offline.${ws}.fs.person-p1.pending`, "ferrum.theme", `ferrum.offline.w2.reads.x`],
+    [`ferrum.offline.${ws}.reads`, `ferrum.offline.${ws}.outbox.person-p1.steps`, "other-db"],
+    ["ferrum:field-service:page", "ferrum:field-service:files", `ferrum.offline.${ws}.cached`, "ferrum:Bad Name:page"],
+  );
+  assert.deepEqual(plan.local, [`ferrum.offline.${ws}.reads.contacts`, `ferrum.offline.${ws}.lease`], "cached reads and the lease; never pending work");
+  assert.deepEqual(plan.databases, [`ferrum.offline.${ws}.reads`]);
+  assert.deepEqual(plan.caches, ["ferrum:field-service:page", `ferrum.offline.${ws}.cached`], "kept pages and cached reads; release files stay");
+});
+
+test("signed_out_in_another_tab_forgets_too", () => {
+  assert.deepEqual(sessionMessageSteps({ type: "signed-out" }, "workspace"), ["forget", "login"]);
+  assert.deepEqual(sessionMessageSteps({ type: "signed-out" }, "public"), [], "a public page has nobody to sign out");
+  assert.deepEqual(sessionMessageSteps({ type: "other" }, "workspace"), []);
+  assert.deepEqual(sessionMessageSteps(null, "workspace"), []);
+});
+
+test("device_scan_supported_only_with_native_or_barcode_detector", () => {
+  const native = { bridge: 1, features: ["scan", "push"], call: async () => ({}) };
+  assert.ok(deviceCapabilities(native, {}).includes("device.scan"), "the shell's scanner");
+  assert.ok(deviceCapabilities(null, { BarcodeDetector: class {} }).includes("device.scan"), "Chrome on Android");
+  assert.ok(!deviceCapabilities(null, { navigator: {} }).includes("device.scan"), "iOS Safari, desktop Firefox: typed entry");
+  assert.ok(!deviceCapabilities({ bridge: 1, features: ["push"], call() {} }, {}).includes("device.scan"), "a shell without the scanner");
+  assert.ok(deviceCapabilities(null, { navigator: { share() {} } }).includes("device.share"));
+});
+
+test("push_on_uses_the_bridge_when_native", () => {
+  const native = { bridge: 1, features: ["push"], call: async () => ({}) };
+  assert.equal(pushWay(native, false, "BPk"), "native", "through the bridge, even with no browser push");
+  assert.equal(pushWay(native, true, null), "browser", "no server key: the bridge cannot subscribe");
+  assert.equal(pushWay(null, true, "BPk"), "browser");
+  assert.equal(pushWay(null, false, "BPk"), null);
+});
+
+test("native_hides_the_passkey_step_up_way", () => {
+  const win = { PublicKeyCredential: class {}, isSecureContext: true };
+  const ways = [{ way: "passkey" }, { way: "password" }];
+  const native = { bridge: 1, features: [], call() {} };
+  const inShell = stepUpChoices(ways, webauthnUsable(native, win)).map((w) => w.way);
+  assert.ok(!inShell.includes("passkey") && inShell.includes("password"), `${inShell}`);
+  const inBrowser = stepUpChoices(ways, webauthnUsable(null, win)).map((w) => w.way);
+  assert.ok(inBrowser.includes("passkey"), `${inBrowser}`);
+});
+
+test("the_bridge_is_ignored_in_a_frame", () => {
+  const bridge = { bridge: 1, features: ["push"], call: async () => ({}) };
+  const top = { ferrumNative: bridge };
+  top.top = top;
+  assert.equal(nativeBridge(top), bridge, "the page itself");
+  const framed = { ferrumNative: bridge, top };
+  assert.equal(nativeBridge(framed), null, "a framed page never reaches it");
+  const other = { ferrumNative: { bridge: 2, call() {} } };
+  other.top = other;
+  assert.equal(nativeBridge(other), null, "another bridge version");
+  const crossOrigin = { ferrumNative: bridge };
+  Object.defineProperty(crossOrigin, "top", {
+    get() {
+      throw new Error("blocked");
+    },
+  });
+  assert.equal(nativeBridge(crossOrigin), null);
 });

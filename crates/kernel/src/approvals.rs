@@ -84,6 +84,9 @@ struct Request {
     secret_params: Vec<String>,
     /// The zone it was asked for in, when that zone narrows staff (crate::zones, level 2): it completes there.
     zone: Option<String>,
+    /// The agent whose call asked it, and that call's run as it was (A2-A3 2.7.7): it completes as that agent.
+    agent_id: Option<Uuid>,
+    agent_run: Option<String>,
     /// The audience its requester asked with (`customer`; none: staff), by the column's default (crate::api): a customer
     /// self's request completes as the customer self, marked as their request was.
     #[sqlx(default)]
@@ -101,7 +104,7 @@ async fn in_zone(tx: &mut Tx, zone: Option<&str>) -> Result<Option<String>> {
 }
 
 const COLUMNS: &str = "id, entity, record_id, action, from_state, requester, params, policy, steps, status, created_at, document, failure, on_action, secret_params, zone, \
-     requester_audience, requester_key";
+     agent_id, agent_run, requester_audience, requester_key";
 
 impl Request {
     fn parts(&self) -> Result<(ApprovalPolicy, Vec<Step>)> {
@@ -165,7 +168,14 @@ fn satisfied(step: &Step, of: &[&Decision], requester: Uuid, allow_requester: bo
 /// `params` of action `def` as a request keeps them: each secret parameter given shown as `[redacted]`, and its value
 /// kept apart in the vault, which only completing the request opens; the names of those kept. Refused with the vault
 /// closed: it is never kept in the clear.
-async fn seal_secrets(k: &Kernel, tx: &mut Tx, tenant: Uuid, request: Uuid, def: &ferrum_meta::ActionDef, params: &Value) -> Result<(Value, Vec<String>)> {
+pub(crate) async fn seal_secrets(
+    k: &Kernel,
+    tx: &mut Tx,
+    tenant: Uuid,
+    request: Uuid,
+    def: &ferrum_meta::ActionDef,
+    params: &Value,
+) -> Result<(Value, Vec<String>)> {
     let mut kept = Vec::new();
     for p in def.params.iter().filter(|p| p.secret) {
         let Some(v) = params.get(&p.name).filter(|v| !v.is_null()) else { continue };
@@ -292,7 +302,7 @@ async fn excluded(tx: &mut Tx, ctx: &Ctx, on: &On<'_>, i: usize, decided: &[Deci
 }
 
 /// The people `user` stands in for today, while they are away (person_away, FEO-034).
-async fn standing_for(tx: &mut Tx, ctx: &Ctx) -> Result<Vec<Uuid>> {
+pub(crate) async fn standing_for(tx: &mut Tx, ctx: &Ctx) -> Result<Vec<Uuid>> {
     // ponytail: the server's day, as process tasks take it; a stand-in may start or end a few hours off.
     Ok(sqlx::query_scalar("select user_id from person_away where tenant_id = $1 and substitute = $2 and current_date between starts_on and ends_on")
         .bind(ctx.tenant)
@@ -327,7 +337,7 @@ async fn awaiting(tx: &mut Tx, ctx: &Ctx, entity: &str, id: Uuid) -> Result<Opti
 /// Tells `users`, and whoever stands in for those of them away today, in the way each chose for approvals; with the
 /// policy's `message`, by that template instead (`notice` says which notice this is).
 #[allow(clippy::too_many_arguments)]
-async fn tell(
+pub(crate) async fn tell(
     k: &Kernel,
     tx: &mut Tx,
     ctx: &Ctx,
@@ -566,6 +576,7 @@ impl Kernel {
     }
 
     async fn decide_tx(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, approve: bool, comment: Option<&str>) -> Result<Value> {
+        ctx.decides_as_person("deciding an approval")?;
         let ent = self.entity(ctx, entity)?;
         let held = crate::settings::with(self, ctx, tx, ctx.schema.settings_read(&ent)).await?;
         let ctx: &Ctx = &held;
@@ -747,6 +758,36 @@ impl Kernel {
             }
             (None, _) => self.system_in(ctx.tenant, req.zone.as_deref()).await.map(|s| crate::actions::system(&s)),
         };
+        // Asked by an agent's call: it completes as that agent, in a run restored by the stop rule (A2-A3 2.7.7: "BD-19
+        // completion"), the run's own allowance and money counting holding; a paused, revoked or narrowed agent's fails.
+        let mut run: Option<std::sync::Arc<crate::agent::AgentRun>> = None;
+        let who = match (who, req.agent_id, req.agent_run.as_deref()) {
+            (Ok(person), Some(agent), Some(frozen)) => {
+                match crate::agent::stop_rule(tx, ctx.tenant, agent, frozen, &[ferrum_meta::agents::Class::Transactional].into()).await? {
+                    crate::agent::Stop::Go(r) => match self.agent_work_ctx(&person, agent).await {
+                        Ok(as_it) => {
+                            let a = as_it.agent.clone().ok_or_else(|| Error::internal("an agent's context without its agent"))?;
+                            let _ = r.money.set(crate::agent::RunMoney { tenant: ctx.tenant, day: ctx.today(), ceilings: a.limits.money.clone() });
+                            sqlx::query(
+                                "select set_config('ferrum.agent', $1, true), set_config('ferrum.agent_run', $2, true), set_config('ferrum.agent_tx', 'queued', true)",
+                            )
+                            .bind(agent.to_string())
+                            .bind(r.setting())
+                            .execute(&mut **tx)
+                            .await?;
+                            run = Some(r);
+                            Ok(Ctx { made: crate::ctx::Made::Approval, ..as_it })
+                        }
+                        Err(e) => Err(e),
+                    },
+                    // Waiting (paused, agents off, its approver gone): nothing is decided, the approval stays pending and
+                    // its approver decides again later; unavailable passes on and rolls the decision back (review L10).
+                    crate::agent::Stop::Wait(why) => Err(Error::Unavailable(format!("{why}: nothing was decided; decide again once it is resumed"))),
+                    crate::agent::Stop::End(why) => Err(Error::Forbidden(why)),
+                }
+            }
+            (who, _, _) => who,
+        };
         sqlx::query("savepoint approval_completes").execute(&mut **tx).await?;
         // Marked as the requester's request was (crate::api): what a customer self's approved work reaches stays theirs.
         // Through the door: with its key's narrowing as it stands now (review M2); a key revoked meanwhile fails it.
@@ -754,7 +795,7 @@ impl Kernel {
             Ok((mark, _)) => (who, mark),
             Err(e) => (Err(e), None),
         };
-        let done = crate::api::as_call(mark, async {
+        let completes = async {
             match who {
                 Ok(mut who) => {
                     who.depth = ctx.depth;
@@ -778,8 +819,19 @@ impl Kernel {
                 }
                 Err(e) => Err(e),
             }
+        };
+        let done = crate::api::as_call(mark, async {
+            match run.clone() {
+                Some(r) => crate::db::Trace::in_run(r).scope(completes).await,
+                None => completes.await,
+            }
         })
         .await;
+        if run.is_some() {
+            sqlx::query("select set_config('ferrum.agent', '', true), set_config('ferrum.agent_run', '', true), set_config('ferrum.agent_tx', '', true)")
+                .execute(&mut **tx)
+                .await?;
+        }
         let why = match done {
             Ok(_) => {
                 sqlx::query("release savepoint approval_completes").execute(&mut **tx).await?;
@@ -832,6 +884,24 @@ impl Kernel {
         let req = pending(&mut tx, ctx.tenant, entity, id).await?.ok_or_else(|| Error::NotFound("an approval awaiting a decision on this record".into()))?;
         if req.requester != Some(ctx.user) && !ctx.is_admin {
             return Err(Error::Forbidden("whoever asked for it recalls it".into()));
+        }
+        // An agent recalls only what it asked (the request carries it); nothing else of a person's decisions.
+        if crate::db::Trace::agent().is_some() || ctx.agent.is_some() {
+            let asked: Option<Uuid> = sqlx::query_scalar("select agent_id from approval_request where tenant_id = $1 and id = $2")
+                .bind(ctx.tenant)
+                .bind(req.id)
+                .fetch_one(&mut *tx)
+                .await?;
+            if asked.is_none() || asked != crate::db::Trace::agent().or(ctx.agent.as_ref().map(|a| a.id)) {
+                return Err(Error::Refused {
+                    code: "at_screen",
+                    status: 403,
+                    message: "recalling an approval is done by a person at a screen".into(),
+                    pointer: None,
+                });
+            }
+        } else {
+            ctx.decides_as_person("recalling an approval")?;
         }
         let (_, steps) = req.parts()?;
         save_steps(&mut tx, ctx.tenant, req.id, &steps, "recalled").await?;

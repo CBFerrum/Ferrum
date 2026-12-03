@@ -91,6 +91,13 @@ the key still answers which record it was, as it may be seen now. What a receipt
 with the workspace's key for receipts, at the gate and at the records door alike, so a receipt kept for months cannot
 be used to try values (TP-S2).
 
+**A read that asks an outside engine (N3).** An action declared `outside: true` (only with `read_only`) is a query in
+two steps: the app's `action`/`collection` hook reads what it needs from the database and returns it; the kernel then
+calls the hook's `answer_outside(k, ctx, name, prepared)`, whose `Some` result is the operation's. Through
+`Kernel::invoke` (HTTP, MCP, an agent) that second step runs after the gate's read-only transaction has ended, so no
+database connection is held while the engine answers. Inside a caller's transaction (`invoke_tx`, `call_tx`, a
+Studio tile) it runs in place, and the app keeps its own per-workspace bound. No hook answering: `not_found`.
+
 ## Refusals
 
 | Code | When | HTTP |
@@ -109,10 +116,18 @@ durable processes; `crates/logic/src/refusal.rs` lists them all.
 | Who | How |
 |---|---|
 | The builder, an API client | `GET /api/app/studio/catalog?q=&entity=&effect=`, `GET /api/app/studio/catalog/{id}`, `POST /api/app/studio/catalog/{id}/invoke` with `{input, effect_key?, version?}` or an `Idempotency-Key` header |
-| An agent | The MCP tools `list_capabilities` and `invoke_capability` |
+| An agent | The MCP tools `list_capabilities` (each with `for_you`: runs, a person decides, or refused) and `invoke_capability`, or the record tools; every call through the agents' gate ([operations](../operations.md), *AI agents*) |
 | Ferrum's own code | `Kernel::catalog`, `Kernel::capability`, `Kernel::invoke`, `Kernel::invoke_tx`, `Kernel::events` |
 
 All three describe a capability the same way, digest for digest (`crates/studio/tests/catalog_it.rs`).
+
+**An agent's call.** A capability that changes something is, for an agent, of one or more classes (`transactional`,
+`external`, `money`, `destructive`, `decides`, `unclassified`), read from its operation's `agent` declaration and from
+what reacts to its events; the workspace's table decides whether it runs at once, waits for a person (its receipt
+says `request: {status: "pending"}`; the same key later answers it decided), or is refused. Its key is kept in the
+agents' own namespace (`~agent:<agent>:<key>`), which no one else may use (422 `schema_invalid`). A dry run and a batch
+of an agent run only what would run at once. Guide [06](../guides/06-events-jobs-and-logic.md), *What an app declares
+for agents*, says how a package declares its operations.
 
 ## Not yet
 

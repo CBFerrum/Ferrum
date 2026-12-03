@@ -80,6 +80,13 @@ pub trait DocHook: Send + Sync {
     async fn collection(&self, hc: &mut HookCtx<'_>, name: &str, params: &Value) -> Result<Option<Value>> {
         Ok(None)
     }
+    /// For an action declared `outside: true` (N3): called after the gate's read-only transaction has ended, with what
+    /// `action`/`collection` answered (`prepared`: everything read from the database). No connection is held. Return
+    /// `Some` with the operation's result when handled. Inside a caller's transaction (`invoke_tx`, `call_tx`, a tile) it
+    /// is called in place.
+    async fn answer_outside(&self, k: &Kernel, ctx: &Ctx, name: &str, prepared: &Value) -> Result<Option<Value>> {
+        Ok(None)
+    }
     /// After any hook handled action `name`, in the same transaction, with the document as the
     /// action left it: lets an app extend a platform action (re-costing a BOM's operations when
     /// "Update Cost" re-costs its materials) and add to its `result`.
@@ -180,6 +187,19 @@ pub trait EventSink: Send + Sync {
         path.rsplit("::").next().unwrap_or(path)
     }
     async fn on_event(&self, kernel: &Kernel, event: &crate::outbox::Event) -> Result<()>;
+    /// What it does with an event of `topic` in `tenant`, as far as an agent is concerned (A2-A3 §2.3, §2.4 row 8): asked
+    /// before an agent's call runs and again when the event is handled for it. Undeclared (`None`): for a topic of its own
+    /// app's entity it may reach outside and do anything; for any other topic, nothing (C:T7).
+    async fn agent_classes(&self, _kernel: &Kernel, _tenant: Uuid, _topic: &str) -> Option<SinkUse> {
+        None
+    }
+}
+
+/// A sink's answer for a topic ([`EventSink::agent_classes`]): it does nothing with it, or what these classes say.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SinkUse {
+    Nothing,
+    Classes(Vec<ferrum_meta::agents::Class>),
 }
 
 /// An HTTP request to a package's own endpoints: `/api/app/{package}/{path}` for signed-in users
@@ -597,12 +617,17 @@ impl HookRegistry {
         self
     }
 
-    /// The app that owns `package`, when one claimed it ([`HookRegistry::own`]).
     /// Every package an app owns.
     pub fn owned_packages(&self) -> std::collections::BTreeSet<String> {
         self.package_owners.keys().cloned().collect()
     }
 
+    /// The job kinds handlers are registered for (what readiness asks of each, AG-10).
+    pub fn job_kinds(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.job_handlers.keys().copied()
+    }
+
+    /// The app that owns `package`, when one claimed it ([`HookRegistry::own`]).
     pub fn package_owner(&self, package: &str) -> Option<&str> {
         self.package_owners.get(package).map(String::as_str)
     }
@@ -713,6 +738,30 @@ impl HookRegistry {
             .iter()
             .filter(move |(_, packages, _)| packages.as_ref().is_none_or(|ps| ps.iter().any(|p| installed.contains(p))))
             .map(|(name, _, sink)| (name.as_str(), sink))
+    }
+
+    /// What the sinks of a workspace with the `installed` packages answer for `topic` (A2-A3 §2.3): each declared answer;
+    /// an undeclared sink's, external and unclassified when `owner` (the app owning the topic's entity's package,
+    /// [`HookRegistry::package_owner`]) is the sink's own app, else nothing.
+    pub(crate) async fn sinks_classes(
+        &self,
+        k: &Kernel,
+        tenant: Uuid,
+        installed: &[String],
+        topic: &str,
+        owner: Option<&str>,
+    ) -> std::collections::BTreeSet<ferrum_meta::agents::Class> {
+        use ferrum_meta::agents::Class;
+        let mut out = std::collections::BTreeSet::new();
+        for (name, sink) in self.event_sinks(installed) {
+            match sink.agent_classes(k, tenant, topic).await {
+                Some(SinkUse::Nothing) => {}
+                Some(SinkUse::Classes(c)) => out.extend(c),
+                None if owner.is_some_and(|app| name.split('.').next() == Some(app)) => out.extend([Class::External, Class::Unclassified]),
+                None => {}
+            }
+        }
+        out
     }
 
     /// Adds a kind of background work (crate::jobs). Kinds are `{app}.{what}`.

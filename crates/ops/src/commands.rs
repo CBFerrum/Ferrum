@@ -570,6 +570,7 @@ pub async fn apply(tx: &mut Tx, tenant: Uuid, r: &Report, epoch: i64, gateway: U
 
 /// A person approves what was proposed. Nobody approves their own proposal.
 pub async fn approve(tx: &mut Tx, ctx: &Ctx, id: Uuid) -> Result<State> {
+    ctx.decides_as_person("approving a device command")?;
     let row = load(tx, ctx.tenant, id).await?;
     if row.state()? != State::Proposed {
         return Err(Error::invalid(format!("this command is {}", row.state)));
@@ -590,6 +591,7 @@ pub async fn approve(tx: &mut Tx, ctx: &Ctx, id: Uuid) -> Result<State> {
 }
 
 pub async fn refuse(tx: &mut Tx, ctx: &Ctx, id: Uuid, reason: &str) -> Result<()> {
+    ctx.decides_as_person("refusing a device command")?;
     let row = load(tx, ctx.tenant, id).await?;
     if row.state()? != State::Proposed {
         return Err(Error::invalid(format!("this command is {}", row.state)));

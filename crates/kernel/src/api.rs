@@ -721,8 +721,7 @@ const PORTAL_UNDECLARED: &str = include_str!("../data/portal_undeclared.txt");
 
 /// Whether `ctx` (an outside person at a portal screen) keeps today's behaviour for `what` on `entity`; counted.
 pub(crate) fn portal_undeclared(ctx: &Ctx, entity: &str, what: &str) -> bool {
-    let listed =
-        ctx.made == crate::ctx::Made::Screen && PORTAL_UNDECLARED.lines().any(|l| l.split_once(' ').is_some_and(|(e, w)| e == entity && w.trim() == what));
+    let listed = ctx.at_screen() && PORTAL_UNDECLARED.lines().any(|l| l.split_once(' ').is_some_and(|(e, w)| e == entity && w.trim() == what));
     if listed {
         UNDECLARED_USES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }

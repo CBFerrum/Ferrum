@@ -1,4 +1,4 @@
--- S4-P5: challenges of the public guard already spent (crate::guard, BD-94): a challenge passes once. A cluster table
+-- S4-P5: challenges of the public guard already spent (crate::guard, BD-96): a challenge passes once. A cluster table
 -- (no workspace column, like rate_window): the digest is of a token whose signature covers the workspace, and it holds
 -- nothing personal. Swept with the rate windows.
 create table guard_spent (

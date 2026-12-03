@@ -404,7 +404,8 @@ async fn upload(Auth(ctx): Auth, State(app): State<AppContext>, mut mp: Multipar
 
 const PUBLIC_TYPES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif", "image/avif", "application/pdf"];
 
-/// A public file, without signing in. Content never changes for an id, so it caches forever.
+/// A public file, without signing in. Cached for minutes: one the malware scanner holds back later must leave caches
+/// soon (S7 review L2).
 async fn download_public(State(app): State<AppContext>, Path(id): Path<Uuid>, headers: HeaderMap) -> ApiResult<Response> {
     let st = app_state(&app)?;
     let mut tx = st.kernel.db.system_tx().await?;
@@ -421,7 +422,7 @@ async fn download_public(State(app): State<AppContext>, Path(id): Path<Uuid>, he
     let mut resp = streamed(&st, &key, &headers).await?;
     let h = resp.headers_mut();
     file_headers(h, &ctype, &name, true);
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=31536000, immutable"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=300"));
     h.insert("content-security-policy", HeaderValue::from_static(FILE_SANDBOX));
     Ok(resp)
 }

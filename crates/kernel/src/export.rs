@@ -658,6 +658,24 @@ impl Kernel {
     /// one a filter matches when it starts. It runs as the caller, with the rights they have then;
     /// what cannot be done to a record is listed in the job's result.
     pub async fn bulk_job(&self, ctx: &Ctx, entity: &str, ids: Option<Vec<Uuid>>, filters: Option<Value>, op: &BulkOp) -> Result<Uuid> {
+        self.bulk_job_keyed(ctx, entity, ids, filters, op, None).await
+    }
+
+    /// [`Kernel::bulk_job`] under `key` (MCP's `bulk_records`, A5.7): the same key while its job is on its way answers that
+    /// job, never a second one.
+    pub async fn bulk_job_keyed(
+        &self,
+        ctx: &Ctx,
+        entity: &str,
+        ids: Option<Vec<Uuid>>,
+        filters: Option<Value>,
+        op: &BulkOp,
+        key: Option<&str>,
+    ) -> Result<Uuid> {
+        // An agent changes records one call at a time, each through the gate (A2-A3 8): by every door that queues one.
+        if ctx.agent.is_some() || crate::db::Trace::agent().is_some() {
+            return Err(Error::Forbidden("bulk changes are not for agents: change records one at a time".into()));
+        }
         if ids.is_some() == filters.is_some() {
             return Err(Error::invalid("send either ids or filters"));
         }
@@ -669,6 +687,7 @@ impl Kernel {
         self.list(ctx, entity, &ListQuery { filters: parsed, fields: Some(vec!["id".into()]), limit: Some(1), ..Default::default() }).await?;
         let mut job = NewJob::new(BULK_KIND, json!({"entity": entity, "ids": ids, "filters": filters, "op": op}));
         job.priority = PRIORITY_BULK;
+        job.dedupe_key = key.map(|k| format!("bulk:{k}"));
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         let id = enqueue(&mut tx, ctx.tenant, Some(ctx.user), job).await?;
         tx.commit().await?;

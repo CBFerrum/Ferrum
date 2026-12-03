@@ -220,6 +220,27 @@ impl Kernel {
         Ok(page)
     }
 
+    /// Which of `ids` of `entity` `ctx` may read now, by the reader's own rules (row scopes, zones, owners): a check that
+    /// returns no rows to the caller, so an agent's records per call and rows a minute do not cut it (review N1). An error
+    /// is the caller's to handle: never "none readable".
+    pub(crate) async fn readable_ids(&self, ctx: &Ctx, entity: &str, ids: &[Uuid]) -> Result<std::collections::HashSet<Uuid>> {
+        let reader = Ctx { agent: None, ..ctx.clone() };
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let mut found = std::collections::HashSet::new();
+        for chunk in ids.chunks(query::MAX_LIMIT as usize) {
+            let q = ListQuery {
+                filters: vec![query::Filter { field: "id".into(), op: query::Op::In, value: json!(chunk) }],
+                fields: Some(vec!["id".into()]),
+                limit: Some(chunk.len() as u32),
+                ..Default::default()
+            };
+            let page = self.list_tx(&reader, &mut tx, entity, &q, Action::Read).await?;
+            found.extend(page.rows.iter().filter_map(|r| r.get("id").and_then(Value::as_str)?.parse::<Uuid>().ok()));
+        }
+        tx.commit().await?;
+        Ok(found)
+    }
+
     /// The one path a caller's list takes, whoever asks (a list route, the `.list` capability, a plugin's query, an export):
     /// the records `action`'s rules reach (`Action::Read`, or `Action::Export` for what leaves the workspace), filtered and
     /// sorted only by fields the caller may read (a filter or sort on another would reveal its values), a filter through a
@@ -230,6 +251,8 @@ impl Kernel {
         guard_kind(&ent)?;
         let scope = row_scope(ctx, &ent, action)?;
         let limit = q.limit.unwrap_or(20).clamp(1, MAX_LIMIT) as i64;
+        // An agent reads at most its records per call, by every path that lists (review M6).
+        let limit = ctx.agent.as_ref().map_or(limit, |a| limit.min(i64::from(a.limits.records_per_call.max(1))));
         let offset = q.offset.unwrap_or(0);
         if offset > MAX_OFFSET {
             return Err(Error::invalid(format!("offset is limited to {MAX_OFFSET}; use cursor pagination")));
@@ -247,6 +270,7 @@ impl Kernel {
             (sort_field, desc) = ("created_at".to_string(), true);
         }
         let keyset_ok = matches!(sort_field.as_str(), "created_at" | "updated_at");
+        let counted = child_counts_asked(ctx, &ent, &q.with_child_counts)?;
         if let Some(fields) = &q.fields {
             for f in fields {
                 if !SYSTEM_KEYS.contains(&f.as_str()) && ent.field(f).is_none() {
@@ -294,6 +318,31 @@ impl Kernel {
         if q.with_titles {
             self.add_titles(ctx, tx, &ent, &mut docs).await?;
         }
+        if !counted.is_empty() {
+            let ids: Vec<Uuid> = docs.iter().filter_map(|d| d.get("id")?.as_str()?.parse().ok()).collect();
+            let mut counts: HashMap<Uuid, Map<String, Value>> = HashMap::new();
+            for (field, child) in &counted {
+                let rows: Vec<(Uuid, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+                    "select c.parent_id, count(*) from {} c where c.tenant_id = $1 and c.parent_id = any($2){} group by c.parent_id",
+                    child.table,
+                    child.predicate("c")
+                )))
+                .bind(ctx.tenant)
+                .bind(&ids)
+                .fetch_all(&mut **tx)
+                .await?;
+                for id in &ids {
+                    let n = rows.iter().find(|r| r.0 == *id).map_or(0, |r| r.1);
+                    counts.entry(*id).or_default().insert(field.clone(), json!(n));
+                }
+            }
+            for d in docs.iter_mut() {
+                let id = d.get("id").and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok());
+                if let Some(c) = id.and_then(|id| counts.remove(&id)) {
+                    d.insert("_counts".into(), Value::Object(c));
+                }
+            }
+        }
         let read = crate::controls::Read::Many {
             how: if q.search.is_some() { "search" } else { "list" },
             filters: &q.filters,
@@ -307,7 +356,15 @@ impl Kernel {
         }
         if let Some(fields) = &q.fields {
             for d in docs.iter_mut() {
-                d.retain(|k, _| k == "id" || k == "_titles" || fields.iter().any(|f| f == k));
+                d.retain(|k, _| k == "id" || k == "_titles" || k == "_counts" || fields.iter().any(|f| f == k));
+            }
+        }
+        // And at most its rows a minute, across replicas, on every path that lists for an agent (review M6).
+        if let Some(a) = &ctx.agent {
+            let key = format!("agent-rows|{}|{}", ctx.tenant, a.id);
+            let rows = self.db.count_hits(&key, std::time::Duration::from_secs(60), docs.len() as i32).await?;
+            if rows > i64::from(a.limits.rows_per_minute) {
+                return Err(Error::TooManyRequests("this agent read more rows this minute than its limit allows".into()));
             }
         }
         Ok(Page { rows: docs, next_cursor, total })
@@ -731,6 +788,20 @@ impl Kernel {
                 .execute(&mut **tx)
                 .await?;
         }
+        // Its files go with it: the rows now, the bytes after the deletion lag once this commits. Files of a kind its app
+        // keeps for its own work (`<app>.<name>`), tied to the record, too. (A held record never reaches here.)
+        let kinds = self.hooks.package_owner(&ent.package).map(|app| format!("{app}."));
+        let keys: Vec<String> = sqlx::query_scalar(
+            "delete from file_object where tenant_id = $1 and record_id = $3 and (entity = $2 or ($4::text is not null and left(entity, length($4)) = $4)) \
+             returning storage_key",
+        )
+        .bind(ctx.tenant)
+        .bind(&ent.def.name)
+        .bind(id)
+        .bind(kinds)
+        .fetch_all(&mut **tx)
+        .await?;
+        crate::outbox::release_objects(tx, ctx.tenant, &keys).await?;
         self.emit(ctx, tx, &ent, id, "deleted", "delete", None, Some(&old), None).await
     }
 
@@ -854,6 +925,18 @@ impl Kernel {
         expected_version: Option<i64>,
         workflow_state: Option<String>,
     ) -> Result<Doc> {
+        // Inside an agent's run its money moves in this operation's frame (A2-A3 2.4 row 6).
+        let money = self.entity(ctx, entity).is_ok_and(|e| ferrum_meta::agents::money_on(&e.def, "submit"));
+        let frame = crate::agent::frame(tx, &format!("{entity} submit"), &Default::default(), money, Some(id)).await?;
+        let out = self.submit_body(ctx, tx, entity, id, expected_version, workflow_state).await;
+        let (own, links) = match (money, &out) {
+            (true, Ok(_)) => self.own_amount(ctx, tx, entity, id, None, &Value::Null).await?,
+            _ => (None, Vec::new()),
+        };
+        frame.close(tx, out, own, links).await
+    }
+
+    async fn submit_body(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, expected_version: Option<i64>, workflow_state: Option<String>) -> Result<Doc> {
         let ent = self.entity(ctx, entity)?;
         // The settings its expressions read, once for this save (BD-17).
         let held = crate::settings::with(self, ctx, tx, ctx.schema.settings_read(&ent)).await?;
@@ -942,6 +1025,18 @@ impl Kernel {
         expected_version: Option<i64>,
         workflow_state: Option<String>,
     ) -> Result<Doc> {
+        // Inside an agent's run its money moves in this operation's frame (A2-A3 2.4 row 6).
+        let money = self.entity(ctx, entity).is_ok_and(|e| ferrum_meta::agents::money_on(&e.def, "cancel"));
+        let frame = crate::agent::frame(tx, &format!("{entity} cancel"), &Default::default(), money, Some(id)).await?;
+        let out = self.cancel_body(ctx, tx, entity, id, expected_version, workflow_state).await;
+        let (own, links) = match (money, &out) {
+            (true, Ok(_)) => self.own_amount(ctx, tx, entity, id, None, &Value::Null).await?,
+            _ => (None, Vec::new()),
+        };
+        frame.close(tx, out, own, links).await
+    }
+
+    async fn cancel_body(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, expected_version: Option<i64>, workflow_state: Option<String>) -> Result<Doc> {
         let ent = self.entity(ctx, entity)?;
         // The settings its expressions read, once for this save (BD-17).
         let held = crate::settings::with(self, ctx, tx, ctx.schema.settings_read(&ent)).await?;
@@ -992,17 +1087,22 @@ impl Kernel {
     pub async fn amend(&self, ctx: &Ctx, entity: &str, id: Uuid) -> Result<Doc> {
         with_retry(|| async {
             let mut tx = self.db.tenant_tx(ctx.tenant).await?;
-            let ent = self.entity(ctx, entity)?;
-            let src = self.get_tx(ctx, &mut tx, entity, id, true).await?;
-            if docstatus_of(&src) != 2 {
-                return Err(Error::invalid("only cancelled documents can be amended"));
-            }
-            let input = copy_for_new(&ent, &ctx.schema, &src);
-            let doc = self.insert_inner(ctx, &mut tx, entity, input, Some(id)).await?;
+            let doc = self.amend_tx(ctx, &mut tx, entity, id).await?;
             tx.commit().await?;
             Ok(doc)
         })
         .await
+    }
+
+    /// [`Kernel::amend`] in the caller's transaction: what `{pkg}.{entity}.amend` carries out (AG-8).
+    pub async fn amend_tx(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid) -> Result<Doc> {
+        let ent = self.entity(ctx, entity)?;
+        let src = self.get_tx(ctx, tx, entity, id, true).await?;
+        if docstatus_of(&src) != 2 {
+            return Err(Error::invalid("only cancelled documents can be amended"));
+        }
+        let input = copy_for_new(&ent, &ctx.schema, &src);
+        self.insert_inner(ctx, tx, entity, input, Some(id)).await
     }
 
     /// Runs a custom action declared in metadata: implemented by a hook, or set up by configuration (actions.rs).
@@ -1052,6 +1152,67 @@ impl Kernel {
     /// satisfied, approvals.rs, so it runs now rather than asking again). Every gate is checked as `ctx` either way.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn action_given(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, action: &str, params: &Value, approved: bool) -> Result<Value> {
+        // Inside an agent's run, a named action however reached is within the run's allowance, and moves money only in
+        // its frame (A2-A3 2.4 row 5).
+        let (classes, money) = match (crate::db::Trace::run(), self.entity(ctx, entity)) {
+            (Some(run), Ok(ent)) => match ent.def.actions.iter().find(|a| a.name == action) {
+                Some(a) => {
+                    let alone = ferrum_meta::agents::Alone;
+                    let consumers: &dyn ferrum_meta::agents::Consumers = match run.consumers.get() {
+                        Some(c) => c.as_ref(),
+                        None => &alone,
+                    };
+                    ferrum_meta::agents::named_action_classes(&ctx.schema, &ent, a, consumers)
+                }
+                None => Default::default(),
+            },
+            _ => Default::default(),
+        };
+        let frame = crate::agent::frame(tx, &format!("{entity} {action}"), &classes, money, Some(id)).await?;
+        // Inside a run, the amount its mark reads before it runs (A2-A3 2.7.4 `v0`): one read from the record that moves
+        // while the action runs is refused, so no call moves more than was decided on.
+        let before = match money && crate::db::Trace::run().is_some() {
+            true => Some(self.own_amount(ctx, tx, entity, id, Some(action), params).await?.0),
+            false => None,
+        };
+        let out = self.action_body(ctx, tx, entity, id, action, params, approved).await;
+        let (own, links) = match (money, &out) {
+            (true, Ok(_)) => self.own_amount(ctx, tx, entity, id, Some(action), params).await?,
+            _ => (None, Vec::new()),
+        };
+        let out = match before {
+            Some(v0) if out.is_ok() && v0 != own => {
+                Err(Error::Refused { code: "agent_step", status: 403, message: format!("the amount of {entity} {action} changed while it ran"), pointer: None })
+            }
+            _ => out,
+        };
+        frame.close(tx, out, own, links).await
+    }
+
+    /// The amount the money mark of `action` (none: the entity's own) reads of record `id` as it stands now, and of
+    /// `params` (A2-A3 2.7.4: what the operation wrote), and the records it links to (its family, `agent::links_of`).
+    #[allow(clippy::type_complexity)]
+    async fn own_amount(
+        &self,
+        ctx: &Ctx,
+        tx: &mut Tx,
+        entity: &str,
+        id: Uuid,
+        action: Option<&str>,
+        params: &Value,
+    ) -> Result<(Option<(rust_decimal::Decimal, String)>, Vec<Uuid>)> {
+        let ent = self.entity(ctx, entity)?;
+        let mark = match action {
+            Some(a) => ent.def.actions.iter().find(|x| x.name == a).and_then(|x| x.contract.as_ref()?.agent.as_ref()?.money.as_ref()?.mark().cloned()),
+            None => ent.def.agent.as_ref().and_then(|g| g.money.as_ref()?.mark().cloned()),
+        };
+        let Some(mark) = mark else { return Ok((None, Vec::new())) };
+        let doc = store::load(tx, &ctx.schema, &ent, ctx.tenant, id, false).await?.unwrap_or_default();
+        Ok((crate::agent::amount_of(&ent, &mark, params, &doc), crate::agent::links_of(&ctx.schema, &ent, &doc)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn action_body(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, action: &str, params: &Value, approved: bool) -> Result<Value> {
         let ent = self.entity(ctx, entity)?;
         // The settings its expressions read, once for this save (BD-17).
         let held = crate::settings::with(self, ctx, tx, ctx.schema.settings_read(&ent)).await?;
@@ -1069,7 +1230,10 @@ impl Kernel {
             return Err(Error::Forbidden(format!("'{}' is not offered to people outside the workspace", def.label)));
         }
         let scope = crate::ctx::action_gate(ctx, &ent, def)?;
-        shaped(&def.params, params)?;
+        // Required, undeclared and shape are refused here, before an approval parks anything (approval-params); every
+        // later use (its guard, the request, its effects, the app's handler) gets the checked value only (API-0 part B).
+        let checked = given_params(action, &def.params, params)?;
+        let params = &checked;
         let doc = self.load_marked(tx, ctx, &ent, id, !def.read_only).await?.ok_or_else(|| Error::NotFound(ent.def.label.clone()))?;
         if !scope.admits(tx, ctx.tenant, &doc).await? {
             return Err(Error::NotFound(ent.def.label.clone()));
@@ -1157,6 +1321,29 @@ impl Kernel {
     /// behalf.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn take_tx(
+        &self,
+        ctx: &Ctx,
+        tx: &mut Tx,
+        entity: &str,
+        id: Uuid,
+        action: &str,
+        expected_version: Option<i64>,
+        params: &Value,
+        approved: Option<Uuid>,
+    ) -> Result<Doc> {
+        // Inside an agent's run a transition its entity's money names moves money in its frame (A2-A3 2.4 row 6).
+        let money = self.entity(ctx, entity).is_ok_and(|e| ferrum_meta::agents::money_on(&e.def, &format!("transition.{action}")));
+        let frame = crate::agent::frame(tx, &format!("{entity} {action}"), &Default::default(), money, Some(id)).await?;
+        let out = self.take_body(ctx, tx, entity, id, action, expected_version, params, approved).await;
+        let (own, links) = match (money, &out) {
+            (true, Ok(_)) => self.own_amount(ctx, tx, entity, id, None, &Value::Null).await?,
+            _ => (None, Vec::new()),
+        };
+        frame.close(tx, out, own, links).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn take_body(
         &self,
         ctx: &Ctx,
         tx: &mut Tx,
@@ -1354,6 +1541,30 @@ impl Kernel {
         }
         store::set_values(tx, &ent, ctx.tenant, id, &normalized).await?;
         self.follow_targets(ctx, tx, &ent, id).await
+    }
+
+    /// Engine-level write of `values` that IS a new version (a provider's change, N4): no validation, hooks or event, as
+    /// [`Kernel::set_values_tx`]; the row locked, the version raised by one. The new version; the old one when nothing
+    /// differs. Only its own app (or the system) makes one.
+    pub async fn set_values_versioned_tx(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, values: Doc) -> Result<i64> {
+        let ent = self.entity(ctx, entity)?;
+        if !ctx.is_system && (ctx.app.is_none() || ctx.app.as_deref() != self.hooks.package_owner(&ent.package)) {
+            return Err(Error::Forbidden(format!("{entity}: a versioned engine write is its own app's")));
+        }
+        let mut normalized = Doc::new();
+        for (k, v) in values {
+            let f = ent.field(&k).ok_or_else(|| Error::Internal(format!("set_values: unknown field {k}")))?;
+            normalized.insert(k.clone(), normalize(f, &v).map_err(|m| Error::Internal(format!("set_values {k}: {m}")))?);
+        }
+        let (version, stored) = store::lock_version(tx, &ctx.schema, &ent, ctx.tenant, id).await?.ok_or_else(|| Error::NotFound(format!("{entity} {id}")))?;
+        let kept: Doc = normalized.into_iter().filter(|(k, v)| stored.get(k) != Some(v)).collect();
+        if kept.is_empty() {
+            return Ok(version);
+        }
+        store::set_values(tx, &ent, ctx.tenant, id, &kept).await?;
+        let version = store::bump_version(tx, &ent, ctx.tenant, id).await?;
+        self.follow_targets(ctx, tx, &ent, id).await?;
+        Ok(version)
     }
 
     /// A record's service targets after an engine's write that is not a save (BD-45): worked out on the record as it
@@ -2466,6 +2677,33 @@ fn check_state_needs(ent: &EffEntity, doc: &Doc, to: Option<(&ferrum_meta::Workf
 }
 
 /// A copy of a document suitable for creating a new record (amend/duplicate).
+/// The table fields a list counts rows of ([`ListQuery::with_child_counts`]), each with its table: at most
+/// [`query::MAX_CHILD_COUNTS`], each a table field of `ent` the caller reads whole: not hidden by a field group or a rule,
+/// and no rule hiding anything of its lines (a count of rows the caller may not see whole tells of them).
+fn child_counts_asked(ctx: &Ctx, ent: &EffEntity, names: &[String]) -> Result<Vec<(String, ferrum_meta::ChildInfo)>> {
+    if names.len() > query::MAX_CHILD_COUNTS {
+        return Err(Error::field("child_counts", format!("at most {} table fields are counted in one list", query::MAX_CHILD_COUNTS)));
+    }
+    let mut out: Vec<(String, ferrum_meta::ChildInfo)> = Vec::new();
+    for name in names {
+        let Some(child) = ent.field(name).filter(|f| f.ftype == FieldType::Table).and_then(|_| ent.children.get(name)) else {
+            return Err(Error::field(name, "not a table field of this record"));
+        };
+        let hidden_by_rule = ctx.perms.hidden(&ent.def.name).is_some_and(|h| h.contains(name))
+            || ctx.perms.entities.get(&ent.def.name).is_some_and(|e| !ctx.perms.admin && e.read_rules.iter().any(|r| r.hide.contains(name)));
+        let lines_hidden = !ctx.perms.admin
+            && (ctx.perms.write_hidden(&child.entity).is_some()
+                || ctx.perms.entities.get(&ent.def.name).is_some_and(|e| e.read_rules.iter().any(|r| r.line_hide.contains_key(&child.entity))));
+        if !query::readable(ctx, ent, name) || hidden_by_rule || lines_hidden {
+            return Err(Error::field(name, "you cannot read this field"));
+        }
+        if !out.iter().any(|(n, _)| n == name) {
+            out.push((name.clone(), child.clone()));
+        }
+    }
+    Ok(out)
+}
+
 pub fn copy_for_new(ent: &EffEntity, schema: &ferrum_meta::Schema, src: &Doc) -> Doc {
     let mut out = Doc::new();
     for f in &ent.def.fields {

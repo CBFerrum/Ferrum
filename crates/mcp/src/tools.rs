@@ -1,7 +1,7 @@
 //! The built-in tools: generic and metadata-driven, so every entity, action, workflow and report of every
 //! installed package is covered without per-entity code.
 
-use crate::{Fail, ToolProvider};
+use crate::{AgentUse, Fail, ToolProvider};
 use ferrum_kernel::capability::snake;
 use ferrum_kernel::capability::{Invocation, Receipt};
 use ferrum_kernel::describe::{describe, entity_schema, permissions, record_output_schema};
@@ -25,6 +25,18 @@ fn entity_prop() -> Value {
 
 fn id_prop() -> Value {
     json!({"type": "string", "format": "uuid", "description": "Record id"})
+}
+
+/// The write tools that take `dry_run` (A5.5).
+const DRY_TOOLS: [&str; 8] =
+    ["create_record", "update_record", "delete_record", "submit_record", "cancel_record", "workflow_transition", "run_action", "invoke_capability"];
+
+fn dry_prop() -> Value {
+    json!({"type": "boolean", "description": "Try it: answers what it would change and raise, keeps nothing, reaches nothing outside"})
+}
+
+fn dry(args: &Value) -> bool {
+    args.get("dry_run").and_then(Value::as_bool).unwrap_or(false)
 }
 
 fn key_prop() -> Value {
@@ -175,8 +187,8 @@ pub(crate) fn tools(ctx: &Ctx) -> Vec<Value> {
             "amend_record",
             "Amend document",
             "Create an editable draft copy of a cancelled document.",
-            json!({"entity": entity_prop(), "id": id_prop()}),
-            &["entity", "id"],
+            json!({"entity": entity_prop(), "id": id_prop(), "idempotency_key": key_prop()}),
+            &["entity", "id", "idempotency_key"],
             false,
             false,
             false,
@@ -274,8 +286,8 @@ pub(crate) fn tools(ctx: &Ctx) -> Vec<Value> {
             "Comment on a record",
             "Adds a comment (markdown) to any record you can read. Mention people by user id in `mentions` to notify them; followers are notified too.",
             json!({"entity": entity_prop(), "id": id_prop(), "body": {"type": "string", "maxLength": 20000},
-                   "mentions": {"type": "array", "items": {"type": "string", "format": "uuid"}, "maxItems": 20}}),
-            &["entity", "id", "body"],
+                   "mentions": {"type": "array", "items": {"type": "string", "format": "uuid"}, "maxItems": 20}, "idempotency_key": key_prop()}),
+            &["entity", "id", "body", "idempotency_key"],
             false,
             false,
             false,
@@ -285,8 +297,9 @@ pub(crate) fn tools(ctx: &Ctx) -> Vec<Value> {
             "Assign a record",
             "Assigns a record to a user as a to-do (they must be able to open it); they are notified.",
             json!({"entity": entity_prop(), "id": id_prop(), "user": {"type": "string", "format": "uuid"}, "note": {"type": "string", "maxLength": 2000},
-                   "due_date": {"type": "string", "format": "date"}, "priority": {"type": "string", "enum": ["Low", "Medium", "High"]}}),
-            &["entity", "id", "user"],
+                   "due_date": {"type": "string", "format": "date"}, "priority": {"type": "string", "enum": ["Low", "Medium", "High"]},
+                   "idempotency_key": key_prop()}),
+            &["entity", "id", "user", "idempotency_key"],
             false,
             false,
             false,
@@ -305,13 +318,71 @@ pub(crate) fn tools(ctx: &Ctx) -> Vec<Value> {
             "set_tags",
             "Tag a record",
             "Replaces a record's tags (needs write access). List records by tag with the filter [\"_tag\", \"=\", \"name\"].",
-            json!({"entity": entity_prop(), "id": id_prop(), "tags": {"type": "array", "items": {"type": "string", "maxLength": 60}, "maxItems": 20}}),
-            &["entity", "id", "tags"],
+            json!({"entity": entity_prop(), "id": id_prop(), "tags": {"type": "array", "items": {"type": "string", "maxLength": 60}, "maxItems": 20},
+                   "idempotency_key": key_prop()}),
+            &["entity", "id", "tags", "idempotency_key"],
             false,
             false,
             true,
         ),
+        tool(
+            "bulk_records",
+            "Change many records",
+            "One change to many records of an entity (by ids, or by filters as search_records takes them), done in the background: answers a task to follow with get_task (or tasks/get). op is {\"op\": \"update\", \"values\": {...}}, {\"op\": \"delete\"}, {\"op\": \"submit\"}, {\"op\": \"cancel\"}, {\"op\": \"workflow\", \"action\"}, {\"op\": \"action\", \"action\", \"params\"} or {\"op\": \"assign\", \"user\"}.",
+            json!({"entity": entity_prop(), "ids": {"type": "array", "items": {"type": "string", "format": "uuid"}, "maxItems": 500},
+                   "filters": {"type": "array"}, "op": {"type": "object"}, "idempotency_key": key_prop()}),
+            &["entity", "op", "idempotency_key"],
+            false,
+            true,
+            true,
+        ),
+        tool(
+            "get_request",
+            "Follow a request",
+            "Where a call that waits for a person stands (request:<id> from a receipt's request), or long work (job:<id>): working, completed with its result, failed with why, or cancelled.",
+            json!({"request": s("request:<id> or job:<id>")}),
+            &["request"],
+            true,
+            false,
+            true,
+        ),
+        tool(
+            "cancel_request",
+            "Withdraw a request",
+            "Withdraws your own request while it waits for a person (request:<id>), or asks your own long work to stop (job:<id>).",
+            json!({"request": s("request:<id> or job:<id>")}),
+            &["request"],
+            false,
+            true,
+            true,
+        ),
+        tool(
+            "get_task",
+            "Follow a task",
+            "Where long work stands: job:<id> from bulk_records (or a capability answering {job}), request:<id> for a call waiting for a person. working, completed (with its result), failed (with why) or cancelled.",
+            json!({"task": s("The task's handle")}),
+            &["task"],
+            true,
+            false,
+            true,
+        ),
+        tool(
+            "invoke_batch",
+            "Run steps together",
+            "Up to 50 capability calls in one transaction under one idempotency_key: all of them or none. The same key with the same steps answers what was done; with other steps it is refused. A step that would wait for an approval refuses the batch. dry_run tries them and keeps nothing.",
+            json!({"idempotency_key": key_prop(), "dry_run": dry_prop(),
+                   "steps": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"type": "object", "properties": {"capability": s("Capability id"), "input": {"type": "object"}},
+                             "required": ["capability", "input"], "additionalProperties": false}}}),
+            &["idempotency_key", "steps"],
+            false,
+            true,
+            true,
+        ),
     ];
+    // Every write tool can be tried first: `dry_run` (A5.5).
+    for t in out.iter_mut().filter(|t| DRY_TOOLS.contains(&t["name"].as_str().unwrap_or_default())) {
+        t["inputSchema"]["properties"]["dry_run"] = dry_prop();
+    }
     if ctx.is_admin {
         out.push(tool(
             "customize_entity",
@@ -343,7 +414,11 @@ fn output_schema(tool: &str) -> Value {
         | "cancel_record"
         | "run_action"
         | "workflow_transition"
-        | "invoke_capability" => obj(
+        | "invoke_capability"
+        | "amend_record"
+        | "add_comment"
+        | "assign_record"
+        | "set_tags" => obj(
             json!({
                 "capability": {"type": "string"},
                 "version": {"type": "string"},
@@ -370,10 +445,7 @@ fn output_schema(tool: &str) -> Value {
         "get_collaboration" => {
             obj(json!({"comments": {"type": "array"}, "assignments": {"type": "array"}, "tags": {"type": "array"}}), &["comments", "assignments", "tags"])
         }
-        "add_comment" => obj(json!({"comment_id": {"type": "string", "format": "uuid"}}), &["comment_id"]),
-        "assign_record" => obj(json!({"assignment_id": {"type": "string", "format": "uuid"}}), &["assignment_id"]),
         "my_assignments" => obj(json!({"assignments": {"type": "array"}}), &["assignments"]),
-        "set_tags" => obj(json!({"tags": {"type": "array", "items": {"type": "string"}}}), &["tags"]),
         "customize_entity" => obj(json!({"customization_id": {"type": "string"}, "message": {"type": "string"}}), &["customization_id"]),
         // get_record, preview_record, amend_record (a record: describe_entity's output_schema), run_report, get_audit_trail.
         _ => object,
@@ -438,8 +510,62 @@ pub(crate) fn entity_of(ctx: &Ctx, name: &str) -> Result<std::sync::Arc<EffEntit
     Ok(ent)
 }
 
+/// What an agent may do with built-in tool `name` (A2-A3 2.9.3); none for a name that is not built in.
+fn built_in_use(name: &str) -> Option<AgentUse> {
+    Some(match name {
+        "ferrum_overview"
+        | "describe_entity"
+        | "search_records"
+        | "get_record"
+        | "preview_record"
+        | "list_capabilities"
+        | "describe_capability"
+        | "run_report"
+        | "get_audit_trail"
+        | "get_collaboration"
+        | "my_assignments"
+        | "get_request"
+        | "get_task" => AgentUse::Read,
+        "create_record"
+        | "update_record"
+        | "delete_record"
+        | "submit_record"
+        | "cancel_record"
+        | "amend_record"
+        | "run_action"
+        | "workflow_transition"
+        | "invoke_capability"
+        | "invoke_batch"
+        | "add_comment"
+        | "assign_record"
+        | "set_tags" => AgentUse::Gate,
+        "cancel_request" => AgentUse::Bounded,
+        "bulk_records" | "customize_entity" => AgentUse::No,
+        _ => return None,
+    })
+}
+
+/// What an agent may do with tool `name`: the built-in table's, else what the provider that serves it declares; `No`
+/// for a tool nobody declared.
+pub(crate) fn agent_use(name: &str, providers: &[&dyn ToolProvider]) -> AgentUse {
+    built_in_use(name).unwrap_or_else(|| providers.iter().map(|p| p.agent_use(name)).find(|u| *u != AgentUse::No).unwrap_or(AgentUse::No))
+}
+
+/// The tools `tools/list` gives `ctx`: for an agent only those it may use.
+pub(crate) fn listed(ctx: &Ctx, providers: &[&dyn ToolProvider]) -> Vec<Value> {
+    tools(ctx)
+        .into_iter()
+        .chain(providers.iter().flat_map(|p| p.tools(ctx)))
+        .filter(|t| ctx.agent.is_none() || agent_use(t["name"].as_str().unwrap_or_default(), providers) != AgentUse::No)
+        .collect()
+}
+
 pub(crate) async fn call_tool(k: &Kernel, ctx: &Ctx, params: &Value, providers: &[&dyn ToolProvider]) -> Result<Value, Fail> {
     let name = params.get("name").and_then(Value::as_str).ok_or_else(|| Fail::Rpc(-32602, "tool name is required".into()))?;
+    // An agent runs only the tools declared for agents (A2-A3 2.9.3): any other is refused, never run.
+    if ctx.agent.is_some() && agent_use(name, providers) == AgentUse::No {
+        return Err(Fail::Tool(Error::Refused { code: "agent_tool", status: 403, message: format!("{name} is not a tool for agents"), pointer: None }));
+    }
     let empty = json!({});
     let args = params.get("arguments").filter(|a| a.is_object()).unwrap_or(&empty);
     let value = match run_tool(k, ctx, name, args).await {
@@ -456,6 +582,19 @@ pub(crate) async fn call_tool(k: &Kernel, ctx: &Ctx, params: &Value, providers: 
         }
         other => other?,
     };
+    // Long work answers with a handle (A5.7): a task for a client that declared the extension, and for a tool whose
+    // answer is a task of its own; a pending request stays a receipt for any other client.
+    if let Some(handle) = crate::tasks::handle_in(&value) {
+        let declared = crate::tasks::declared(params);
+        if (declared || value.get("task").is_some())
+            && let Some(task) = crate::tasks::get(k, ctx, &handle).await?
+        {
+            return Ok(match declared {
+                true => crate::tasks::created(task, true),
+                false => tool_result(&crate::tasks::created(task, false), false),
+            });
+        }
+    }
     Ok(tool_result(&value, false))
 }
 
@@ -484,7 +623,20 @@ async fn run_tool(k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Result<Val
             let (page, next) = k.catalog_page(ctx, &q)?;
             let caps: Vec<Value> = page
                 .into_iter()
-                .map(|c| json!({"id": c.id, "label": c.label, "entity": c.entity, "effect": c.effect, "description": c.description, "permissions": c.permissions}))
+                .map(|c| {
+                    let mut out = json!({"id": c.id, "label": c.label, "entity": c.entity, "effect": c.effect, "description": c.description, "permissions": c.permissions});
+                    // For an agent, what its table says of it before anything reacts to it (A2-A3 2.9.3, `for_you`): it runs,
+                    // a person decides it, or it is refused. What reacts to it may still ask a person when it is called.
+                    if let Some(a) = &ctx.agent {
+                        let classes = ferrum_meta::agents::classes(&ctx.schema, &c, &Value::Null, &ferrum_meta::agents::Alone);
+                        out["for_you"] = json!(match ferrum_meta::agents::decide(&a.table, &classes) {
+                            ferrum_meta::agents::Decision::Allowed => "runs",
+                            ferrum_meta::agents::Decision::NeedsPerson => "a person decides",
+                            ferrum_meta::agents::Decision::Forbidden => "refused",
+                        });
+                    }
+                    out
+                })
                 .collect();
             Ok(json!({"capabilities": caps, "next_cursor": next}))
         }
@@ -493,7 +645,7 @@ async fn run_tool(k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Result<Val
             let mut inv = Invocation::new(arg(args, "capability")?, args.get("input").cloned().unwrap_or(json!({})));
             inv.effect_key = args.get("idempotency_key").and_then(Value::as_str).map(str::to_string);
             inv.version = args.get("version").and_then(Value::as_str).map(str::to_string);
-            receipt(k.invoke(ctx, inv).await?)
+            gated(k, ctx, args, inv).await
         }
         "describe_entity" => {
             let ent = entity_of(ctx, arg(args, "entity")?)?;
@@ -517,6 +669,7 @@ async fn run_tool(k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Result<Val
                 search: args.get("search").and_then(Value::as_str).map(str::to_string),
                 with_titles: args.get("with_titles").and_then(Value::as_bool).unwrap_or(false),
                 with_count: false,
+                ..Default::default()
             };
             let page = k.list(ctx, entity, &q).await?;
             Ok(serde_json::to_value(page).map_err(Error::internal)?)
@@ -542,7 +695,7 @@ async fn run_tool(k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Result<Val
             let op = format!("transition.{}", arg(args, "action")?);
             write(k, ctx, args, &op, json!({"id": uuid_arg(args, "id")?, "expected_version": version_arg(args)})).await
         }
-        "amend_record" => Ok(record(k.amend(ctx, arg(args, "entity")?, uuid_arg(args, "id")?).await?)),
+        "amend_record" => write(k, ctx, args, "amend", json!({"id": uuid_arg(args, "id")?})).await,
         "run_action" => {
             let ent = entity_of(ctx, arg(args, "entity")?)?;
             let action = arg(args, "action")?;
@@ -551,7 +704,48 @@ async fn run_tool(k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Result<Val
             let params = args.get("params").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
             let mut inv = Invocation::new(format!("{origin}.{}.{action}", snake(&ent.def.name)), json!({"id": uuid_arg(args, "id")?, "params": params}));
             inv.effect_key = args.get("idempotency_key").and_then(Value::as_str).map(str::to_string);
-            receipt(k.invoke(ctx, inv).await?)
+            gated(k, ctx, args, inv).await
+        }
+        "bulk_records" => {
+            // Refused to agents by the kernel (`bulk_job_keyed`), whatever door queues it.
+            let key = arg(args, "idempotency_key")?;
+            if !(8..=200).contains(&key.chars().count()) {
+                return Err(Fail::Tool(Error::invalid("idempotency_key must be 8 to 200 characters")));
+            }
+            let entity = entity_of(ctx, arg(args, "entity")?)?.def.name.clone();
+            let ids = match args.get("ids") {
+                Some(Value::Array(a)) => Some(a.iter().filter_map(|v| v.as_str()?.parse().ok()).collect()),
+                _ => None,
+            };
+            let filters = args.get("filters").cloned().filter(|f| !f.is_null());
+            let op: ferrum_kernel::bulk::BulkOp =
+                serde_json::from_value(args.get("op").cloned().unwrap_or(Value::Null)).map_err(|e| Fail::Tool(Error::invalid(format!("op: {e}"))))?;
+            let job = k.bulk_job_keyed(ctx, &entity, ids, filters, &op, Some(key)).await?;
+            Ok(json!({"task": format!("job:{job}")}))
+        }
+        "get_request" => {
+            let handle = arg(args, "request")?;
+            crate::tasks::get(k, ctx, handle).await?.ok_or_else(|| Fail::Tool(Error::NotFound("no such request".into())))
+        }
+        "cancel_request" => {
+            let handle = arg(args, "request")?;
+            crate::tasks::cancel(k, ctx, handle).await?.ok_or_else(|| Fail::Tool(Error::NotFound("no such request".into())))
+        }
+        "get_task" => {
+            let handle = arg(args, "task")?;
+            crate::tasks::get(k, ctx, handle).await?.ok_or_else(|| Fail::Tool(Error::NotFound("no such task".into())))
+        }
+        "invoke_batch" => {
+            let steps: Vec<(String, Value)> = args
+                .get("steps")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter().filter_map(|s| Some((s.get("capability")?.as_str()?.to_string(), s.get("input").cloned().unwrap_or_else(|| json!({}))))).collect()
+                })
+                .unwrap_or_default();
+            let done = k.invoke_batch(ctx, arg(args, "idempotency_key")?, &steps, dry(args)).await?;
+            let receipts = done.receipts.into_iter().map(receipt).collect::<Result<Vec<Value>, Fail>>()?;
+            Ok(json!({"repeated": done.repeated, "dry_run": dry(args), "receipts": receipts}))
         }
         "run_report" => {
             let params: HashMap<String, String> = args
@@ -567,6 +761,7 @@ async fn run_tool(k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Result<Val
                         .collect()
                 })
                 .unwrap_or_default();
+            // For an agent: totals over all it may read, its rows cut to its records per call, saying so (reports::run).
             Ok(ferrum_domain::reports::run(k, ctx, arg(args, "name")?, &params).await?)
         }
         "get_audit_trail" => Ok(k.audit_trail(ctx, arg(args, "entity")?, uuid_arg(args, "id")?).await?),
@@ -576,28 +771,22 @@ async fn run_tool(k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Result<Val
                 json!({"comments": k.comments(ctx, entity, id).await?, "assignments": k.assignments(ctx, entity, id).await?, "tags": k.tags(ctx, entity, id).await?}),
             )
         }
-        "add_comment" => {
-            let mentions: Vec<Uuid> =
-                args.get("mentions").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str()?.parse().ok()).collect()).unwrap_or_default();
-            let id = k.add_comment(ctx, arg(args, "entity")?, uuid_arg(args, "id")?, arg(args, "body")?, &mentions).await?;
-            Ok(json!({"comment_id": id}))
-        }
-        "assign_record" => {
-            let due = match args.get("due_date").and_then(Value::as_str) {
-                Some(d) => Some(d.parse::<chrono::NaiveDate>().map_err(|_| Fail::Tool(Error::invalid("due_date must be YYYY-MM-DD")))?),
-                None => None,
+        // A record's comments, assignments and tags are operations too (AG-8): through the gate, under the key.
+        "add_comment" | "assign_record" | "set_tags" => {
+            let (capability, fields): (&str, &[&str]) = match name {
+                "add_comment" => ("ferrum.comment", &["body", "mentions"]),
+                "assign_record" => ("ferrum.assign", &["user", "note", "due_date", "priority"]),
+                _ => ("ferrum.tags", &["tags"]),
             };
-            let note = args.get("note").and_then(Value::as_str);
-            let priority = args.get("priority").and_then(Value::as_str);
-            let id = k.assign(ctx, arg(args, "entity")?, uuid_arg(args, "id")?, uuid_arg(args, "user")?, note, due, priority).await?;
-            Ok(json!({"assignment_id": id}))
+            let mut input = json!({"entity": entity_of(ctx, arg(args, "entity")?)?.def.name, "id": uuid_arg(args, "id")?});
+            for f in fields {
+                if let Some(v) = args.get(*f).filter(|v| !v.is_null()) {
+                    input[*f] = v.clone();
+                }
+            }
+            keyed(k, ctx, args, Invocation::new(capability, input)).await
         }
         "my_assignments" => Ok(json!({"assignments": k.my_assignments(ctx, args.get("status").and_then(Value::as_str)).await?})),
-        "set_tags" => {
-            let tags: Vec<String> =
-                args.get("tags").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
-            Ok(json!({"tags": k.set_tags(ctx, arg(args, "entity")?, uuid_arg(args, "id")?, &tags).await?}))
-        }
         "customize_entity" if ctx.is_admin => {
             let op: OverlayOp = serde_json::from_value(args.get("op").cloned().unwrap_or(Value::Null))
                 .map_err(|e| Fail::Tool(Error::invalid(format!("invalid customization op: {e}"))))?;
@@ -617,13 +806,38 @@ async fn write(k: &Kernel, ctx: &Ctx, args: &Value, op: &str, input: Value) -> R
     }
     let ent = entity_of(ctx, arg(args, "entity")?)?;
     let inv = Invocation::new(format!("{}.{}.{op}", ent.package, snake(&ent.def.name)), input).key(key);
-    receipt(k.invoke(ctx, inv).await?)
+    gated(k, ctx, args, inv).await
+}
+
+/// `inv` through the gate under the required idempotency key.
+async fn keyed(k: &Kernel, ctx: &Ctx, args: &Value, inv: Invocation) -> Result<Value, Fail> {
+    let key = arg(args, "idempotency_key")?;
+    if !(8..=200).contains(&key.chars().count()) {
+        return Err(Fail::Tool(Error::invalid("idempotency_key must be 8 to 200 characters")));
+    }
+    receipt(k.invoke(ctx, inv.key(key)).await?)
+}
+
+/// `inv` through the gate, or tried when `dry_run` (A5.5): what it would change, kept nowhere.
+async fn gated(k: &Kernel, ctx: &Ctx, args: &Value, inv: Invocation) -> Result<Value, Fail> {
+    match dry(args) {
+        // In the write tools' own shape, with what it would change beside it.
+        true => {
+            let version = k.capability(ctx, &inv.capability)?.version;
+            let capability = inv.capability.clone();
+            let d = k.invoke_dry(ctx, inv).await?;
+            Ok(json!({"capability": capability, "version": version, "repeated": d.would_repeat, "result": d.result, "dry_run": true,
+                      "changes": d.changes, "events": d.events, "refused": d.refused}))
+        }
+        false => receipt(k.invoke(ctx, inv).await?),
+    }
 }
 
 /// The gate's receipt as a write tool answers it.
 fn receipt(r: Receipt) -> Result<Value, Fail> {
+    // A call waiting for a person says so (A2-A3 2.5); what it set going outside is named (A2-A3 8, A5.2 receipts).
     Ok(json!({"capability": r.capability, "version": r.version, "idempotency_key": r.effect_key, "repeated": r.repeated, "result": r.result,
-              "answered_once": r.answered_once}))
+              "answered_once": r.answered_once, "request": r.request, "queued": r.queued}))
 }
 
 pub(crate) fn overview(ctx: &Ctx) -> Value {
@@ -647,5 +861,7 @@ pub(crate) fn overview(ctx: &Ctx) -> Value {
         "modules": modules,
         "entities": entities,
         "reports": ferrum_domain::reports::catalog_for(ctx),
+        // An agent's own standing (A2-A3 2.10 4): what it is, what it may name, what each class needs, its limits.
+        "agent": ctx.agent.as_ref().map(|a| json!({"id": a.id, "name": a.name, "grants": {"operations": a.operations}, "classes": a.table, "limits": a.limits})),
     })
 }

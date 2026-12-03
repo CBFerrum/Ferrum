@@ -90,7 +90,8 @@ pub async fn assign(db: &Db, ctx: &Ctx, tx: &mut Tx, ent: &EffEntity, doc: &Doc)
     let def = ent.def.numbering.as_ref().ok_or_else(|| Error::Internal(format!("{} has no numbering", ent.def.name)))?;
     let (prefix, width, suffix) = render(def, doc, ctx.fy_start_month, ctx.today())?;
     let key = format!("{}:{prefix}#{suffix}", ent.def.name);
-    let seq: i64 = if def.gapless {
+    // A dry run takes its number in its own transaction, which it rolls back: none is burnt (A2-A3 8, A5.5).
+    let seq: i64 = if def.gapless || crate::sandbox::dry_running() {
         sqlx::query_scalar(NEXT).bind(ctx.tenant).bind(&key).fetch_one(&mut **tx).await?
     } else {
         let mut own = db.side_tenant_tx(ctx.tenant).await?;

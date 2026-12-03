@@ -197,7 +197,7 @@ async fn list_roles(Auth(ctx): Auth, State(app): State<AppContext>) -> ApiResult
     let rows = query_json(
         &app,
         &ctx,
-        "select jsonb_build_object('name', r.name, 'description', r.description, 'package', r.package, 'portal', r.portal, 'portal_default', r.portal_default, 'permissions', \
+        "select jsonb_build_object('name', r.name, 'description', r.description, 'package', r.package, 'portal', r.portal, 'portal_default', r.portal_default, 'member_default', r.member_default, 'permissions', \
          coalesce((select jsonb_agg(to_jsonb(p) - 'tenant_id' - 'role' order by p.entity) from role_permission p \
                    where p.tenant_id = r.tenant_id and p.role = r.name), '[]'::jsonb)) \
          from role r where r.tenant_id = $1 order by r.name",

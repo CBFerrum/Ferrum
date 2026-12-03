@@ -48,6 +48,8 @@ const ENTITIES: &str = r#"
   fields:
     - {name: label, type: data}
     - {name: pin, type: secret}
+  actions:
+    - {name: forecast, label: Forecast, collection: true, read_only: true, outside: true, permission: read, contract: {effect: query, completion: What the outside engine forecasts}}
 - name: StockLine
   label: Stock Line
   kind: ledger
@@ -102,6 +104,32 @@ impl DocHook for Stock {
             }
             _ => None,
         })
+    }
+}
+
+/// The outside engine's side of `Safe.forecast` (N3): the read counts the safes; the answer, asked after it, records how
+/// many of the pool's connections are in use while it waits.
+#[derive(Default)]
+struct Outside {
+    in_use: std::sync::Mutex<Vec<u32>>,
+}
+
+#[async_trait]
+impl DocHook for Outside {
+    async fn collection(&self, hc: &mut HookCtx<'_>, name: &str, _params: &Value) -> Result<Option<Value>> {
+        if name != "forecast" {
+            return Ok(None);
+        }
+        let n: i64 = sqlx::query_scalar("select count(*) from e_safe where tenant_id = $1").bind(hc.ctx.tenant).fetch_one(&mut **hc.tx).await?;
+        Ok(Some(json!({"safes": n})))
+    }
+    async fn answer_outside(&self, k: &Kernel, _ctx: &Ctx, name: &str, prepared: &Value) -> Result<Option<Value>> {
+        if name != "forecast" {
+            return Ok(None);
+        }
+        self.in_use.lock().unwrap().push(k.db.pool.size() - k.db.pool.num_idle() as u32);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        Ok(Some(json!({"forecast": prepared["safes"].as_i64().unwrap_or_default() + 1})))
     }
 }
 
@@ -168,6 +196,8 @@ async fn scenario() {
     let stock = Arc::new(Stock::default());
     let mut hooks = HookRegistry::default();
     hooks.register("Hold", stock.clone());
+    let outside = Arc::new(Outside::default());
+    hooks.register("Safe", outside.clone());
     let k = Kernel::boot(db, Catalog::from_packages(vec![core, pkg, plus]).unwrap(), hooks, KernelSettings::default(), None).await.expect("boot");
     let (admin, clerk) = workspace(&k, "acme").await;
     let viewer = k.create_user(&admin, "viewer@acme.test", "Viewer", Some("Correct-Horse-9"), &["Viewer".to_string()], false).await.unwrap();
@@ -472,4 +502,41 @@ async fn scenario() {
     assert!(again.repeated, "{again:?}");
     assert_eq!((again.result["id"].clone(), again.result["label"].clone()), (first.result["id"].clone(), json!("From a hold")), "{again:?}");
     assert_eq!(count(&k, &clerk, "select count(*) from e_safe where label = 'From a hold'").await, 1, "made once");
+
+    // ── API-0 part B: undeclared_params_are_refused_on_invoke_mcp_and_the_records_route (MCP's tools call `invoke`; the
+    // records route calls `run_action_idempotent` with a key, `run_action` without), 422 naming the key, nothing run ──
+    let before = stock.planned.lock().unwrap().len();
+    let stray = json!({"days": ["Monday"], "stray": 1});
+    let doors = [
+        k.invoke(&clerk, plan(stray.clone(), "api0b/stray")).await.map(|r| r.result),
+        k.run_action(&clerk, "Hold", hold, "plan", stray.clone()).await,
+        k.run_action_idempotent(&clerk, "Hold", hold, "plan", stray.clone(), "api0b/stray/route", "digest").await.map(|r| r.0),
+    ];
+    for (n, door) in doors.into_iter().enumerate() {
+        let e = door.expect_err("an undeclared parameter");
+        assert!(matches!(code(&e), "validation_failed" | "schema_invalid") && format!("{e} {e:?}").contains("stray"), "door {n}: {e:?}");
+    }
+    assert_eq!(stock.planned.lock().unwrap().len(), before, "the handler never ran");
+
+    // ── API-0 part B: a_handler_gets_only_declared_params: each it declares, null when not given; and the receipt digests
+    // what the action is given, so the same request with a declared parameter left out or given null is one request ──
+    let first = k.invoke(&clerk, plan(json!({"days": ["Monday"]}), "api0b/declared")).await.expect("declared only");
+    assert_eq!(stock.planned.lock().unwrap().last().cloned(), Some(json!({"days": ["Monday"], "lines": null, "address": null})), "only what it declares");
+    let again = k.invoke(&clerk, plan(json!({"days": ["Monday"], "lines": null}), "api0b/declared")).await.expect("the same request");
+    assert!(again.repeated && !first.repeated, "the receipt digests only what it declares: {again:?}");
+    // ── N3: an_outside_answer_holds_no_connection, in_a_callers_transaction_it_answers_in_place ──
+    let safes = count(&k, &clerk, "select count(*) from e_safe").await;
+    outside.in_use.lock().unwrap().clear();
+    let got = k.invoke(&clerk, Invocation::new("stockcap.safe.forecast", json!({"params": {}}))).await.expect("an_outside_answer_holds_no_connection");
+    assert_eq!(got.result, json!({"forecast": safes + 1}), "an_outside_answer_holds_no_connection: the outside answer is the result");
+    let seen = outside.in_use.lock().unwrap().clone();
+    assert!(!seen.is_empty() && seen.iter().all(|n| *n == 0), "an_outside_answer_holds_no_connection: no connection held while it waits, {seen:?}");
+    let mut tx = k.db.tenant_tx(clerk.tenant).await.unwrap();
+    let in_place = k.invoke_tx(&clerk, &mut tx, &Invocation::new("stockcap.safe.forecast", json!({"params": {}}))).await;
+    tx.commit().await.unwrap();
+    assert_eq!(
+        in_place.expect("in_a_callers_transaction_it_answers_in_place").result,
+        json!({"forecast": safes + 1}),
+        "in_a_callers_transaction_it_answers_in_place"
+    );
 }

@@ -748,6 +748,11 @@ impl Dispatch {
 
 #[async_trait::async_trait]
 impl EventSink for Dispatch {
+    /// It hands the kernel's own run topics to the runtime: a run's steps are checked as they run (A2-A3 2.4 row 11).
+    async fn agent_classes(&self, _: &Kernel, _: Uuid, _: &str) -> Option<ferrum_kernel::SinkUse> {
+        Some(ferrum_kernel::SinkUse::Nothing)
+    }
+
     async fn on_event(&self, k: &Kernel, ev: &OutboxEvent) -> KernelResult<()> {
         let run = || ev.payload.get("run").and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok());
         match ev.topic.as_str() {

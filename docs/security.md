@@ -11,8 +11,8 @@ operator to know. Report a vulnerability privately to the maintainers rather tha
   superuser or a role with `BYPASSRLS`. Work that spans workspaces (sign-in, OAuth tokens,
   single sign-on in flight) runs in an explicit system context.
 * **Who acts**: people (a password with optional two-factor sign-in, or single sign-on), API keys,
-  OAuth clients (MCP assistants), and plugins, each through its own service user whose role is
-  exactly its declared permissions. Every change to a record lands in the audit trail with who made it,
+  agents (AI assistants a member connected, each with its own key or OAuth token), and plugins, each through its own
+  service user whose role is exactly its declared permissions. Every change to a record lands in the audit trail with who made it,
   as do administrators' changes to people's roles (added, removed, until when), kind, keys, two-factor
   sign-in and leaving; switching a person off or on (journalled outside the database instead), the record
   scopes they are held to and what a role grants are not audit events.
@@ -429,6 +429,47 @@ operator is you ([platform/customer-controlled.md](platform/customer-controlled.
   the person made inactive); someone acting as another person cannot subscribe to their
   notifications; a subscription another person's browser session registered last is theirs. The
   core worker opens only addresses on its own host, and has no fetch handler.
+
+## AI agents
+
+An agent is a record one member owns; its key or OAuth token opens only the agent, never its owner, and only on MCP and
+the agents' own routes. Each request it makes is its owner's rights as they stand now, narrowed by its grants (never
+more than its owner, never an administrator), its data policy and its limits. **Agents are off in every workspace until
+an administrator turns them on** (the workspace setting `agents.enabled`); the operator can shut them out of a whole
+installation at run time (`Kernel::close_agents`).
+
+* **The gate.** Every change an agent asks for goes through the agents' gate, which reads what the call is (its
+  classes, from the operation's declaration and what reacts to its events) and decides by the workspace's table: it
+  runs at once in one transaction, waits for a person, or is refused. Nothing reaches outside the installation before
+  the change commits; a read reaches nothing outside at all.
+* **People decide at a screen.** A request that waits is decided only by a person in a browser session: never a key
+  (the owner's own included), an agent, a job, an automation or the assistant. What was shown is what is approved: the
+  request's digest pins the input, the record and its files, the amount, the operation as installed and, for money and
+  decisions, the workspace's configuration and day; a change to any of them, or to the agent, refuses or fails the
+  approval. When a role approves, the agent's owner does not, not even standing in.
+* **Money.** An agent moves money only in a currency where it has a ceiling, within its ceiling per call and per day,
+  counted in the call's transaction under a row lock; an approved request moves no more than was shown. Money tables
+  of apps are fenced: a row written during an agent's work outside an operation that says it moves money is refused.
+* **Secrets.** A waiting request's secret parameters and secret field values are sealed in the vault, never kept in the
+  request, and go from the vault when it ends.
+* **The fences.** During an agent's call only the kernel's writers write records, jobs and events, and only in the
+  call's own transaction (database triggers); its queued work waits while it is paused or agents are off, and ends when
+  it is revoked.
+
+[docs/operations.md](operations.md), *AI agents*, says how an administrator turns agents on, what is built, and every
+refusal an agent can receive; [docs/registry/threat-model.md](registry/threat-model.md) the threats.
+
+## The native shell
+
+The iOS and Android shells sign in as RFC 8252 asks: in the system browser (passwords, passkeys, single sign-on and the
+accounts host all happen there), with PKCE, to the operator's first-party OAuth client (`app:{name}`, registered by
+the operator; never an app page's `app:{app}:{workspace}` client nor anyone's third-party client). They then trade the
+access token at `POST /api/auth/native/session` for an ordinary browser session cookie on the workspace's host: a
+device session like any other, recorded as a `native` sign-in, listed with its user agent and revocable. An API key,
+a support key acting as someone, an app token, an agent's token, a host in its leaving period get nothing; staff where
+the zone admits none are answered as a bad token; the login limiter slows repeats. Nothing is typed into the web view.
+Notifications to the shells go through a relay the operator runs and lists in `push_services`, added to the browsers'
+own push services; the platform names no relay.
 
 ## Review, 2026-10-30
 

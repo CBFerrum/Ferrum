@@ -335,7 +335,11 @@ Doors outside the kernel allowed: 310
 | `server/src/controllers/admin.rs` | PUT | `/api/customize/{id}/active` | `toggle_custom` | administration |
 | `server/src/controllers/agents.rs` | DELETE | `/api/agents/{id}/keys/{key}` | `revoke_key` | identity |
 | `server/src/controllers/agents.rs` | PATCH | `/api/agents/{id}` | `change` | identity |
+| `server/src/controllers/agents.rs` | POST | `/api/agent-requests/{id}/cancel` | `cancel` | identity |
+| `server/src/controllers/agents.rs` | POST | `/api/agent-requests/{id}/decide` | `decide` | identity |
+| `server/src/controllers/agents.rs` | POST | `/api/agent-requests/{id}/take-over` | `take_over` | identity |
 | `server/src/controllers/agents.rs` | POST | `/api/agents/` | `create` | identity |
+| `server/src/controllers/agents.rs` | POST | `/api/agents/{id}/end-approved-work` | `end_approved_work` | identity |
 | `server/src/controllers/agents.rs` | POST | `/api/agents/{id}/keys` | `make_key` | identity |
 | `server/src/controllers/agents.rs` | POST | `/api/agents/{id}/pause` | `pause` | identity |
 | `server/src/controllers/agents.rs` | POST | `/api/agents/{id}/resume` | `resume` | identity |

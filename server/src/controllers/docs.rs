@@ -31,6 +31,8 @@ pub struct ListParams {
     pub search: Option<String>,
     pub titles: Option<bool>,
     pub count: Option<bool>,
+    /// Table fields whose rows are counted per record, comma separated (`controls,evidence`): `_counts` on each row.
+    pub child_counts: Option<String>,
     /// Export only: `csv` (default) or `xlsx`.
     pub format: Option<String>,
 }
@@ -52,6 +54,11 @@ impl ListParams {
             search: self.search.clone(),
             with_titles: self.titles.unwrap_or(false),
             with_count: self.count.unwrap_or(false),
+            with_child_counts: self
+                .child_counts
+                .as_deref()
+                .map(|c| c.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+                .unwrap_or_default(),
         })
     }
 }

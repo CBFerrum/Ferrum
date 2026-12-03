@@ -122,6 +122,11 @@ pub struct UseDef {
     pub capability: String,
     /// The versions of it the app was built for, a semver range (`^0.6`): another installed version is not called.
     pub version: String,
+    /// The app works without it: the package need not depend on the provider, and a call where the provider is not
+    /// installed answers `capability_unavailable` ("{capability} is not installed here"), which the caller reads as
+    /// "absent". Where it is installed, everything is as a plain use.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
 }
 
 /// A package's approval policy on submitting or cancelling its documents, or on one of its entities' actions
@@ -680,7 +685,7 @@ pub struct HandoverDef {
 }
 
 /// Field types erasure can blank (text, contact details, dates and JSON such as form answers); a
-/// child table loses its rows.
+/// child table loses its rows; a secret field's stored secret is deleted (the record shows none set).
 pub const ERASABLE_TYPES: &[FieldType] = &[
     FieldType::Data,
     FieldType::Text,
@@ -691,6 +696,12 @@ pub const ERASABLE_TYPES: &[FieldType] = &[
     FieldType::Date,
     FieldType::Json,
     FieldType::Table,
+    // Coordinates and other figures about a person (N7): erased to null, a required one to 0.
+    FieldType::Decimal,
+    FieldType::Currency,
+    FieldType::Percent,
+    FieldType::Int,
+    FieldType::Secret,
 ];
 
 /// A fully loaded package: manifest + entity files + SQL + print templates.
@@ -1006,7 +1017,13 @@ pub struct ActionDef {
     /// writing an audit entry, in a read-only transaction when run on its own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
-    /// Bound to no record (A11 2.3.1): input `{params}`, permission `read` (then `read_only`) or `create`.
+    /// A query that asks an outside service after its read (N3): the app's `action`/`collection` hook reads what it
+    /// needs and returns it; the kernel's `DocHook::answer_outside` asks
+    /// the service after the gate's read-only transaction ended, holding no database connection. Only with `read_only`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
+    /// Bound to no record (A11 2.3.1): input `{params}`, permission `read` (then `read_only`), `create`, or `write` (N5a:
+    /// given by name to people who cannot create records; anyone else needs entity-wide `write`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub collection: bool,
     /// What the action asks for before it runs (the UI shows a dialog; the API takes them as the
@@ -1536,6 +1553,9 @@ pub struct RoleDef {
     /// whose rules reach only the person's own records. Only a portal role may be one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub portal_default: bool,
+    /// Held by every member without being given it: read and named actions only. Never with `portal` or `visitor`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub member_default: bool,
     /// Held by anyone on the customer door, an anonymous visitor included (A11 2.3.1): only what
     /// [`PermissionDef::visitor_problem`] lets through. Never with `portal`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

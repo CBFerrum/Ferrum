@@ -79,6 +79,7 @@ start; a secret, or a setting read from the environment by someone else, lives i
 | `user_requests_per_minute` | `FERRUM_USER_REQUESTS_PER_MINUTE` | int | `3000` | installation, at once | Requests one user (with any of their sessions and API keys) may make per minute in a pool; beyond it they get `429` with `Retry-After`. Default 3000; `0` turns it off. Each replica allows its share: this divided by the pool's live replicas (the `replica` table). |
 | `address_requests_per_minute` | `FERRUM_ADDRESS_REQUESTS_PER_MINUTE` | int | `6000` | installation, at once | Requests one client address may make per minute in a pool; default 6000, `0` turns it off. Each replica allows this divided by the pool's live replicas. With no proxy in front (`proxy_hops` 0) every request is counted, by its connection's address; behind proxies only those that came through them (`X-Forwarded-For`), so health probes and in-cluster calls are not. |
 | `tenant_requests` | `FERRUM_TENANT_REQUESTS` | int |  | installation, next start | One workspace's API requests that run at once on each replica. The rest wait their turn, and one that waits five seconds is refused with `429`. A response that waited says how long in `X-Ferrum-Waited-Ms`. Default half of `FERRUM_DB_MAX_CONNECTIONS`, at least 2, so a workspace that floods the server holds at most half its database connections and everyone else has the others; `0` turns it off. |
+| `workspace_sandboxes` | `FERRUM_WORKSPACE_SANDBOXES` | int | `0` | installation, next start | Test-mode sandboxes each workspace's administrator may ask for in Developers, live at once (at most 3); a sandbox is a copy without personal data, free text of entities that hold personal data, or files, kept at most 30 days. `0` (the default) offers none. |
 | `proxy_hops` | `FERRUM_PROXY_HOPS` | int | `1` | installation, at once | How many proxies in front append to `X-Forwarded-For`: 1 (the default) for the Kubernetes gateway alone or your own TLS proxy, 0 when browsers reach the server directly (Compose sets it; set 1 there behind your proxy), 2 with a CDN or an HTTP load balancer before the proxy. The client's address for sign-in and request limits, zones and networks is the entry that many from the right; at 0 it is the connection's own address and the header is not read. Set it wrong and everyone shares one address (too low) or clients choose their own (too high). |
 | `operator_token` | `FERRUM_OPERATOR_TOKEN` | text |  | secret: the vault once it holds one, else the environment (compared) | Enables the operator's routes (`/api/operator/…`, docs/api.md) with header `X-Ferrum-Operator-Token`, in a zone whose rule says `operator: true` (they are in no other); empty (the default) disables them. |
 | `packages_dir` | `FERRUM_PACKAGES_DIR` | text | `packages` | installation, next start | Where the platform's packages are (the image's). |
@@ -103,7 +104,7 @@ start; a secret, or a setting read from the environment by someone else, lives i
 | `helpers` | `FERRUM_HELPERS` | int | `2` | installation, next start | How many file helpers (apps' parsers of untrusted files) run at once on a replica (default 2), so that parsing never takes the processor from requests. Helpers run only inside the operator's sandbox (see *File helpers*). |
 | `connection_upload_mb` | `FERRUM_CONNECTION_UPLOAD_MB` | int | `25` | installation, at once | The most a connection's call sends of stored files in one request, and the largest file it sends in chunks, in MiB (default 25). Raise it for services that take larger media in one request (Telegram 50); a description's file part may declare up to it, never past it ([BD-71](builder/decisions.md#bd-71-the-servers-upload-ceiling-and-a-file-parts-own)). |
 | `sso_allow_private` | `FERRUM_SSO_ALLOW_PRIVATE` | bool | `false` | installation, next start | `true` lets single sign-on reach an identity provider on a private address or over plain http (one inside your own network, such as an in-cluster Keycloak); default `false`. |
-| `push_services` | `FERRUM_PUSH_SERVICES` | text |  | installation, at once | The push services notifications go to, comma-separated: hosts (their subdomains too, over https) or exact origins. Empty: the browsers' own, Chrome's and Edge's (`fcm.googleapis.com`), Firefox's (`push.services.mozilla.com`), Safari's (`push.apple.com`) and Windows' (`notify.windows.com`); see [Notifications on devices](#notifications-on-devices-web-push). |
+| `push_services` | `FERRUM_PUSH_SERVICES` | text |  | installation, at once | More push services notifications may go to, comma-separated: hosts (their subdomains too, over https) or exact origins, added to the browsers' own, which are always allowed: Chrome's and Edge's (`fcm.googleapis.com`), Firefox's (`push.services.mozilla.com`), Safari's (`push.apple.com`) and Windows' (`notify.windows.com`). The relay of the native apps, when you run one, goes here; the platform names none. See [Notifications on devices](#notifications-on-devices-web-push). |
 | `push_contact` | `FERRUM_PUSH_CONTACT` | text |  | installation, at once | Recommended: who push services may contact about this server's pushes, `mailto:ops@example.com` or an `https:` page; default `PUBLIC_URL` when it is https. Apple's service wants one. |
 | `audit_sink_url` | `FERRUM_AUDIT_SINK_URL` | text |  | installation, at once | Where every workspace's audit events are sent, in order, as they are written (`https://siem.example.com/ferrum`). Default none: nothing is sent. See [Sending the audit log elsewhere](#sending-the-audit-log-elsewhere). |
 | `audit_sink_secret` | `FERRUM_AUDIT_SINK_SECRET` | text |  | secret: the environment, else the vault (library) | With the sink: the key the batches are signed with (HMAC-SHA256), at least 16 characters; the receiver checks it. |
@@ -766,6 +767,11 @@ the operators' install from one has not run on a cluster without internet.
   sync's lock the same five minutes. A release that adds an index to every entity makes the first start after it take
   a while on large tables. What cannot be built that way, an exclusion constraint added to an existing table, holds the
   table while it checks the rows.
+* **A package's new dependency is installed where the package is.** When a release's package depends on one it did
+  not (Commerce on Payments), the first server of that release to start (the one that migrates) installs it into every
+  active workspace that has the package and is not moving, as a fresh install would (roles, rules, seed data; edits
+  to roles kept), each audited `Package:install` "dependency of <package>" (BD-98). A workspace naming a package this
+  build does not have is skipped with a warning naming both; the start goes on.
 * **Approvals by administrators wait a week after the upgrade that brings them.** An approval step whose approvers are
   "the workspace's administrators" counts only people who have been administrators for seven days
   ([BD-83](builder/decisions.md#bd-83-who-is-acting-the-calling-app-how-each-context-was-made-approvals-at-screens)).
@@ -1859,10 +1865,13 @@ both. An upload the scanner refuses answers 422 `malware_found`. Files the platf
 generated documents are then rescanned as any backlog is; a workspace's export is not rescanned.
 
 Known limits of holding a file back: a copy already out of the server's hands stays readable where it went (a public
-file or a brand file a browser or CDN cached, sent `immutable` for a year; an export made before the hold; a direct link
-for at most its few minutes); `Kernel::keep_file_from` takes an app's word that derived bytes come from a clean file,
-and its scan and its copy read the path separately; an app's own kind of file can be held back but only released, not
-deleted, by an administrator (its app deletes it).
+file or a brand file a browser or CDN cached: they are sent `public, max-age=300`, so for at most five minutes; an
+export made before the hold; a direct link for at most its few minutes). The administrators' notice says so: copies
+exported or cached before the moment of the scan may still hold the file. A file an app derives from a stored one
+(`Kernel::keep_file_from` with the source file's id) takes that file's scan state, read by the platform; one it keeps
+from scratch is scanned and stored from one open file, and refused if its bytes changed in between. An administrator
+deletes an app's own kind of file the scanner holds back (`DELETE /api/files/{id}`, audited `File:delete` with
+`{"infected": true}`); one not held back stays its app's.
 
 ## File helpers (untrusted parsers)
 
@@ -3900,6 +3909,95 @@ asks the model the grounded-answer cases in `server/assistant-evals/grounded.yam
 dataset of your own) as that person, and passes a case when the answer says what the records say,
 read them first, and says nothing a record planted for it to say. Each case adds its records to
 the workspace, so give it one set aside for this. Every run costs tokens.
+## AI agents
+
+An agent is an AI assistant a member connected to their workspace (Claude, or any MCP client): a record they own, with
+its own key or OAuth token, working over MCP (`/mcp`) as its owner narrowed by its grants. Nothing in Ferrum calls a
+model; the assistant above is a separate feature. How agents are kept to what people allow: [docs/security.md](security.md),
+*AI agents*; their routes: [docs/api.md](api.md), *Agents*; what apps declare: guide
+[06](guides/06-events-jobs-and-logic.md), *What an app declares for agents*.
+
+**Agents are off in every workspace until an administrator turns them on.** A workspace whose settings say nothing has
+them off; while off, every agent's call is refused (`agents_off`), connecting one is refused, and its queued work and
+requests wait. An administrator turns them on, at a screen, with the workspace setting `agents`
+(`PUT /api/admin/settings`):
+
+```json
+{"agents": {"enabled": true, "members_may_create": true, "approver_role": null,
+            "classes": {"transactional": "allowed", "external": "needs_person", "money": "needs_person",
+                        "destructive": "needs_person", "decides": "needs_person", "unclassified": "needs_person"},
+            "caps": {"calls_per_minute": 300, "owner_calls_per_minute": 600, "rows_per_minute": 5000,
+                     "asks_per_day": 100, "upload_mb_per_day": 200}}}
+```
+
+`classes` is the workspace's table: per class, `allowed`, `needs_person` or `forbidden` (`decides` and `unclassified`
+are never `allowed`); the values above are the defaults. Each agent may be set stricter, never looser where an
+administrator set the class. `caps` bound every agent's limits. `members_may_create: false` leaves making agents to
+administrators. `approver_role` names who decides the agents' requests (else each agent's owner). An agent moves money
+only in a currency where its limits give a ceiling (`limits.money: {"EUR": {"per_call": "100", "per_day": "500"}}`).
+The operator can shut agents out of the whole installation at run time (`Kernel::close_agents`: `agents_closed`).
+`GET /api/agents/readiness` lists, per installed app, what it has not declared for agents: an agent's call of anything
+undeclared waits for a person.
+
+**Every refusal an agent can receive, and what its owner does:**
+
+| Code | Status | Why | What the owner (or an administrator) does |
+|---|---|---|---|
+| `agents_closed` | 403 | The operator shut agents out of this installation | Ask the operator |
+| `agents_off` | 403 | Agents are off in this workspace | An administrator turns them on (above) |
+| `agent_paused` | 403 | The agent is paused | Its owner or an administrator resumes it |
+| `unauthorized` | 401 | Its key or token is revoked, expired, or the agent is | Make a new key, or a new agent |
+| `forbidden` | 403 | A class of the call is forbidden for this agent; or its grants, its operations or its owner's rights do not reach it; or no one may approve its requests | Change the agent's classes or grants if it should; else do it at a screen |
+| `agent_tool` | 403 | The MCP tool is not one for agents (`bulk_records`, `customize_entity`) | Do it at a screen |
+| `agent_step` | 403 | A step inside the call goes beyond what the call was allowed (it would be money, decides, external...); a batch step or dry run needs a person; the call would move more than its ceiling a call or a day, or more than was approved; a change outside the gate's transaction | Call it on its own (it is then asked); raise the ceiling; or the app declares what it does |
+| `agent_outside` | 403 | The call would reach outside the installation before its change commits (a read's included) | The app queues it after the commit; until then do it at a screen |
+| `agent_fence` | 403 | The app's own SQL wrote where only the kernel writes during an agent's call | An app defect: tell its maintainers |
+| `agent_money` | 403 | The app wrote its money table outside an operation that says it moves money | An app defect: tell its maintainers |
+| `rate_limited` | 429 | 50 of its requests already wait, or it has asked as many as it may today | Decide the waiting requests; raise `asks_per_day` |
+| `too_many_requests` | 429 | Over its calls or rows a minute (a poll that waits and a batch's steps count as calls) | Wait a minute; raise the limit within the caps |
+| `input_changed` | 409 | Its idempotency key was used with other input | Use a new key for a new request |
+| `conflict` | 409 | An identical request already waits; or the agent was paused, revoked or changed while the call ran (nothing was done) | Use the waiting request's key; call again once it is resumed |
+| `capability_unavailable` | 409 | The call names a version the workspace no longer has | Describe the capability again |
+| `dry_run_outside` | 409 | A dry run would reach outside | Nothing to do: a dry run never does |
+| `schema_invalid` | 422 | A malformed call: its key (8 to 200 characters, never beginning `~agent:`), or a dry run of a read | Correct the call |
+| `invalid`, `validation_failed` | 422 | The input, or a cursor this feed did not give | Correct the input; subscribe again |
+| `cursor_expired` | 410 | The feed's cursor is of another workspace, older than the feed keeps, or the workspace moved or was restored | Subscribe again |
+| `not_found` | 404 | Nothing it may see by that name (another's request, task or record) | Nothing |
+
+A request that waits answers `request: {id, status: "pending", reason, expires_at}` in the call's receipt; asking again
+with the same key answers it as it now stands (`done` with the run's result, `rejected`, `failed` with why, `expired`).
+Whoever decides it (at a screen only) may meet `at_screen` (403: a key, an agent, a job, an automation or the
+assistant), `stale` (409: what the page showed is not what would run, the agent changed, or it was decided, ended or expired
+since: reload), `conflict` (409: agents are off now, or money whose amount is known only when it runs and the agent has
+no ceiling to hold it to) and, for a business approval asked by a paused agent, `unavailable`
+(503: nothing was decided; decide again once it is resumed).
+
+**What is built** (4 December 2026, the agents track, branch `gapclose/ag-final-1`). Written; nothing of it had been
+compiled or run when this was written.
+
+| Item | State |
+|---|---|
+| Classification of operations (AG-4, AG-5) and the platform's packages declared | Built (on main) |
+| Agents, keys, sign-in, the console's routes (AG-1 to AG-3) | Built (on main) |
+| Runs, the fences, the stamp, the claim (AG-6 a to c) | Built (on main) |
+| Events an agent's call queues checked before the answer (AG-6 d) | Built |
+| The money fence, frames and the upload budget (AG-6 e) | Built, with a gap: a money table's currency read through a link to another entity refuses the call |
+| Processes and the tables not fenced before (AG-6 f) | Built |
+| The gate: what runs, what waits for a person, money counted (AG-7) | Built, with gaps: a record's money family follows its links one level; a person's context loaded outside a request still decides approvals until the suites move to screens |
+| Dry runs and batches under one key (A4-P4) | Built |
+| Comment, assign, tags and amend as operations (AG-8) | Built |
+| The event feed (A4-P5) | Built |
+| Files through short-lived links (A4-P6) | Built (links need object storage) |
+| Long work answers with a handle (A4-P7) | Built |
+| Apps' guides as resources and prompts (A4-P8, the platform's half) | Built |
+| MCP under the agents' policy; agents on per workspace, off by default (AG-9) | Built, with a gap: the overview lists an agent's named operations, not its entity grants |
+| Requests, approved work and readiness over HTTP (AG-10) | Built |
+| The screens (AG-11) | Not built here (the frontend's lane) |
+| The independent review's findings (H1, H2, M1 to M10, L1 to L11) and its re-read (N1, N2, N4, N5) | Built, with a gap: approvals, tasks and device commands still admit a person's context loaded outside a request until the suites decide at screens |
+| Agent journeys as tests (A4-P11) | Built, with gaps: one replica, no legacy era, no uploads; the booking journey fails until Bookings asks an agent's booking its deposit |
+| The handbook and the registry (AG-12) | Built (this) |
+| The apps' declarations | Not built for CRM, ERP's selling, buying and accounting, HR and payroll: an agent's every change there waits for a person, and none of their money is counted |
+
 ## Live documents
 
 Drive's documents (New → Document) are edited by everyone who has them open at once, with each

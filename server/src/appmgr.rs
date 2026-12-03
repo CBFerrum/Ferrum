@@ -441,6 +441,19 @@ impl AppManager {
             .collect())
     }
 
+    /// The guides of the apps enabled in `tenant` (A5.10): each app with `shell.assistant` items as `(id, name, its
+    /// packages, the items)`. From the apps' manifests only (shipped code), never from a workspace's records.
+    pub async fn assistant_guides(&self, tenant: Uuid) -> Result<Vec<(String, String, Vec<String>, Vec<Value>)>> {
+        let apps = self.enabled_apps(tenant).await?;
+        Ok(apps
+            .iter()
+            .filter_map(|a| {
+                let items = a.manifest.contributes.get("shell.assistant").filter(|i| !i.is_empty())?;
+                Some((a.id.clone(), a.manifest.name.clone(), a.manifest.packages.clone(), items.clone()))
+            })
+            .collect())
+    }
+
     /// `GET /api/meta/contributions/{point}`: what the enabled apps contribute to an enabled app's
     /// extension point, each item with its `app` and `version`.
     pub async fn contributions(&self, ctx: &Ctx, point: &str) -> Result<Vec<Value>> {

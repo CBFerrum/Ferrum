@@ -1414,4 +1414,62 @@ async fn scenario() {
     wrong["processes"][0]["nodes"][3]["input"] = json!({"id": "trigger.id", "values.reference": "trigger.id"});
     let e = k.save_release(&admin, &wrong.to_string()).await.unwrap_err();
     assert!(e.to_string().contains("a reference to a Request"), "{e}");
+
+    // ── AG-6 part d: the_processes_sink_answers_its_steps_classes (for an agent, what an event starts or wakes counts as
+    // the classes of the capabilities its release is bound to; an event nothing listens for, nothing) ──
+    use ferrum_meta::agents::Class;
+    let schema = k.registry.schema(admin.tenant).await.unwrap();
+    let mut tx = k.db.tenant_tx(admin.tenant).await.unwrap();
+    let topics = vec!["Request.submitted".to_string(), "Order.deleted".to_string()];
+    let consumers = ferrum_kernel::agent::KernelConsumers::load(&k, &mut tx, &schema, admin.tenant, Some(topics)).await.unwrap();
+    tx.commit().await.unwrap();
+    let started = consumers.event_classes("Request.submitted", Some("Request"));
+    assert!(started.contains(&Class::Transactional), "its process's steps' classes: {started:?}");
+    assert!(consumers.event_classes("Order.deleted", Some("Order")).is_empty(), "nothing listens for it");
+
+    // ── a_process_keeps_the_agents_origin_at_every_step: each step runs as the agent's queued work after the stop rule;
+    // paused, the step waits (tried again); revoked, the run stops for attention ──
+    let screen = ferrum_testkit::at_screen(&k, &admin).await;
+    let made = k.create_agent(&screen, &json!({"name": "Runner", "owner": admin.user, "classes": {"external": "allowed"}})).await.expect("an agent");
+    let agent: Uuid = made["id"].as_str().unwrap().parse().unwrap();
+    let frozen = format!("{};transactional;-", Uuid::now_v7());
+    let mut tx = k.db.tenant_tx(admin.tenant).await.unwrap();
+    sqlx::query("update logic_run set agent_id = $2, agent_run = $3 where id = $1").bind(run1).bind(agent).bind(&frozen).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let probe = || k.process_invoke(admin.tenant, run1, "agent_probe", "procs.request.read", "1.0.0", json!({"id": r1.to_string()}), false, None);
+    assert!(matches!(probe().await, Ok(Invoked::Done { .. })), "its step runs as the agent's queued work");
+    k.set_agent_state(&screen, agent, "pause").await.unwrap();
+    let waits = probe().await;
+    assert!(matches!(&waits, Err(Error::Unavailable(m)) if m.contains("paused")), "a paused agent's step waits (guard: process-origin): {waits:?}");
+    k.set_agent_state(&screen, agent, "resume").await.unwrap();
+
+    // ── an_agents_wake_holds_a_persons_process_only_until_it_next_waits; a_persons_wake_clears_it (C:U6) ──
+    let woken = || scalar::<Option<Uuid>>(&k, admin.tenant, "select woken_agent from logic_run where id = $1", run1);
+    let correlation = json!(order1.to_string());
+    let wake = |id: i64, agent: Option<Uuid>| OutboxEvent {
+        id,
+        tenant_id: admin.tenant,
+        topic: "Order.updated".into(),
+        entity: Some("Order".into()),
+        record_id: Some(order1),
+        payload: json!({"doc": {"id": order1.to_string()}}),
+        agent_id: agent,
+        agent_run: agent.map(|_| frozen.clone()),
+        ..Default::default()
+    };
+    k.process_register_wait(admin.tenant, run1, "agent_wait_1", "procs.order.updated", &correlation, &json!("P7D")).await.unwrap();
+    k.accept_event(&wake(9_200_001, Some(agent))).await.unwrap();
+    assert_eq!(woken().await, Some(agent), "the agent whose event woke it holds its next steps");
+    k.process_register_wait(admin.tenant, run1, "agent_wait_2", "procs.order.updated", &correlation, &json!("P7D")).await.unwrap();
+    assert_eq!(woken().await, None, "until it next waits (guard: woken-cleared)");
+    k.accept_event(&wake(9_200_002, Some(agent))).await.unwrap();
+    assert_eq!(woken().await, Some(agent));
+    k.process_register_wait(admin.tenant, run1, "agent_wait_3", "procs.order.updated", &correlation, &json!("P7D")).await.unwrap();
+    k.accept_event(&wake(9_200_003, None)).await.unwrap();
+    assert_eq!(woken().await, None, "a person's wake clears it");
+
+    // Revoked: the step is refused, and the run stops for attention, saying why.
+    k.set_agent_state(&screen, agent, "revoke").await.unwrap();
+    let ended = probe().await;
+    assert!(matches!(&ended, Ok(Invoked::Refused { code, message }) if code == "agent_ended" && message.contains("revoked")), "{ended:?}");
 }

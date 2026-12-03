@@ -1273,7 +1273,7 @@ impl Kernel {
             Some(ferrum_meta::Storage::Ext) => format!("ext = jsonb_set(coalesce(ext, '{{}}'::jsonb), array['{field}'], to_jsonb($3::text))"),
             None => return Err(Error::internal("identity field is not stored")),
         };
-        let sql = format!("update {} t set {set} where {}", spot.table, spot.filter(row, "$4"));
+        let sql = format!("/* ferrum:write */ update {} t set {set} where {}", spot.table, spot.filter(row, "$4"));
         let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(ctx.tenant).bind(id).bind(ctx.user);
         if let Some(r) = row {
             q = q.bind(r);

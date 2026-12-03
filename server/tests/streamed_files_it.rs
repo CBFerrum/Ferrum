@@ -328,8 +328,53 @@ async fn scenario() {
         let (size, _, body) = s3.stream(&format!("tenants/{}/{id}", tenants[0]), None).await.unwrap();
         assert_eq!(size, big.len() as u64);
         assert!(axum::body::to_bytes(body, usize::MAX).await.unwrap().as_ref() == big.as_slice(), "copied to the file's key");
+        // a_staged_copy_is_swept_when_its_upload_is_forgotten (S7 F6): sent straight to the bucket, never completed;
+        // once the upload expires, the sweep deletes its staged bytes and any copy at the file's key.
+        let forgotten = up::start(&k, &s3, &admin, 3 * PART_BYTES, new(false)).await.unwrap();
+        let id: uuid::Uuid = forgotten["upload_id"].as_str().unwrap().parse().unwrap();
+        let mut put = reqwest::Client::new()
+            .request(reqwest::Method::from_bytes(forgotten["method"].as_str().unwrap().as_bytes()).unwrap(), forgotten["url"].as_str().unwrap());
+        for (name, value) in forgotten["headers"].as_object().unwrap() {
+            put = put.header(name.as_str(), value.as_str().unwrap());
+        }
+        assert!(put.body(big.clone()).send().await.unwrap().status().is_success());
+        let staged = format!("uploads/{}/{id}", tenants[0]);
+        assert!(s3.exists(&staged).await.unwrap(), "staged in the bucket");
+        let mut tx = k.db.system_tx().await.unwrap();
+        sqlx::query("update file_upload set expires_at = now() - interval '10 minutes' where id = $1").bind(id).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(up::sweep(&k, &s3).await.unwrap() >= 1, "the expired upload is swept");
+        assert!(!s3.exists(&staged).await.unwrap(), "its staged bytes are deleted");
+        assert!(!s3.exists(&format!("tenants/{}/{id}", tenants[0])).await.unwrap(), "and nothing is left at the file's key");
     } else {
         eprintln!("S3: skipped, FERRUM_TEST_S3_ENDPOINT is not set");
     }
     std::fs::remove_dir_all(&root).ok();
+
+    // ── uploads_keep_to_the_budget_and_their_agent (A2-A3 AG-6 e, 2.4 row 16): two uploads at once cannot pass an agent's day
+    // (guard: the conditional update), and the one let through names its agent ──
+    let screen = common::at_screen(&k, &admin).await;
+    let made = k.create_agent(&screen, &serde_json::json!({"name": "Uploader", "limits": {"upload_mb_per_day": 1}})).await.expect("an agent");
+    let agent: uuid::Uuid = made["id"].as_str().unwrap().parse().unwrap();
+    let as_agent = k.agent_ctx(&admin, agent).await.expect("the agent's context");
+    let marked = || ferrum_kernel::Trace { agent: Arc::new(std::sync::OnceLock::from(agent)), ..Default::default() };
+    let part = |n: u32| NewUpload {
+        file_name: format!("part{n}.bin"),
+        content_type: "application/octet-stream".into(),
+        size: 600 * 1024,
+        attach_to: None,
+        parts: true,
+    };
+    let (one, two) = tokio::join!(
+        marked().scope(up::start(&k, &objects, &as_agent, 10 << 20, part(1))),
+        marked().scope(up::start(&k, &objects, &as_agent, 10 << 20, part(2)))
+    );
+    let (passed, over): (Vec<_>, Vec<_>) = [one, two].into_iter().partition(|r| r.is_ok());
+    assert_eq!((passed.len(), over.len()), (1, 1), "one passes the day's megabyte, the other is refused");
+    assert!(matches!(&over[0], Err(Error::Refused { code: "agent_upload_budget", status: 429, .. })), "{:?}", over[0]);
+    let upload: uuid::Uuid = passed[0].as_ref().unwrap()["upload_id"].as_str().unwrap().parse().unwrap();
+    let mut tx = k.db.tenant_tx(tenants[0]).await.unwrap();
+    let by: Option<uuid::Uuid> = sqlx::query_scalar("select agent_id from file_upload where id = $1").bind(upload).fetch_one(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(by, Some(agent), "the upload keeps its agent");
 }

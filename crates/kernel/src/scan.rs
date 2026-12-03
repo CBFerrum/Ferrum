@@ -332,7 +332,11 @@ impl Kernel {
                     .fetch_all(&mut *tx)
                     .await?;
                 let title = format!("A stored file was held back: {name}");
-                let body = format!("The malware scanner found {signature} in it. Delete it or release it under Quarantined files.");
+                let at = chrono::Utc::now().format("%Y-%m-%d %H:%M UTC");
+                let body = format!(
+                    "The malware scanner found {signature} in it. Delete it or release it under Quarantined files. \
+                     Copies exported or cached before {at} may still hold the file."
+                );
                 for admin in admins {
                     crate::notify::send(&mut tx, tenant, admin, &title, Some(&body), None, None).await?;
                 }

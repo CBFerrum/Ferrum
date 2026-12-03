@@ -34,6 +34,8 @@ pub mod store;
 pub mod tasks;
 pub mod telemetry;
 pub mod zone;
+// Files over MCP through short-lived links (A4-P6).
+pub mod files_mcp;
 
 /// Document postings run deep chains of async hooks; generous stacks keep unoptimized builds
 /// (and unusually deep customizations) far from the default 2 MiB limit. Untouched stack pages

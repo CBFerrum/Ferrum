@@ -80,6 +80,11 @@ impl ApiError {
             }
             // A confirmation of one change names it (crate::controls::confirm_change, A11 R24): the web app's prompt shows it.
             Error::Refused { code: "step_up", pointer: Some(change), .. } => json!({"error": "step_up", "message": e.to_string(), "change": change}),
+            // A page of an older interface (S13 P1): which app, the version the page has and the one it needs.
+            Error::Refused { code: "ui_outdated", pointer: Some(p), .. } => {
+                let v: serde_json::Value = serde_json::from_str(p).unwrap_or_default();
+                json!({"error": "ui_outdated", "code": "ui_outdated", "message": e.to_string(), "app": v["app"], "have": v["have"], "need": v["need"]})
+            }
             Error::Refused { pointer: Some(pointer), .. } => json!({"error": e.code(), "message": e.to_string(), "pointer": pointer}),
             _ => json!({"error": e.code(), "message": e.to_string()}),
         };

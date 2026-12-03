@@ -186,10 +186,12 @@ async fn run(
     inv.effect_key = headers.get("idempotency-key").and_then(|v| v.to_str().ok()).map(str::to_string);
     inv.version = version;
     if dry {
-        // A4-P4's dry run: it runs in its transaction and rolls back; nothing is claimed, sent or stored.
+        // A4-P4's dry run (`Kernel::invoke_dry`): it runs in its transaction and rolls back; nothing is claimed, sent or
+        // stored, and it names only what the caller may read (N4). A refusal inside it is its answer (`refused`).
         let d = k.invoke_dry(ctx, inv).await?;
         return Ok(json!({
             "capability": id, "dry_run": true, "result": d.result, "changes": d.changes, "events": d.events, "would_repeat": d.would_repeat,
+            "refused": d.refused,
         }));
     }
     let receipt = k.invoke(ctx, inv).await?;

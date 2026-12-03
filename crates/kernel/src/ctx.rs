@@ -461,6 +461,19 @@ impl PermSet {
         Some(out)
     }
 
+    /// This set with one more unconditional grant of action `action` of `entity`, exactly what a packaged rule
+    /// `{entity, actions: [action]}` loads to (N2: an app's declared, granted use of another app's query). `narrowed`,
+    /// the zone's limit and everything else as they were.
+    pub(crate) fn granting_action(&self, entity: &str, action: &str) -> PermSet {
+        let mut set = self.clone();
+        let whole = Grant { owner: false, condition: Vec::new(), ranges: Vec::new(), via: None };
+        let named = set.entities.entry(entity.to_string()).or_default().actions.entry(action.to_string()).or_default();
+        if !named.contains(&whole) {
+            named.push(whole);
+        }
+        set
+    }
+
     /// The grants of the rules naming action `action` of `entity` (`None`: none names it).
     pub fn action_grants(&self, entity: &str, action: &str) -> Option<Vec<Grant>> {
         if !self.sees(entity) {
@@ -667,8 +680,10 @@ pub enum Made {
     Key,
     /// An automation, as the administrator who saved it.
     Automation,
-    /// Work queued earlier, as its creator or the system; also any context loaded outside a request.
+    /// A context loaded outside a request (`Kernel::load_ctx`): schedules, tasks, tests.
     Job,
+    /// Work queued earlier, run as its creator or the system (a job): never a person deciding (review M4).
+    Queued,
     /// An approved action completing, as its requester.
     Approval,
     /// The assistant or an MCP client acting for a person.
@@ -723,6 +738,20 @@ impl Ctx {
             && self.egress.is_none()
             && self.agent.is_none()
             && crate::db::Trace::agent().is_none()
+    }
+
+    /// Refused (403 `at_screen`) when no person decides (A2-A3 2.3, AG-7): an agent (by its context or its request's trace),
+    /// a program with a person's key (the owner's own included), the assistant, an automation or an approval completing.
+    // ponytail: a context loaded outside a request (`Made::Job`, what suites decide with) still passes; `person_only`
+    // replaces this once the suites decide through `testkit::at_screen`. Queued work, a person's own job included, never.
+    pub fn decides_as_person(&self, what: &str) -> Result<()> {
+        let program = matches!(self.made, Made::Key | Made::Assistant | Made::Automation | Made::Approval | Made::Agent | Made::Queued);
+        // Nor the system, an app's own context, or one under a data policy (review M4): what `at_screen` ignores too.
+        let raised = self.is_system || self.app.is_some() || self.egress.is_some();
+        match program || raised || self.agent.is_some() || crate::db::Trace::agent().is_some() {
+            true => Err(Error::Refused { code: "at_screen", status: 403, message: format!("{what} is done by a person at a screen"), pointer: None }),
+            false => Ok(()),
+        }
     }
 
     /// Refused (403 `at_screen`) unless [`Ctx::at_screen`]: a decision only a person makes (A2-A3 2.3), `what` saying
@@ -833,7 +862,7 @@ impl Ctx {
 
     /// Today's date where the workspace is — documents dated "today" use this, not UTC.
     pub fn today(&self) -> chrono::NaiveDate {
-        self.now_local().date_naive()
+        today_in(&self.schema.timezone)
     }
 
     /// The `user` of an expression evaluated ON A RECORD (a field's default or computation, a validation,
@@ -1570,6 +1599,12 @@ impl RowScope {
 }
 
 /// Now in an IANA time zone; unknown zones fall back to UTC.
+/// Today's date in time zone `tz` (a workspace's; UTC when unset or unknown): [`Ctx::today`], and the day an agent's
+/// queued work counts its money on, so one agent's day is one row (review N4).
+pub fn today_in(tz: &str) -> chrono::NaiveDate {
+    local_now(tz).date_naive()
+}
+
 pub fn local_now(tz: &str) -> chrono::DateTime<chrono::FixedOffset> {
     let utc = chrono::Utc::now();
     match tz.parse::<chrono_tz::Tz>() {
@@ -1581,6 +1616,19 @@ pub fn local_now(tz: &str) -> chrono::DateTime<chrono::FixedOffset> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review M4: no program decides as a person: the system, an app's context, one under a data policy, a key.
+    #[test]
+    fn decides_as_person_refuses_the_system_apps_and_programs() {
+        let system = Ctx::system(uuid::Uuid::nil(), Arc::new(Schema::default()));
+        let job = Ctx { made: Made::Job, is_system: false, app: None, egress: None, ..system.clone() };
+        assert!(job.decides_as_person("x").is_ok(), "a person's context loaded for work as before");
+        assert!(system.decides_as_person("x").is_err(), "the system (guard: decides-raised)");
+        assert!(Ctx { app: Some("crm".into()), ..job.clone() }.decides_as_person("x").is_err(), "an app's own context");
+        assert!(job.for_provider(Egress::default()).decides_as_person("x").is_err(), "the assistant");
+        assert!(Ctx { made: Made::Key, ..job.clone() }.decides_as_person("x").is_err(), "a key");
+        assert!(Ctx { made: Made::Queued, ..job }.decides_as_person("x").is_err(), "a person's own queued job (guard: decides-queued)");
+    }
 
     fn decl(items: &[(&str, &[&str])]) -> BTreeMap<String, BTreeSet<String>> {
         items.iter().map(|(e, a)| (e.to_string(), a.iter().map(|s| s.to_string()).collect())).collect()

@@ -293,3 +293,152 @@ fn list_results_carry_ttl_and_cache_scope() {
         assert_eq!(tool_names(&modern("tools/list", json!({}), None).await), tool_names(&modern("tools/list", json!({}), None).await));
     });
 }
+
+fn prompt_text(r: &Reply) -> String {
+    body(r)["result"]["messages"][0]["content"]["text"].as_str().unwrap_or_default().to_string()
+}
+
+#[test]
+fn erp_prompts_are_gone_and_explain_record_stays() {
+    run(async {
+        // ERP's own prompts are its `shell.assistant` suggestions now (A5.10); the platform keeps one generic prompt.
+        let r = legacy("2025-11-25", "prompts/list", json!({})).await;
+        let names: Vec<String> = body(&r)["result"]["prompts"].as_array().expect("prompts").iter().map(|p| p["name"].as_str().unwrap().to_string()).collect();
+        assert!(names.iter().any(|n| n == "explain-record"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "record-sale" || n == "month-end-review"), "{names:?}");
+        let r = legacy("2025-11-25", "prompts/get", json!({"name": "record-sale", "arguments": {"customer": "Initech", "items": "2 staplers"}})).await;
+        assert_eq!(code(&r), Some(-32602), "an unknown prompt: {:?}", r.body);
+        let r = legacy("2025-11-25", "prompts/get", json!({"name": "explain-record", "arguments": {"entity": "Company"}})).await;
+        assert_eq!(code(&r), Some(-32602), "a required argument is asked: {:?}", r.body);
+    });
+}
+
+#[test]
+fn optional_prompt_args_are_not_filled_with_company() {
+    run(async {
+        let r = legacy("2025-11-25", "prompts/get", json!({"name": "explain-record", "arguments": {"entity": "Company", "id": "c-1"}})).await;
+        let text = prompt_text(&r);
+        assert!(text.contains("Explain Company c-1"), "{text}");
+        // Every prompt, its optional arguments left out: nothing is guessed in their place.
+        let r = legacy("2025-11-25", "prompts/list", json!({})).await;
+        for p in body(&r)["result"]["prompts"].as_array().expect("prompts") {
+            let given: serde_json::Map<String, Value> = p["arguments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|a| a["required"] == json!(true))
+                .map(|a| (a["name"].as_str().unwrap().to_string(), json!("given")))
+                .collect();
+            let got = legacy("2025-11-25", "prompts/get", json!({"name": p["name"], "arguments": given})).await;
+            let text = prompt_text(&got);
+            assert!(!text.is_empty() && !text.contains("company"), "{}: {text}", p["name"]);
+        }
+    });
+}
+
+// ───────────── A4-P7: long work answers with a handle ─────────────
+
+/// `bulk_records` on companies no one has, under `key`: a queued job, its handle in the answer, as the legacy era gives it.
+async fn bulk(key: &str) -> Value {
+    let args =
+        json!({"entity": "Company", "filters": [["company_name", "=", "nobody's"]], "op": {"op": "update", "values": {"abbr": "NB"}}, "idempotency_key": key});
+    let r = legacy("2025-11-25", "tools/call", json!({"name": "bulk_records", "arguments": args})).await;
+    assert_eq!(body(&r)["result"]["isError"], json!(false), "{:?}", r.body);
+    body(&r)["result"]["structuredContent"]["task"].clone()
+}
+
+fn job_of(task: &Value) -> uuid::Uuid {
+    task["taskId"].as_str().and_then(|t| t.strip_prefix("job:")).and_then(|j| j.parse().ok()).unwrap_or_else(|| panic!("a job handle: {task}"))
+}
+
+async fn job_sql(sql: &str, job: uuid::Uuid) {
+    let w = world().await;
+    let mut tx = w.k.db.tenant_tx(w.ctx.tenant).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(sql.to_string())).bind(job).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[test]
+fn bulk_records_returns_a_task_handle() {
+    run(async {
+        let task = bulk("p7-bulk-0001").await;
+        job_of(&task);
+        assert_eq!((task["status"].clone(), task["pollIntervalMs"].clone()), (json!("working"), json!(2000)), "{task}");
+        let again = bulk("p7-bulk-0001").await;
+        assert_eq!(again["taskId"], task["taskId"], "the same key answers the same job");
+        let r = legacy("2025-11-25", "tools/call", json!({"name": "get_task", "arguments": {"task": task["taskId"]}})).await;
+        assert_eq!(body(&r)["result"]["structuredContent"]["taskId"], task["taskId"], "{:?}", r.body);
+    });
+}
+
+#[test]
+fn create_task_result_only_when_client_declares_extension() {
+    run(async {
+        let args = json!({"name": "bulk_records", "arguments": {"entity": "Company", "filters": [], "op": {"op": "update", "values": {"abbr": "X"}}, "idempotency_key": "p7-declared-1"}});
+        let mut declared = args.clone();
+        declared["_meta"] = meta();
+        declared["_meta"]["io.modelcontextprotocol/clientCapabilities"] = json!({"extensions": {"io.modelcontextprotocol/tasks": {}}});
+        let r = post(modern_headers("tools/call", Some("bulk_records")), json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": declared})).await;
+        let result = &body(&r)["result"];
+        assert_eq!((result["resultType"].clone(), result["status"].clone()), (json!("task"), json!("working")), "a CreateTaskResult: {result}");
+        assert_eq!(result["ttlMs"], json!(604_800_000u64));
+        let r = modern("tools/call", args, Some("bulk_records")).await;
+        let result = &body(&r)["result"];
+        assert_eq!(result["resultType"], json!("complete"), "{result}");
+        assert!(result["structuredContent"]["task"]["taskId"].as_str().is_some_and(|t| t.starts_with("job:")), "an ordinary result with the task: {result}");
+    });
+}
+
+#[test]
+fn tasks_get_maps_job_states() {
+    run(async {
+        let job = job_of(&bulk("p7-states-01").await);
+        let get = || async { body(&legacy("2025-11-25", "tasks/get", json!({"taskId": format!("job:{job}")})).await).clone() };
+        assert_eq!(get().await["result"]["status"], json!("working"), "queued");
+        job_sql("update job set status = 'running', progress = '{\"done\": 3}' where id = $1", job).await;
+        let running = get().await;
+        assert_eq!(running["result"]["status"], json!("working"), "{running}");
+        assert!(running["result"]["statusMessage"].as_str().is_some_and(|m| m.contains('3')), "{running}");
+        job_sql("update job set status = 'done', result = '{\"changed\": 3}', finished_at = now() where id = $1", job).await;
+        let done = get().await;
+        assert_eq!((done["result"]["status"].clone(), done["result"]["result"].clone()), (json!("completed"), json!({"changed": 3})), "{done}");
+        job_sql("update job set status = 'failed', last_error = 'the disk is full' where id = $1", job).await;
+        let failed = get().await;
+        assert_eq!((failed["result"]["status"].clone(), failed["result"]["error"]["message"].clone()), (json!("failed"), json!("the disk is full")));
+        job_sql("update job set status = 'cancelled' where id = $1", job).await;
+        assert_eq!(get().await["result"]["status"], json!("cancelled"));
+        let r = legacy("2025-11-25", "tasks/update", json!({"taskId": format!("job:{job}")})).await;
+        assert_eq!(code(&r), Some(-32602), "a task takes no input");
+    });
+}
+
+#[test]
+fn another_persons_task_is_not_found() {
+    run(async {
+        let w = world().await;
+        let job = job_of(&bulk("p7-another-1").await);
+        w.k.create_user(&w.ctx, "other@protocol.test", "Other", Some("Correct-Horse-9"), &[], false).await.expect("another person");
+        let s = w.k.login("protocol", "other@protocol.test", "Correct-Horse-9").await.expect("login");
+        let other = w.k.load_ctx(w.ctx.tenant, s.user, Some(s.token_version), "protocol-it".into()).await.expect("ctx");
+        let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "tasks/get", "params": {"taskId": format!("job:{job}")}});
+        let r = ferrum_mcp::serve(&w.k, &other, legacy_headers("2025-11-25"), msg.to_string().as_bytes(), &[]).await;
+        assert_eq!(code(&r), Some(-32602), "no such task (guard: owner-only-task): {:?}", r.body);
+        let msg = json!({"jsonrpc": "2.0", "id": 2, "method": "tasks/cancel", "params": {"taskId": format!("job:{job}")}});
+        let r = ferrum_mcp::serve(&w.k, &other, legacy_headers("2025-11-25"), msg.to_string().as_bytes(), &[]).await;
+        assert_eq!(code(&r), Some(-32602), "nor cancelled by them: {:?}", r.body);
+    });
+}
+
+#[test]
+fn tasks_cancel_sets_cancel_requested() {
+    run(async {
+        let w = world().await;
+        let job = job_of(&bulk("p7-cancel-01").await);
+        let r = legacy("2025-11-25", "tasks/cancel", json!({"taskId": format!("job:{job}")})).await;
+        assert!(body(&r)["result"]["taskId"].is_string(), "{:?}", r.body);
+        let mut tx = w.k.db.tenant_tx(w.ctx.tenant).await.unwrap();
+        let asked: bool = sqlx::query_scalar("select cancel_requested from job where id = $1").bind(job).fetch_one(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(asked, "the job was asked to stop (guard: cancel-requested)");
+    });
+}
