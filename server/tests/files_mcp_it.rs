@@ -309,6 +309,6 @@ fn an_agent_attaches_files_only_through_the_gate() {
         .unwrap();
         tx.commit().await.unwrap();
         let done = trace.scope(ferrum_server::objects::complete(k, &unsigned().objects, &actx, upload)).await;
-        assert!(matches!(&done, Err(Error::NotFound(_))), "not its own upload (guard: agent-own-upload): {done:?}");
+        assert!(matches!(&done, Err(Error::NotFound(what)) if what == "upload"), "not its own upload (guard: agent-own-upload): {done:?}");
     });
 }
