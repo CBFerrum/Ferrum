@@ -652,7 +652,7 @@ impl Kernel {
     pub async fn call_tx(&self, handle: &Vault, ctx: &Ctx, tx: &mut Tx, inv: &Invocation) -> Result<Receipt> {
         let app = handle.given(self)?;
         let catalog = self.registry.catalog();
-        let ranges: Vec<&str> = ctx
+        let uses: Vec<&ferrum_meta::UseDef> = ctx
             .schema
             .packages
             .iter()
@@ -660,14 +660,20 @@ impl Kernel {
             .filter_map(|p| catalog.package(p))
             .flat_map(|p| &p.manifest.uses)
             .filter(|u| u.capability == inv.capability)
-            .map(|u| u.version.as_str())
             .collect();
+        let ranges: Vec<&str> = uses.iter().map(|u| u.version.as_str()).collect();
         if ranges.is_empty() {
             return Err(refused(Code::PermissionDenied, format!("{app} does not use {} here: none of its packages installed declares it", inv.capability)));
         }
         // The calling app, named on the context its operation runs with (BD-83); effects inside it name none.
         let system = Ctx { app: Some(app.to_string()), ..crate::actions::system(ctx) };
-        let cap = self.capability_as(&system, &inv.capability, false)?;
+        let cap = match self.capability_as(&system, &inv.capability, false) {
+            // An optional use of an app not installed here: the caller reads this as "absent" (nothing was written).
+            Err(Error::Refused { code, .. }) if code == Code::CapabilityUnavailable.as_str() && uses.iter().any(|u| u.optional) => {
+                return Err(refused(Code::CapabilityUnavailable, format!("{} is not installed here", inv.capability)));
+            }
+            found => found?,
+        };
         let installed = semver::Version::parse(&cap.version).ok();
         let within = |range: &&str| semver::VersionReq::parse(range).is_ok_and(|r| installed.as_ref().is_some_and(|v| r.matches(v)));
         if !ranges.iter().any(within) {

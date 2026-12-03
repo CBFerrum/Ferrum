@@ -188,9 +188,59 @@ async fn receipts(ws: &Workspace) -> Vec<(Option<String>, Option<Uuid>, String)>
     rows
 }
 
+/// The scenarios each empty the one database, so they take turns.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial(f: impl std::future::Future<Output = ()> + Send + 'static) {
+    let _one = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    run(f);
+}
+
 #[test]
 fn an_app_calls_what_it_declared_for_the_person_it_acts_for() {
-    run(scenario());
+    serial(scenario());
+}
+
+/// A site that works without the carrier: its use of shipping is optional, and it does not depend on the carrier.
+const SITE: &str = "package: site\nversion: 0.1.0\ndepends: [core]\nuses:\n  - {capability: carrier.parcel.ship, version: '^1.2', optional: true}\n";
+
+fn site_packages() -> Result<Vec<Package>, MetaError> {
+    load(&[("package.yaml", SITE)])
+}
+
+#[test]
+fn an_optional_use_of_an_absent_app_answers_unavailable() {
+    serial(async {
+        let apps = [app("carrier", carrier_packages, carrier_register), app("site", site_packages, nothing_registered)];
+        let kit = Kit::boot(&database("FERRUM_TEST_DATABASE_URL"), &apps).await;
+        let ws = kit.workspace("bare", &["site"], Value::Null).await;
+        assert!(!ws.admin.schema.packages.iter().any(|p| p == "carrier"), "the optional use installed nothing");
+        let pat = ws.user("pat@bare.test", &[]).await;
+        let inv = Invocation::new("carrier.parcel.ship", json!({"id": Uuid::new_v4(), "params": {"carrier": "DHL"}})).key("order-1");
+        let mut tx = kit.k.db.tenant_tx(ws.tenant).await.unwrap();
+        let answer = kit.k.call_tx(&kit.vault("site"), &pat, &mut tx, &inv).await;
+        refused(answer, "capability unavailable", "carrier.parcel.ship is not installed here");
+        // Nothing was written, and the caller's transaction carries on.
+        let receipts: i64 = sqlx::query_scalar("select count(*) from logic_effect").fetch_one(&mut *tx).await.expect("the transaction is usable");
+        assert_eq!(receipts, 0, "no receipt");
+        tx.commit().await.expect("the caller commits");
+    });
+}
+
+#[test]
+fn an_optional_use_of_an_installed_app_runs() {
+    serial(async {
+        let apps = [app("carrier", carrier_packages, carrier_register), app("site", site_packages, nothing_registered)];
+        let kit = Kit::boot(&database("FERRUM_TEST_DATABASE_URL"), &apps).await;
+        let ws = kit.workspace("both", &["site", "carrier"], Value::Null).await;
+        let pat = ws.user("pat@both.test", &[]).await;
+        let parcel = kit.k.insert(&ws.admin, "Parcel", obj(json!({"title": "Box 1"}))).await.unwrap();
+        let inv = Invocation::new("carrier.parcel.ship", json!({"id": uid(&parcel), "params": {"carrier": "DHL"}})).key("order-1");
+        let done = call(&kit, "site", &pat, inv).await.expect("as a plain use");
+        assert_eq!(done.effect_key.as_deref(), Some("site:order-1"));
+        assert!(!done.result["shipment"].is_null(), "{done:?}");
+        assert_eq!(receipts(&ws).await, vec![(Some("site".into()), Some(pat.user), "site:order-1".to_string())]);
+    });
 }
 
 async fn scenario() {

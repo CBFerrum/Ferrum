@@ -305,7 +305,8 @@ impl Catalog {
                     return invalid(format!("{name}: uses {id}: a capability's id is {{package}}.{{entity}}.{{operation}}"));
                 }
                 let package = id.split('.').next().unwrap_or_default();
-                if !deps.iter().any(|d| d == package) {
+                // An optional use names an app that may be absent: it is no requirement, so no dependency is asked for.
+                if !u.optional && !deps.iter().any(|d| d == package) {
                     return invalid(format!("{name}: uses {id}, of {package}, which is not a package it depends on"));
                 }
                 if semver::VersionReq::parse(&u.version).is_err() {
@@ -1869,6 +1870,19 @@ mod tests {
         assert!(refused("holds", "[{capability: holds.hold.place, version: ''}]").contains("not a range"));
         let unknown = serde_yaml::from_str::<PackageManifest>("{package: shop, version: '1', uses: [{capability: holds.hold.place, version: '1', as: admin}]}");
         assert!(unknown.unwrap_err().to_string().contains("unknown field"), "a use says nothing more");
+    }
+
+    #[test]
+    fn an_optional_use_needs_no_dependency() {
+        assert!(with_uses("core", "[{capability: holds.hold.place, version: '^0.1', optional: true}]").is_ok(), "the provider may be absent");
+        let plain = with_uses("core", "[{capability: holds.hold.place, version: '^0.1'}]").unwrap_err().to_string();
+        assert!(plain.contains("not a package it depends on"), "without optional, refused as before: {plain}");
+        let shape = with_uses("core", "[{capability: holds.place, version: '^0.1', optional: true}]").unwrap_err().to_string();
+        assert!(shape.contains("{package}.{entity}.{operation}"), "the id must still parse: {shape}");
+        let range = with_uses("core", "[{capability: holds.hold.place, version: latest, optional: true}]").unwrap_err().to_string();
+        assert!(range.contains("not a range"), "{range}");
+        let m: PackageManifest = serde_yaml::from_str("{package: shop, version: '1', uses: [{capability: holds.hold.place, version: '1'}]}").unwrap();
+        assert!(!serde_json::to_string(&m.uses).unwrap().contains("optional"), "left out when false");
     }
 
     #[test]

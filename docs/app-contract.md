@@ -136,6 +136,12 @@ The catalog refuses a use of a package it does not depend on, and a version that
 lists the uses with the app's other permissions, and an upgrade that adds one asks again; disabling the app takes its
 packages, and with them its uses, away.
 
+**A use the app works without.** `optional: true` on a use (`{capability: forms.form.is_published, version: "^0.9",
+optional: true}`) needs no dependency: the package loads and installs where the provider is not installed. There a
+call answers `capability_unavailable` ("forms.form.is_published is not installed here"), writes nothing and leaves the
+caller's transaction usable: read it as "absent". Where the provider is installed, the call is as a plain use's. The
+id must still be `{package}.{entity}.{operation}` and the version a range.
+
 **Calling it**, in the caller's transaction, with the vault handle the app's registration took:
 
 ```rust

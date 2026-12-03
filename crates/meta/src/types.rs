@@ -117,6 +117,11 @@ pub struct UseDef {
     pub capability: String,
     /// The versions of it the app was built for, a semver range (`^0.6`): another installed version is not called.
     pub version: String,
+    /// The app works without it: the package need not depend on the provider, and a call where the provider is not
+    /// installed answers `capability_unavailable` ("{capability} is not installed here"), which the caller reads as
+    /// "absent". Where it is installed, everything is as a plain use.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
 }
 
 /// A package's approval policy on submitting or cancelling its documents, or on one of its entities' actions
