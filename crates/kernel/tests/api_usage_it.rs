@@ -300,3 +300,43 @@ fn recording_redacts_by_the_declaration_overlays_rows_and_platform_operations() 
         assert!(redact_input(s, "till.nothing.read", &json!({"id": 1})).is_none(), "an unmapped body recorded");
     });
 }
+
+/// Review N10: recorded bodies are gone 24 hours after they were written, not at the next daily upkeep: never read past
+/// their day, and removed by the sweep that runs each minute.
+#[test]
+fn recorded_bodies_leave_24_hours_after_they_were_written() {
+    run(async {
+        let kit = Kit::boot(&database("FERRUM_TEST_DATABASE_URL"), &apps()).await;
+        let (k, ws) = (kit.k.clone(), kit.workspace("bodies", &["till"], Value::Null).await);
+        let id = key(&k, &ws.admin, None).await;
+        let admin = screen(&ws.admin);
+        k.set_key_log(&admin, KeyKind::Secret, id, 1).await.unwrap();
+        let input = json!({"id": Uuid::now_v7(), "params": {"note": "kept a day"}});
+        for _ in 0..2 {
+            k.note_call(Call {
+                recording: true,
+                input: Some(&input),
+                output: Some(&json!({"result": {"ok": true}})),
+                ..call(ws.tenant, id, "till.tab.pay", 200)
+            })
+            .await;
+        }
+        k.flush_api_usage().await.unwrap();
+        // One written a minute past its day, one a minute short of it.
+        let mut tx = k.db.system_tx().await.unwrap();
+        let ids: Vec<i64> = sqlx::query_scalar("select id from api_call where key_id = $1 order by id").bind(id).fetch_all(&mut *tx).await.unwrap();
+        sqlx::query("update api_call set at = now() - interval '24 hours 1 minute' where id = $1").bind(ids[0]).execute(&mut *tx).await.unwrap();
+        sqlx::query("update api_call set at = now() - interval '23 hours 59 minutes' where id = $1").bind(ids[1]).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        // Guard: `api_calls` reads no body past its day, before any sweep.
+        let calls = k.api_calls(&admin, Some(id), None, 200).await.unwrap();
+        assert_eq!(calls.iter().filter(|c| c.get("input").is_some()).count(), 1, "a body read past its day: {calls:?}");
+        // Guard: `forget_bodies` (each minute) removes it from the table.
+        k.forget_bodies().await.unwrap();
+        let mut tx = k.db.system_tx().await.unwrap();
+        let kept: Vec<bool> =
+            sqlx::query_scalar("select input is not null from api_call where key_id = $1 order by id").bind(id).fetch_all(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(kept, vec![false, true], "a body kept past its day");
+    });
+}

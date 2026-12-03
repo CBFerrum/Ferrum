@@ -309,6 +309,9 @@ impl Kernel {
                 if let Err(e) = k.flush_api_usage().await {
                     tracing::warn!("the API's usage was not written: {e}");
                 }
+                if let Err(e) = k.forget_bodies().await {
+                    tracing::warn!("recorded bodies past their day were not removed: {e}");
+                }
             }
         })
     }
@@ -558,7 +561,9 @@ impl Kernel {
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         let rows: Vec<Value> = sqlx::query_scalar(
             "select jsonb_build_object('id', c.id::text, 'at', c.at, 'key', c.key_id, 'operation', c.operation, 'method', c.method, \
-               'http', c.status, 'error', c.code, 'message', c.message, 'duration_ms', c.ms, 'input', c.input, 'output', c.output) \
+               'http', c.status, 'error', c.code, 'message', c.message, 'duration_ms', c.ms, \
+               'input', case when c.at > now() - interval '24 hours' then c.input end, \
+               'output', case when c.at > now() - interval '24 hours' then c.output end) \
              from api_call c where c.tenant_id = $1 and ($2::uuid is null or c.key_id = $2) and c.status between $3 and $4 \
                and ($5 or c.key_id in (select id from api_key where tenant_id = $1 and user_id = $6)) \
              order by c.at desc, c.id desc limit $7",
@@ -641,13 +646,22 @@ impl Kernel {
         self.flush_api_usage().await?;
         let mut tx = self.db.system_tx().await?;
         let old = sqlx::query("delete from api_call where at < now() - interval '7 days'").execute(&mut *tx).await?.rows_affected();
-        let bodies =
-            sqlx::query("update api_call set input = null, output = null where at < now() - interval '24 hours' and (input is not null or output is not null)")
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
         tx.commit().await?;
-        Ok(old + bodies + self.tell_deprecated().await?)
+        Ok(old + self.forget_bodies().await? + self.tell_deprecated().await?)
+    }
+
+    /// Removes recorded bodies 24 hours after they were written (review N10): run each minute with the usage's flush,
+    /// and never read past their day in the meantime (`api_calls`).
+    pub async fn forget_bodies(&self) -> Result<u64> {
+        let mut tx = self.db.system_tx().await?;
+        let n = sqlx::query(
+            "update api_call set input = null, output = null where at <= now() - interval '24 hours' and (input is not null or output is not null)",
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(n)
     }
 
     async fn tell_deprecated(&self) -> Result<u64> {
