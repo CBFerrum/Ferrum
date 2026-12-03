@@ -337,3 +337,34 @@ fn an_ended_sandbox_counts_until_the_upkeep_deletes_it() {
         w.k.request_sandbox(&screen(&w), "acme-again", until, 1, None).await.expect("asked once the ended one is gone");
     });
 }
+
+/// N4: the feed over REST is staff's and programs' with keys. No credential, a publishable key and a customer token get
+/// what an unknown route answers; and no event of an app switched off is read.
+#[test]
+#[serial]
+fn the_feed_answers_outside_callers_as_an_unknown_route_and_skips_off_apps() {
+    run(|| async {
+        let w = World::new().await;
+        let pk = w.storefront().await;
+        let ann = w.portal_person("ann@x.test").await;
+        let (token, _) = w.customer(&pk, ann).await;
+        let (unknown, _, said) = w.call(Method::GET, "/api/no-such-route", Cred::Bearer(&pk), &[], None).await;
+        // Guard: `reader` in events.rs.
+        for (who, cred) in [("no one", Cred::None), ("a publishable key", Cred::Bearer(&pk)), ("a customer token", Cred::Bearer(&token))] {
+            let (status, _, body) = w.call(Method::GET, "/api/events/head", cred, &[], None).await;
+            assert_eq!((status, &body), (unknown, &said), "the feed answered {who} otherwise than an unknown route");
+        }
+        // Staff read the shop's events while it is open to programs, and none once it is off.
+        let (status, _, head) = w.call(Method::GET, "/api/events/head", Cred::Cookie(&w.cookie), &[], None).await;
+        assert_eq!(status, StatusCode::OK, "{head}");
+        let cursor = head["cursor"].as_str().expect("a cursor").to_string();
+        item(&w, "Bolt").await;
+        let items = |page: &Value| page["events"].as_array().into_iter().flatten().filter(|e| e["entity"] == json!("Item")).count();
+        let (_, _, page) = w.call(Method::GET, &format!("/api/events?cursor={cursor}&limit=50"), Cred::Cookie(&w.cookie), &[], None).await;
+        assert_eq!(items(&page), 1, "{page}");
+        w.level("shop", "off").await;
+        let (_, _, page) = w.call(Method::GET, &format!("/api/events?cursor={cursor}&limit=50"), Cred::Cookie(&w.cookie), &[], None).await;
+        // Guard: the `api_event_off` filter in `poll`.
+        assert_eq!(items(&page), 0, "an off app's event read: {page}");
+    });
+}

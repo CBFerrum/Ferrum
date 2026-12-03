@@ -1,18 +1,31 @@
 //! The event feed over REST (gapclose/design/A11-app-apis.md 2.4 "Events", 2.10; API-7): A4-P5's feed, as MCP's
-//! `subscribe` and `poll_events` are, for programs with a secret key. Never through a key narrowed to apps or operations:
-//! the feed reads by row scope alone, so such a key is refused here (403) by the extractor, as everywhere but the
-//! capability door (BD-85).
+//! `subscribe` and `poll_events` are, for staff and programs with a secret key. Never through a key narrowed to apps or
+//! operations: the feed reads by row scope alone, so such a key is refused here (403) by the extractor, as everywhere but
+//! the capability door (BD-85). Anyone else (no credential, a customer token, a publishable key, an outside person at a
+//! portal screen) gets what an unknown route answers, and no event of an app switched off is read (N4).
 
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult};
 use crate::extract::Auth;
 use crate::state::app_state;
 use axum::Json;
 use axum::extract::{Query, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use ferrum_kernel::{Ctx, Error};
 use loco_rs::app::AppContext;
 use loco_rs::controller::Routes;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
+
+/// The feed's reader: staff or a program with a key. Anyone else is answered as an unknown route is (a bare 404), so the
+/// feed's existence tells them nothing; a narrowed key keeps the extractor's 403.
+fn reader(auth: Result<Auth, ApiError>) -> Result<Ctx, Response> {
+    match auth {
+        Ok(Auth(ctx)) if !ctx.outside => Ok(ctx),
+        Ok(_) | Err(ApiError(Error::Unauthorized(_))) => Err(StatusCode::NOT_FOUND.into_response()),
+        Err(e) => Err(e.into_response()),
+    }
+}
 
 #[derive(Deserialize)]
 struct HeadQ {
@@ -21,7 +34,11 @@ struct HeadQ {
 }
 
 /// `GET /api/events/head?topics=` → `{cursor}`: where to start reading.
-async fn head(Auth(ctx): Auth, State(app): State<AppContext>, Query(q): Query<HeadQ>) -> ApiResult<Response> {
+async fn head(auth: Result<Auth, ApiError>, State(app): State<AppContext>, Query(q): Query<HeadQ>) -> ApiResult<Response> {
+    let ctx = match reader(auth) {
+        Ok(ctx) => ctx,
+        Err(r) => return Ok(r),
+    };
     let topics: Vec<String> = q.topics.unwrap_or_default().split(',').map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).collect();
     let cursor = app_state(&app)?.kernel.feed_head(&ctx, &topics).await?;
     Ok(Json(json!({"cursor": cursor})).into_response())
@@ -34,9 +51,25 @@ struct PollQ {
     wait_ms: Option<u64>,
 }
 
-/// `GET /api/events?cursor=&limit=&wait_ms=` → `{events, next_cursor}`: the events after `cursor` the caller may see.
-async fn poll(Auth(ctx): Auth, State(app): State<AppContext>, Query(q): Query<PollQ>) -> ApiResult<Response> {
-    Ok(Json(app_state(&app)?.kernel.poll(&ctx, &q.cursor, q.limit, q.wait_ms).await?).into_response())
+/// `GET /api/events?cursor=&limit=&wait_ms=` → `{events, next_cursor}`: the events after `cursor` the caller may see, none
+/// of an app switched off (the cursor still moves past them).
+async fn poll(auth: Result<Auth, ApiError>, State(app): State<AppContext>, Query(q): Query<PollQ>) -> ApiResult<Response> {
+    let ctx = match reader(auth) {
+        Ok(ctx) => ctx,
+        Err(r) => return Ok(r),
+    };
+    let k = &app_state(&app)?.kernel;
+    let mut page = k.poll(&ctx, &q.cursor, q.limit, q.wait_ms).await?;
+    if let Some(events) = page.get_mut("events").and_then(Value::as_array_mut) {
+        let mut kept = Vec::with_capacity(events.len());
+        for ev in events.drain(..) {
+            if !k.api_event_off(ctx.tenant, ev["topic"].as_str().unwrap_or_default(), ev["entity"].as_str()).await? {
+                kept.push(ev);
+            }
+        }
+        *events = kept;
+    }
+    Ok(Json(page).into_response())
 }
 
 pub fn routes() -> Routes {
