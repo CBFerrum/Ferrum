@@ -630,6 +630,7 @@ impl Kernel {
         step("ending what lapsed agents left waiting", self.end_lapsed_agents_waiting().await);
         step("starting backfills", self.start_backfills().await.map(|n| n as u64));
         step("telling administrators of narrowed field groups", self.tell_of_narrowed_groups().await);
+        step("settling message deliveries that stopped mid-call", self.settle_stalled_messages().await);
         step("the vault's upkeep", vault::upkeep(self).await.map(|_| 0));
         let purged = step("purging events", self.purge_old_events(self.settings.event_retention_days).await)
             + step("purging operation receipts", self.purge_receipts().await)

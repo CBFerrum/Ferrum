@@ -118,6 +118,9 @@ pub enum AutomationAction {
         /// Names of `values` that are secret: sent, but kept nowhere once handed over (`messages::Message::secret`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         secret: Vec<String>,
+        /// The in-app body as this notification kind with its default delivery (`messages::Message::notice`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notice: Option<crate::messages::Notice>,
     },
     /// A document from a template (BD-21) for the record, rendered as the workspace holds it, its secret fields left
     /// out; stored on the record in the run's transaction, named by `name` (an expression; else the template's label
@@ -1295,7 +1298,7 @@ pub(crate) async fn execute(
             };
             return Ok(serde_json::json!(crate::messages::send(k, tx, ctx, &m).await?));
         }
-        AutomationAction::Message { template, to, channels, all, values, attachments, secret } => {
+        AutomationAction::Message { template, to, channels, all, values, attachments, secret, notice } => {
             let mut given = Map::new();
             for (name, expr) in values {
                 given.insert(name, eval(&expr)?);
@@ -1319,6 +1322,7 @@ pub(crate) async fn execute(
                 values: given,
                 attachments: files,
                 secret,
+                notice,
             };
             return Ok(serde_json::json!(crate::messages::send(k, tx, ctx, &m).await?));
         }
