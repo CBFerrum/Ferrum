@@ -238,6 +238,10 @@ fn an_outside_person_reads_at_api_v1_only_what_the_door_shows() {
         let rows = w.k.list(&me, "Parcel", &ListQuery::default()).await.unwrap().rows;
         assert_eq!(rows.len(), 1);
         assert!(rows[0].get("note").is_none() && rows[0].get("caller").is_none());
+        // Guard: of the record's own keys only `id` and `version` (review L1): no staff member's id reaches a customer.
+        let read = w.k.get(&me, "Parcel", parcel, false).await.unwrap();
+        assert!(read.contains_key("id") && read.contains_key("version"), "{read:?}");
+        assert!(["created_by", "updated_by", "amended_from"].iter().all(|k| !read.contains_key(*k)), "who made it, read from outside: {read:?}");
         // An entity declaring nothing for customers shows them nothing of its fields.
         assert_eq!(keys(&w.k.get(&me, "Memo", memo, false).await.unwrap()), Vec::<String>::new());
         // A member reads it whole.

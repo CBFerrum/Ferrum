@@ -173,7 +173,8 @@ impl Kernel {
         // path that reads through here (A11 2.2 R25, API-3a); a listed pair keeps today's portal screens for now.
         if ctx.outside && !ctx.is_system && crate::api::app_entity(self, ent) && !crate::api::portal_undeclared(ctx, &ent.def.name, "read") {
             let shown = ferrum_meta::api::outside_fields(&ent.def).unwrap_or_default();
-            doc.retain(|k, _| shown.contains(k) || SYSTEM_KEYS.contains(&k.as_str()));
+            // Of the record's own keys only its id and version (review L1): who made or changed it, and from what, are staff's.
+            doc.retain(|k, _| shown.contains(k) || k == "id" || k == "version");
             crate::api::cut_columns(&ent.def, &mut doc);
         }
         if ctx.perms.admin {
