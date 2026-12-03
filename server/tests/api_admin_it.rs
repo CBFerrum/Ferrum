@@ -104,3 +104,32 @@ fn an_off_apps_site_routes_answer_not_found_and_a_server_apps_answer_as_today() 
         assert_eq!(w.call(Method::GET, site, Cred::None, &[], None).await.0, StatusCode::OK);
     });
 }
+
+/// A11 R16: a live key returns only to `https` on its own origins.
+#[test]
+#[serial]
+fn a_live_key_refuses_a_private_scheme_or_another_origins_redirect() {
+    run(|| async {
+        let w = World::new().await;
+        for bad in ["myapp://callback", "https://evil.example/cb", "http://shop.example/cb", "http://127.0.0.1:8080/cb"] {
+            let (status, body) = w
+                .confirmed(
+                    Method::POST,
+                    "/api/admin/publishable-keys",
+                    json!({"name": format!("k {bad}"), "origins": ["https://shop.example"], "redirect_uris": [bad]}),
+                )
+                .await;
+            // Guard: `redirect_ok` in key_parts.
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {body}");
+        }
+        let (status, body) = w
+            .confirmed(
+                Method::POST,
+                "/api/admin/publishable-keys",
+                json!({"name": "ok", "origins": ["https://shop.example"], "redirect_uris": ["https://shop.example/signed-in"]}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(body["key"].as_str().is_some_and(|k| k.starts_with("pk_live_")), "{body}");
+    });
+}

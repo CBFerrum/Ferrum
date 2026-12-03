@@ -566,6 +566,8 @@ pub struct AppState {
     pub user_limiter: Arc<RateLimiter>,
     pub address_limiter: Arc<RateLimiter>,
     pub shares: Arc<Shares>,
+    /// The customer door's budgets and turns (crate::controllers::client_api, A11 2.8).
+    pub door: Arc<crate::controllers::client_api::Door>,
     pub apps: Arc<crate::appmgr::AppManager>,
     pub objects: Arc<crate::objects::Objects>,
     /// App pages, interface releases and browser sessions (docs/plan/apps-ui.md).

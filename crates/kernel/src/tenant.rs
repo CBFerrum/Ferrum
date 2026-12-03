@@ -161,8 +161,10 @@ impl Kernel {
                 // A package's portal mark follows its version (BD-02); its roles stay its own. Whether every portal person
                 // holds one is the workspace's once it has the role: set on install, never again (BD-89).
                 sqlx::query(
-                    "insert into role (tenant_id, name, description, package, portal, portal_default) values ($1, $2, $3, $4, $5, $6) \
-                     on conflict (tenant_id, name) do update set portal = excluded.portal, portal_default = role.portal_default and excluded.portal \
+                    // A visitor role (A11 2.3.1) follows its package's version too, as the portal mark does.
+                    "insert into role (tenant_id, name, description, package, portal, portal_default, visitor) values ($1, $2, $3, $4, $5, $6, $7) \
+                     on conflict (tenant_id, name) do update set portal = excluded.portal, portal_default = role.portal_default and excluded.portal, \
+                       visitor = excluded.visitor \
                      where role.package = excluded.package",
                 )
                 .bind(tenant)
@@ -171,6 +173,7 @@ impl Kernel {
                 .bind(name)
                 .bind(role.portal)
                 .bind(role.portal_default)
+                .bind(role.visitor)
                 .execute(&mut *tx)
                 .await?;
                 // A rule row follows the releases of the package that wrote it, and of none other: two packages

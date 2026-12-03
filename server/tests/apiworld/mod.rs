@@ -33,7 +33,9 @@ fn manifest(id: &str) -> &'static str {
     }
 }
 
-/// The shop's entity and the operations the suites call: a staff query, an anonymous query (cacheable), a customer one.
+/// The shop's entities and the operations the suites call: items (a staff query, an anonymous cacheable query, the
+/// `api` read and list blocks), carts a visitor starts with a solved challenge and then reaches only through the handle
+/// it is given (add an item, view it).
 pub const ITEMS: &str = r#"
 - name: Item
   label: Item
@@ -45,29 +47,111 @@ pub const ITEMS: &str = r#"
     - {name: secret_note, label: Note, type: data}
   api:
     read: {audience: anyone, fields: [title, price]}
-    list: {audience: anyone, fields: [title, price], filters: [title], sort: [title], limit: 50}
+    list: {audience: anyone, fields: [title, price], filters: [title], sort: ["title asc"], limit: 50}
   actions:
     - name: peek
       label: Peek
       permission: read
       read_only: true
-      contract: {effect: query, completion: "What the item is", returns: {type: object, properties: {title: {type: string}}}}
+      contract: {effect: query, completion: "What the item is", returns: {type: object, additionalProperties: false, properties: {title: {type: string}}}}
     - name: quote
       label: Quote
       permission: read
       read_only: true
       params:
         - {name: qty, label: Quantity, type: int, required: true}
-      contract: {effect: query, completion: "A price for the quantity", audience: anyone, cache: 60, returns: {type: object, properties: {total: {type: string}}}}
+      contract: {effect: query, completion: "A price for the quantity", audience: anyone, cache: 60, returns: {type: object, additionalProperties: false, properties: {total: {type: string}}}}
+- name: Cart
+  label: Cart
+  kind: master
+  fields:
+    - {name: note, label: Note, type: data}
+    - {name: qty, label: Qty, type: int}
+  actions:
+    - name: start
+      label: Start
+      collection: true
+      permission: create
+      params: [{name: note, label: Note, type: data}]
+      contract:
+        effect: transactional_action
+        returns: {type: object, additionalProperties: false, properties: {cart: {type: string, format: uuid, x-ferrum-link: Cart}}}
+        completion: An empty cart exists
+        audience: anyone
+        guard: {scope: shop.cart}
+        handle: {field: cart, days: 30, grants: [add_item, view]}
+    - name: add_item
+      label: Add Item
+      permission: write
+      params: [{name: item, label: Item, type: link, to: Item}, {name: qty, label: Qty, type: int}]
+      contract:
+        effect: transactional_action
+        returns: {type: object, additionalProperties: false, properties: {qty: {type: integer}}}
+        completion: The item is in the cart
+        audience: anyone
+        refusals: {invalid: "That cannot go in this cart."}
+    - name: view
+      label: View
+      read_only: true
+      permission: read
+      contract: {effect: query, completion: What the cart holds, audience: anyone, returns: {type: object, additionalProperties: false, properties: {qty: {type: integer}, note: {type: string}}}}
 "#;
+
+/// `other`'s entity: a floor entity (internal, so `other` is a floor package) no outside caller reaches whatever is
+/// granted.
+pub const LEDGER: &str = r#"
+- name: Ledger
+  label: Ledger line
+  kind: master
+  internal: true
+  fields:
+    - {name: amount, label: Amount, type: int}
+  actions:
+    - {name: tally, label: Tally, permission: read, read_only: true, contract: {effect: query, completion: The sum}}
+"#;
+
+/// The shop's code: a started cart is made by the shop (the visitor makes nothing themselves); `add_item` adds and
+/// answers what its contract declares and more, which the door prunes; a quantity of 13 is refused naming the cart's
+/// note (which the door's fixed words replace); `view` answers a value of the wrong shape for `note` when asked.
+struct Carts;
+
+#[async_trait]
+impl ferrum_kernel::DocHook for Carts {
+    async fn collection(&self, hc: &mut ferrum_kernel::HookCtx<'_>, name: &str, params: &Value) -> ferrum_kernel::Result<Option<Value>> {
+        if name != "start" {
+            return Ok(None);
+        }
+        let sys = Ctx::system(hc.ctx.tenant, hc.ctx.schema.clone());
+        let note = params["note"].as_str().unwrap_or_default();
+        let made = hc.kernel.insert_tx(&sys, hc.tx, "Cart", json!({"note": note, "qty": 0}).as_object().cloned().unwrap()).await?;
+        Ok(Some(json!({"cart": made["id"], "secret": "kept"})))
+    }
+
+    async fn action(&self, hc: &mut ferrum_kernel::HookCtx<'_>, name: &str, doc: &ferrum_kernel::Doc, params: &Value) -> ferrum_kernel::Result<Option<Value>> {
+        Ok(match name {
+            "add_item" if params["qty"] == 13 => {
+                return Err(ferrum_kernel::Error::invalid(format!("not in the cart noted {}", doc["note"].as_str().unwrap_or_default())));
+            }
+            "add_item" => {
+                let sys = Ctx::system(hc.ctx.tenant, hc.ctx.schema.clone());
+                let id = doc["id"].as_str().unwrap_or_default().parse().unwrap_or_default();
+                let qty = params["qty"].as_i64().unwrap_or(1);
+                hc.kernel.update_tx(&sys, hc.tx, "Cart", id, json!({"qty": qty}).as_object().cloned().unwrap(), None).await?;
+                Some(json!({"qty": qty, "cost": 42, "note": doc["note"]}))
+            }
+            "view" => Some(json!({"qty": doc["qty"], "note": if doc["note"] == "shape" { json!(7) } else { doc["note"].clone() }})),
+            _ => None,
+        })
+    }
+}
 
 fn packages_of(name: &str) -> Result<Vec<ferrum_meta::Package>, ferrum_meta::MetaError> {
     let (manifest, entities) = match name {
         "shop" => (
-            "package: shop\nversion: 0.1.0\ndepends: [core]\nroles:\n  - name: Shop Visitor\n    visitor: true\n    permissions:\n      - {entity: Item, read: true, actions: [quote]}\n",
+            "package: shop\nversion: 0.1.0\ndepends: [core]\nroles:\n  - name: Shop Visitor\n    visitor: true\n    permissions:\n      - {entity: Item, read: true, actions: [quote]}\n      - {entity: Cart, actions: [start]}\n",
             ITEMS,
         ),
-        _ => ("package: other\nversion: 0.1.0\ndepends: [shop]\n", "[]"),
+        _ => ("package: other\nversion: 0.1.0\ndepends: [shop]\n", LEDGER),
     };
     let files: BTreeMap<String, String> =
         [("package.yaml".to_string(), manifest.to_string()), ("entities/e.yaml".to_string(), entities.to_string())].into_iter().collect();
@@ -94,6 +178,7 @@ pub fn extend() {
                 packages: || packages_of("shop"),
                 register: |h: &mut HookRegistry| {
                     h.add_site("shop", Arc::new(Echo));
+                    h.register("Cart", Arc::new(Carts));
                 },
                 reports: Vec::new,
                 maintenance: |_, _| Box::pin(async { Ok(()) }),
@@ -260,6 +345,42 @@ impl World {
         let (status, _, made) = self.call(Method::POST, "/api/auth/api_keys", Cred::Cookie(&self.cookie), &[], Some(body)).await;
         assert_eq!(status, StatusCode::CREATED, "{made}");
         made["key"].as_str().unwrap().to_string()
+    }
+
+    /// The shop opened to customer apps, and a publishable key for `https://shop.example`: its value.
+    pub async fn storefront(&self) -> String {
+        self.level("shop", "public").await;
+        let (status, made) = self.confirmed(Method::POST, "/api/admin/publishable-keys", json!({"name": "Store", "origins": ["https://shop.example"]})).await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        made["key"].as_str().unwrap().to_string()
+    }
+
+    /// A call through the customer door of key `pk` from a server (no browser headers), with `extra` headers.
+    pub async fn door(&self, method: Method, pk: &str, rest: &str, extra: &[(&str, &str)], body: Option<Value>) -> (StatusCode, HeaderMap, Value) {
+        self.call(method, &format!("/api/pk/{pk}{rest}"), Cred::None, extra, body).await
+    }
+
+    /// `POST …/capabilities/{id}/invoke {input}` through key `pk` with `extra` headers.
+    pub async fn invoke(&self, pk: &str, id: &str, input: Value, extra: &[(&str, &str)]) -> (StatusCode, Value) {
+        let (status, _, body) = self.door(Method::POST, pk, &format!("/capabilities/{id}/invoke"), extra, Some(json!({"input": input}))).await;
+        (status, body)
+    }
+
+    /// The guard's challenge for `scope`, solved and old enough to answer (`Ferrum-Guard: {token}:{nonce}`).
+    pub async fn solved(&self, scope: &str) -> String {
+        let c = self.k.guard_challenge(self.tenant, scope).await.expect("a challenge");
+        let nonce = (0u64..).map(|n| n.to_string()).find(|n| ferrum_kernel::guard::work_done(&c.token, n, c.bits.into())).unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(ferrum_kernel::guard::MIN_SECS as u64 + 1)).await;
+        format!("{}:{nonce}", c.token)
+    }
+
+    /// A visitor's cart through key `pk`: `(cart id, its handle)`.
+    pub async fn cart(&self, pk: &str, note: &str) -> (String, String) {
+        let guard = self.solved("shop.cart").await;
+        let key = format!("start-{}", uuid::Uuid::now_v7().simple());
+        let (status, r) = self.invoke(pk, "shop.cart.start", json!({"params": {"note": note}}), &[("ferrum-guard", &guard), ("idempotency-key", &key)]).await;
+        assert_eq!(status, StatusCode::OK, "a cart: {r}");
+        (r["result"]["cart"].as_str().unwrap().to_string(), r["handle"]["token"].as_str().unwrap().to_string())
     }
 
     /// Sets `app` at `level` through API access (confirmed when a raise).

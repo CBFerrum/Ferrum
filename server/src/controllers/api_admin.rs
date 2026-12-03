@@ -106,6 +106,42 @@ async fn integration_key(Auth(ctx): Auth, State(app): State<AppContext>, Path(id
     Ok((StatusCode::CREATED, Json(json!({"id": key_id, "key": key, "note": "Store this key now; it cannot be shown again."}))).into_response())
 }
 
+/// `POST /api/admin/publishable-keys {name, origins, redirect_uris?, apps?, trusted_networks?, per_minute?}` → the key with
+/// its value (not secret), confirmed for that change (R13).
+async fn create_publishable(Auth(ctx): Auth, State(app): State<AppContext>, Json(body): Json<Value>) -> ApiResult<Response> {
+    Ok((StatusCode::CREATED, Json(app_state(&app)?.kernel.create_publishable_key(&ctx, &body).await?)).into_response())
+}
+
+/// `GET /api/admin/publishable-keys`.
+async fn publishable(Auth(ctx): Auth, State(app): State<AppContext>) -> ApiResult<Response> {
+    Ok(Json(json!({"keys": app_state(&app)?.kernel.publishable_keys(&ctx).await?})).into_response())
+}
+
+/// `PATCH /api/admin/publishable-keys/{id}`: confirmed when it adds an origin or a return address.
+async fn update_publishable(Auth(ctx): Auth, State(app): State<AppContext>, Path(id): Path<Uuid>, Json(body): Json<Value>) -> ApiResult<Response> {
+    Ok(Json(app_state(&app)?.kernel.update_publishable_key(&ctx, id, &body).await?).into_response())
+}
+
+/// `DELETE /api/admin/publishable-keys/{id}`: the key and every handle given through it.
+async fn revoke_publishable(Auth(ctx): Auth, State(app): State<AppContext>, Path(id): Path<Uuid>) -> ApiResult<Response> {
+    app_state(&app)?.kernel.revoke_publishable_key(&ctx, id).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Overlap {
+    overlap_hours: Option<i64>,
+}
+
+/// `POST /api/admin/publishable-keys/{id}/renderer {overlap_hours}` → `{secret}`, shown once.
+async fn renderer(Auth(ctx): Auth, State(app): State<AppContext>, Path(id): Path<Uuid>, Json(body): Json<Overlap>) -> ApiResult<Response> {
+    let overlap = body.overlap_hours.unwrap_or(24);
+    let secret = app_state(&app)?.kernel.make_renderer_secret(&ctx, id, overlap).await?;
+    Ok((StatusCode::CREATED, Json(json!({"secret": secret, "overlap_hours": overlap, "note": "Store this secret now; it cannot be shown again."})))
+        .into_response())
+}
+
 pub fn routes() -> Routes {
     use axum::routing::{delete, get, post, put};
     Routes::new()
@@ -115,4 +151,7 @@ pub fn routes() -> Routes {
         .add("/integrations", get(integrations).post(create_integration))
         .add("/integrations/{id}", delete(delete_integration))
         .add("/integrations/{id}/keys", post(integration_key))
+        .add("/publishable-keys", get(publishable).post(create_publishable))
+        .add("/publishable-keys/{id}", delete(revoke_publishable).patch(update_publishable))
+        .add("/publishable-keys/{id}/renderer", post(renderer))
 }

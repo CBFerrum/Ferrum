@@ -6,6 +6,7 @@ pub mod apps;
 pub mod assistant;
 pub mod auth;
 pub mod cards;
+pub mod client_api;
 pub mod collab;
 pub mod connect;
 pub mod connections;

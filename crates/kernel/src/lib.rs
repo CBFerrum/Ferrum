@@ -37,6 +37,7 @@ pub mod doc;
 pub mod docfmt;
 pub mod doctor;
 pub mod documents;
+pub mod door;
 pub mod env;
 pub mod error;
 pub mod evidence;
@@ -652,6 +653,7 @@ impl Kernel {
         step("queueing rescans of stored files", self.queue_rescans().await);
         let purged = step("purging events", self.purge_old_events(self.settings.event_retention_days).await)
             + step("purging operation receipts", self.purge_receipts().await)
+            + step("purging the customer door's old handles", self.purge_handles().await)
             + step("blanking the assistant's old tool results", self.purge_tool_results().await)
             + step("purging OAuth codes, tokens and clients", self.oauth_purge().await)
             + step("purging OpenID codes and sign-ins", self.openid_purge().await)

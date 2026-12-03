@@ -1343,6 +1343,29 @@ refused: "set it in API access").
   `per_minute`, `per_day`; a key narrowed so works only at the capability door. `POST /api/auth/api_keys/{id}/rotate
   {overlap_hours: 1-168, default 24}` → a new key with the same narrowing; the old one works until the overlap ends.
 
+## The customer door — `/api/pk/{publishable key}` (A11 2.4, 2.6.2, 2.14; API-4)
+
+What a storefront, a booking page or a mobile app calls with a publishable key (`pk_live_…`, `pk_test_…` in a
+sandbox; made at `POST /api/admin/publishable-keys` by an administrator, confirmed for that change; not secret). A key
+names a workspace and gives nothing by itself: a visitor reaches the `anyone` operations of apps opened to customer apps
+(`public`), as the workspace's visitor roles allow, never the floor; a signed-in customer (API-5) their own records.
+
+- `GET …/capabilities`, `GET …/capabilities/{id}`, `POST …/capabilities/{id}/invoke {input}` (`GET` with the input as
+  query parameters, in their canonical order, only for a query that declares `cache`, with no token and no handle).
+- A change needs `Idempotency-Key` (a visitor without a handle: 22-100 random base64url characters); the door prefixes
+  it per caller. A visitor's receipt is kept one day.
+- `Ferrum-Handle: {token}[, …]` (at most five): a handle given once in an answer (`handle: {token, entity, id, grants,
+  expires_at}`) reaches that record's granted actions through the key it was given by.
+- `Ferrum-Guard: {token}:{nonce}` for a guarded create (`GET …/guard?scope=` gives the challenge).
+- Every refusal of the operation itself is one 404 `not_found` ("there is no operation {id} here"); a refusal once it ran
+  keeps its code and pointer in fixed words. A restricted workspace answers a change 503 `unavailable`.
+- CORS for the key's origins only, never with credentials; a cookie is never read or set; a request a page on another site
+  makes (`Sec-Fetch-Mode` not `cors`) is refused 403 `origin`. A server-side renderer may name its visitor's address with
+  `Ferrum-Client-Address` and the key's renderer secret (`Ferrum-Renderer`), never from a browser.
+- Limits: the key's `per_minute` per network; 20 unknown-key lookups a minute per network; bodies ≤ 64 KiB within 10 s; a
+  quarter of the server's connections for all doors, half a workspace's share for its door, two turns for anonymous reads,
+  one turn per network (429 `busy`, 503 `unavailable`).
+
 ## SCIM 2.0 — `/api/scim/v2` ([identity lifecycle](identity-lifecycle.md))
 
 For identity providers, with an API key of scope `scim`, which opens nothing else: `Users` and

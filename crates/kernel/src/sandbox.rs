@@ -36,6 +36,10 @@ pub const MAX_DAYS: i64 = 90;
 /// whole (an app's sealed fields, OAuth tokens, the SAML key, the published lists' key: each is made anew when needed).
 const NOT_COPIED: &[&str] = &[
     "api_key",
+    // The customer door's keys and handles (A11 2.3.3): a sandbox's keys are made there, `pk_test_`.
+    "publishable_key",
+    "record_handle",
+    "change_confirmation",
     "audit_event",
     "audit_anchor",
     "legal_hold",

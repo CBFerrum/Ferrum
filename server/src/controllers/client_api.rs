@@ -1,0 +1,534 @@
+//! The customer door over HTTP (gapclose/design/A11-app-apis.md 2.4, 2.6.2, 2.8, 2.14.7, 2.14.10; API-4):
+//! `/api/pk/{publishable key}/…`, what a customer-facing app's browser or mobile app calls. In front of
+//! `Kernel::customer_door` it does what is HTTP's: the key's shape and fetch metadata, the key from the replica's cache
+//! (an unknown key only within its network's budget), the caller's address (a renderer's named visitor only with the
+//! key's renderer secret, R20), the (key, network) count, CORS by the key's origins only and never a cookie (R10), the
+//! body's bounds and pace, the turns that keep strangers off staff's connections (R19), and the answer's headers.
+
+use crate::error::{ApiError, ApiResult};
+use crate::state::{AppState, RateLimiter, app_state};
+use axum::Json;
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use ferrum_kernel::Error;
+use ferrum_kernel::door::{DoorRequest, PublishableKey, key_shaped};
+use loco_rs::app::AppContext;
+use loco_rs::controller::Routes;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use uuid::Uuid;
+
+/// The envelope versions served (A11 2.10): one, until a second exists.
+pub const API_VERSIONS: &[&str] = &["2026-12-01"];
+/// The door's largest body (A11 2.8 "Bounds").
+const MAX_BODY: usize = 64 * 1024;
+/// Body bytes in flight, per workspace and for the replica (A11 2.8 "Budgets").
+const WORKSPACE_BODY_BYTES: usize = 1024 * 1024;
+const REPLICA_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// Bodies one network sends at once, per replica.
+const NETWORK_BODIES: usize = 2;
+/// A body is read within this long, at no less than [`MIN_PACE`] bytes a second once begun.
+const BODY_SECS: u64 = 10;
+const MIN_PACE: usize = 8 * 1024;
+/// How long a workspace's door turn is waited for.
+const TURN_WAIT: Duration = Duration::from_secs(2);
+/// How long the replica remembers a key, found or not.
+const KEY_TTL: Duration = Duration::from_secs(30);
+/// Keys the replica remembers at most; past it the cache starts again (a flood of unknown keys cannot grow it).
+const KEYS_KEPT: usize = 10_000;
+
+/// What the replica keeps for the door (A11 2.8, 2.11): every count on RL-1's bounded counter, every turn a semaphore.
+pub struct Door {
+    /// 20 lookups a minute of a key the replica has not seen, per network (before any read).
+    unknown: RateLimiter,
+    /// Calls per (key, network), the replica's share; the exact count is `rate_window`'s.
+    per_key: RateLimiter,
+    keys: Mutex<HashMap<String, (Instant, Option<PublishableKey>)>>,
+    /// All workspaces' doors together: a quarter of the replica's database connections.
+    replica: Arc<Semaphore>,
+    /// One workspace's door: half its requests' share, apart from its staff's turns.
+    each: usize,
+    workspaces: Mutex<HashMap<Uuid, (Arc<Semaphore>, Arc<Semaphore>)>>,
+    /// One turn at a time per (workspace, network).
+    networks: Arc<Mutex<HashSet<(Uuid, String)>>>,
+    /// Body bytes in flight per workspace, per network bodies, and the replica's.
+    bodies: Arc<Mutex<Bodies>>,
+    /// Requests shed, by bound (`ferrum_api_door_shed_total{bound}`).
+    pub shed: Mutex<HashMap<&'static str, u64>>,
+}
+
+#[derive(Default)]
+struct Bodies {
+    workspace: HashMap<Uuid, usize>,
+    network: HashMap<String, usize>,
+    replica: usize,
+}
+
+impl Door {
+    pub fn new(db_max_connections: u32, tenant_requests: u32) -> Door {
+        Door {
+            unknown: RateLimiter::local_only("door-unknown", Duration::from_secs(60), 20),
+            per_key: RateLimiter::local_only("door-key", Duration::from_secs(60), 3000),
+            keys: Mutex::new(HashMap::new()),
+            replica: Arc::new(Semaphore::new((db_max_connections / 4).max(1) as usize)),
+            each: (tenant_requests / 2).max(2) as usize,
+            workspaces: Mutex::new(HashMap::new()),
+            networks: Arc::new(Mutex::new(HashSet::new())),
+            bodies: Arc::new(Mutex::new(Bodies::default())),
+            shed: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn shed(&self, bound: &'static str) {
+        *self.shed.lock().unwrap_or_else(|e| e.into_inner()).entry(bound).or_default() += 1;
+    }
+
+    /// The workspace's door pool and its two anonymous-read turns.
+    fn pools(&self, tenant: Uuid) -> (Arc<Semaphore>, Arc<Semaphore>) {
+        let mut w = self.workspaces.lock().unwrap_or_else(|e| e.into_inner());
+        if w.len() > 10_000 {
+            w.retain(|_, (pool, _)| pool.available_permits() < self.each);
+        }
+        w.entry(tenant).or_insert_with(|| (Arc::new(Semaphore::new(self.each)), Arc::new(Semaphore::new(2)))).clone()
+    }
+}
+
+/// The turns a request holds while it works, given back when it is answered.
+struct Turns {
+    _replica: OwnedSemaphorePermit,
+    _pool: OwnedSemaphorePermit,
+    _read: Option<OwnedSemaphorePermit>,
+    network: (Arc<Mutex<HashSet<(Uuid, String)>>>, (Uuid, String)),
+}
+
+impl Drop for Turns {
+    fn drop(&mut self) {
+        self.network.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.network.1);
+    }
+}
+
+/// Body bytes held while a body is read and worked on.
+struct BodyHold {
+    bodies: Arc<Mutex<Bodies>>,
+    tenant: Uuid,
+    net: String,
+    bytes: usize,
+}
+
+impl Drop for BodyHold {
+    fn drop(&mut self) {
+        let mut b = self.bodies.lock().unwrap_or_else(|e| e.into_inner());
+        b.replica = b.replica.saturating_sub(self.bytes);
+        if let Some(w) = b.workspace.get_mut(&self.tenant) {
+            *w = w.saturating_sub(self.bytes);
+        }
+        if let Some(n) = b.network.get_mut(&self.net) {
+            *n = n.saturating_sub(1);
+        }
+    }
+}
+
+fn refused(code: &'static str, status: u16, message: impl Into<String>) -> ApiError {
+    ApiError(Error::Refused { code, status, message: message.into(), pointer: None })
+}
+
+fn not_found() -> ApiError {
+    refused("not_found", 404, "there is no such key here")
+}
+
+/// The key from the replica's cache; an unknown one is looked up only within its network's budget (A11 2.14.10 step 2).
+async fn key_of(st: &AppState, door: &Door, value: &str, net: &str) -> ApiResult<PublishableKey> {
+    if !key_shaped(value) {
+        return Err(not_found());
+    }
+    if let Some((at, kept)) = door.keys.lock().unwrap_or_else(|e| e.into_inner()).get(value).cloned()
+        && at.elapsed() < KEY_TTL
+    {
+        return kept.ok_or_else(not_found);
+    }
+    if door.unknown.check_local(net, &format!("{net}|unknown")).is_err() {
+        door.shed("unknown_keys");
+        return Err(not_found());
+    }
+    let found = st.kernel.publishable_key(value).await?;
+    let mut keys = door.keys.lock().unwrap_or_else(|e| e.into_inner());
+    if keys.len() >= KEYS_KEPT {
+        keys.clear();
+    }
+    keys.insert(value.to_string(), (Instant::now(), found.clone()));
+    found.ok_or_else(not_found)
+}
+
+/// The caller's address (A11 2.14.7 `address`, R20): a renderer's named visitor only with the key's renderer secret
+/// (or the one it replaced, within its overlap), from its trusted networks when it has them; otherwise the peer.
+pub fn address(headers: &HeaderMap, key: &PublishableKey) -> String {
+    let peer = crate::extract::client_ip(headers);
+    let Some(secret) = headers.get("ferrum-renderer").and_then(|v| v.to_str().ok()) else { return peer };
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(secret.as_bytes()).to_vec();
+    let current = key.renderer_hash.as_deref() == Some(digest.as_slice());
+    let old = key.renderer_old_hash.as_deref() == Some(digest.as_slice()) && key.renderer_old_until.is_some_and(|u| chrono::Utc::now() < u);
+    let trusted = key.trusted_networks.as_ref().is_none_or(|nets| {
+        peer.parse::<std::net::IpAddr>().is_ok_and(|ip| nets.iter().filter_map(|n| ferrum_kernel::zones::Net::parse(n)).any(|n| n.contains(ip)))
+    });
+    let named = headers.get("ferrum-client-address").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<std::net::IpAddr>().ok());
+    match named {
+        Some(ip) if (current || old) && trusted => ip.to_canonical().to_string(),
+        _ => peer,
+    }
+}
+
+/// CORS (A11 2.14.7, R10): headers for an origin on the key's list; a preflight from one; `None` for no origin. An origin
+/// not on the key, a page on another site and a renderer header from a browser are refused before any work.
+fn cors(headers: &HeaderMap, method: &Method, key: &PublishableKey) -> Result<Option<String>, ApiError> {
+    if headers.get("sec-fetch-mode").is_some_and(|m| m.as_bytes() != b"cors") {
+        return Err(refused("origin", 403, "a page on another site cannot call this key"));
+    }
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()).map(str::to_string);
+    if headers.contains_key("ferrum-renderer") && (origin.is_some() || headers.keys().any(|k| k.as_str().starts_with("sec-fetch-"))) {
+        return Err(refused("origin", 403, "a browser is not a renderer"));
+    }
+    match origin {
+        Some(o) if key.origins.iter().any(|k| k == &o) => Ok(Some(o)),
+        Some(_) => Err(refused("origin", 403, "this key does not answer that origin")),
+        None if method == Method::OPTIONS => Err(refused("origin", 403, "a preflight names its origin")),
+        None => Ok(None),
+    }
+}
+
+fn with_cors(mut res: Response, origin: Option<&str>) -> Response {
+    let h = res.headers_mut();
+    // Never a cookie, either way (R10).
+    h.remove(header::SET_COOKIE);
+    if let Some(o) = origin.and_then(|o| HeaderValue::from_str(o).ok()) {
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
+        h.append(header::VARY, HeaderValue::from_static("Origin"));
+        h.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("etag, retry-after, deprecation, sunset, x-request-id, ferrum-version"));
+    }
+    res
+}
+
+/// A preflight from one of the key's origins: 204 with what the door takes; anything else 403 with no CORS header.
+async fn preflight(State(app): State<AppContext>, Path(path): Path<Vec<(String, String)>>, headers: HeaderMap) -> ApiResult<Response> {
+    let st = app_state(&app)?;
+    let value = path.iter().find(|(k, _)| k == "key").map(|(_, v)| v.clone()).unwrap_or_default();
+    let net = crate::extract::client_net(&headers);
+    let key = key_of(&st, &st.door, &value, &net).await?;
+    let origin = cors(&headers, &Method::OPTIONS, &key)?;
+    let mut res = StatusCode::NO_CONTENT.into_response();
+    let h = res.headers_mut();
+    if let Some(o) = origin.as_deref().and_then(|o| HeaderValue::from_str(o).ok()) {
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
+        h.insert(header::VARY, HeaderValue::from_static("Origin"));
+        h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST"));
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("authorization, content-type, idempotency-key, ferrum-handle, ferrum-guard, ferrum-version"),
+        );
+        h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+    }
+    Ok(res)
+}
+
+/// What the door knows of a request before its turn: the key, the address and its network, the CORS origin.
+struct Front {
+    key: PublishableKey,
+    ip: String,
+    net: String,
+    origin: Option<String>,
+    version: &'static str,
+}
+
+/// Steps 1-4 of A11 2.14.10, all in memory but a key the replica has not seen.
+async fn front(st: &AppState, value: &str, method: &Method, headers: &HeaderMap) -> ApiResult<Front> {
+    let peer_net = crate::extract::client_net(headers);
+    let key = key_of(st, &st.door, value, &peer_net).await?;
+    if !st.shell.answers_for(headers, key.tenant_id).await? {
+        return Err(not_found());
+    }
+    let origin = cors(headers, method, &key)?;
+    let ip = address(headers, &key);
+    let net = crate::extract::net(&ip);
+    if st.door.per_key.check_local(&net, &format!("{}|{net}", key.id)).is_err() {
+        st.door.shed("key_network");
+        return Err(ApiError(Error::TooManyRequests("too many calls from here; slow down".into())));
+    }
+    let version = match headers.get("ferrum-version").and_then(|v| v.to_str().ok()) {
+        None => API_VERSIONS[0],
+        Some(v) => {
+            *API_VERSIONS.iter().find(|s| **s == v).ok_or_else(|| refused("api_version", 400, format!("versions served: {}", API_VERSIONS.join(", "))))?
+        }
+    };
+    Ok(Front { key, ip, net, origin, version })
+}
+
+/// The signed-in customer of the request (API-5's customer token, at this key's door only), or none for a visitor.
+/// A credential this door does not take is 401, never read as another.
+pub(crate) async fn customer_of(st: &AppState, headers: &HeaderMap, key: &PublishableKey) -> ApiResult<Option<ferrum_kernel::Ctx>> {
+    let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else { return Ok(None) };
+    let _ = (st, key, auth);
+    // Customer sign-in is API-5's: until then no bearer is taken here.
+    Err(ApiError(Error::Unauthorized("this door takes a customer's token only".into())))
+}
+
+/// The body, within the workspace's, the network's and the replica's bytes in flight, at its pace (A11 2.8 "Budgets").
+async fn read_body(st: &AppState, tenant: Uuid, net: &str, headers: &HeaderMap, body: Body) -> ApiResult<(Vec<u8>, BodyHold)> {
+    let told = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
+    if told.is_some_and(|n| n > MAX_BODY) {
+        return Err(ApiError(crate::error::too_large("a door's body is at most 64 KiB")));
+    }
+    let bytes = told.unwrap_or(MAX_BODY);
+    let hold = {
+        let mut b = st.door.bodies.lock().unwrap_or_else(|e| e.into_inner());
+        let in_network = b.network.get(net).copied().unwrap_or(0);
+        if in_network >= NETWORK_BODIES || b.workspace.get(&tenant).copied().unwrap_or(0) + bytes > WORKSPACE_BODY_BYTES {
+            drop(b);
+            st.door.shed("bodies");
+            return Err(refused("busy", 429, "too many requests in flight here; try again in a moment"));
+        }
+        if b.replica + bytes > REPLICA_BODY_BYTES {
+            drop(b);
+            st.door.shed("replica_bodies");
+            return Err(ApiError(Error::Unavailable("this server is busy; try again in a moment".into())));
+        }
+        b.replica += bytes;
+        *b.workspace.entry(tenant).or_default() += bytes;
+        *b.network.entry(net.to_string()).or_default() += 1;
+        BodyHold { bodies: st.door.bodies.clone(), tenant, net: net.to_string(), bytes }
+    };
+    // ponytail: the pace is held as "all of it within 10 s" (≥ 8 KiB/s for the largest body); a per-chunk pace when
+    // slow bodies are seen holding turns.
+    let _ = MIN_PACE;
+    let read = tokio::time::timeout(Duration::from_secs(BODY_SECS), axum::body::to_bytes(body, MAX_BODY)).await;
+    match read {
+        Ok(Ok(b)) => Ok((b.to_vec(), hold)),
+        Ok(Err(_)) => Err(ApiError(crate::error::too_large("a door's body is at most 64 KiB"))),
+        Err(_) => Err(refused("timeout", 408, "the body came too slowly")),
+    }
+}
+
+/// The turns (A11 2.14.10 step 9): the replica's door (only if free), the workspace's pool (2 s), its two anonymous
+/// reads for an uncached anonymous query, one per network.
+async fn turns(st: &AppState, tenant: Uuid, net: &str, anonymous_read: bool) -> ApiResult<Turns> {
+    let busy = || refused("busy", 429, "this workspace's door is busy; try again in a moment");
+    let replica = st.door.replica.clone().try_acquire_owned().map_err(|_| {
+        st.door.shed("replica");
+        ApiError(Error::Unavailable("this server is busy; try again in a moment".into()))
+    })?;
+    {
+        let mut nets = st.door.networks.lock().unwrap_or_else(|e| e.into_inner());
+        if !nets.insert((tenant, net.to_string())) {
+            st.door.shed("network");
+            return Err(busy());
+        }
+    }
+    let network = (st.door.networks.clone(), (tenant, net.to_string()));
+    let release = |n: &(Arc<Mutex<HashSet<(Uuid, String)>>>, (Uuid, String))| {
+        n.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&n.1);
+    };
+    let (pool, reads) = st.door.pools(tenant);
+    let Ok(Ok(pool)) = tokio::time::timeout(TURN_WAIT, pool.acquire_owned()).await else {
+        release(&network);
+        st.door.shed("workspace");
+        return Err(busy());
+    };
+    let read = match anonymous_read {
+        true => match tokio::time::timeout(TURN_WAIT, reads.acquire_owned()).await {
+            Ok(Ok(r)) => Some(r),
+            _ => {
+                release(&network);
+                st.door.shed("anonymous_reads");
+                return Err(busy());
+            }
+        },
+        false => None,
+    };
+    Ok(Turns { _replica: replica, _pool: pool, _read: read, network })
+}
+
+/// `GET` input (A11 2.4): `id` and the action's params by name, typed as declared, in their one canonical form: `id`
+/// first, then the params in their declared order, none empty or twice, a whole number without leading zeros.
+fn get_input(pairs: &[(String, String)], params: &[ferrum_meta::ActionParam]) -> ApiResult<Value> {
+    let mut input = json!({"params": {}});
+    let mut order: Vec<&str> = Vec::new();
+    if let Some((_, id)) = pairs.iter().find(|(k, _)| k == "id") {
+        input["id"] = json!(id);
+        order.push("id");
+    }
+    for p in params {
+        if let Some((_, v)) = pairs.iter().find(|(k, _)| k == &p.name) {
+            input["params"][&p.name] = match p.ptype.as_str() {
+                "int" => json!(v.parse::<i64>().ok().filter(|n| n.to_string() == *v).ok_or_else(|| not_canonical(&order, params))?),
+                "check" if v == "true" || v == "false" => json!(v == "true"),
+                "check" => return Err(not_canonical(&order, params)),
+                _ => json!(v),
+            };
+            order.push(&p.name);
+        }
+    }
+    if let Some((k, _)) = pairs.iter().find(|(k, _)| k != "id" && !params.iter().any(|p| &p.name == k)) {
+        return Err(ApiError(Error::Refused {
+            code: "schema_invalid",
+            status: 400,
+            message: format!("/{k}: not a parameter"),
+            pointer: Some(format!("/{k}")),
+        }));
+    }
+    let given: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+    if given != order || pairs.iter().any(|(_, v)| v.is_empty()) {
+        return Err(not_canonical(&order, params));
+    }
+    Ok(input)
+}
+
+/// `not_canonical`, naming the order a query's parameters take.
+fn not_canonical(given: &[&str], params: &[ferrum_meta::ActionParam]) -> ApiError {
+    let order: Vec<&str> = std::iter::once("id").chain(params.iter().map(|p| p.name.as_str())).collect();
+    let _ = given;
+    ApiError(Error::Refused {
+        code: "not_canonical",
+        status: 400,
+        message: format!("ask with these parameters in this order, none empty: {}", order.join(", ")),
+        pointer: None,
+    })
+}
+
+/// `GET|POST /api/pk/{key}/capabilities/{id}/invoke` (A11 2.14.10).
+async fn invoke(
+    State(app): State<AppContext>,
+    Path((value, id)): Path<(String, String)>,
+    method: Method,
+    Query(query): Query<Vec<(String, String)>>,
+    headers: HeaderMap,
+    body: Body,
+) -> ApiResult<Response> {
+    let st = app_state(&app)?;
+    let f = front(&st, &value, &method, &headers).await?;
+    let origin = f.origin.clone();
+    let answer = invoke_with(&st, f, &id, method, query, &headers, body).await;
+    Ok(with_cors(answer.unwrap_or_else(IntoResponse::into_response), origin.as_deref()))
+}
+
+async fn invoke_with(st: &AppState, f: Front, id: &str, method: Method, query: Vec<(String, String)>, headers: &HeaderMap, body: Body) -> ApiResult<Response> {
+    let customer = customer_of(st, headers, &f.key).await?;
+    let handles: Vec<String> = headers
+        .get("ferrum-handle")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).take(ferrum_kernel::door::MAX_HANDLES).collect())
+        .unwrap_or_default();
+    let schema = st.kernel.registry.schema(f.key.tenant_id).await?;
+    let (_hold, input) = match method {
+        Method::POST => {
+            let (bytes, hold) = read_body(st, f.key.tenant_id, &f.net, headers, body).await?;
+            let v: Value = serde_json::from_slice(&bytes).map_err(|_| refused("schema_invalid", 400, "the body is JSON: {input}"))?;
+            (Some(hold), v.get("input").cloned().unwrap_or_else(|| json!({})))
+        }
+        _ => {
+            // A GET only for a query that declares `cache`, with no customer and no handle: personal values stay out of URLs.
+            let action = id.rsplit('.').next().unwrap_or_default();
+            let def = schema
+                .entities
+                .values()
+                .flat_map(|e| e.def.actions.iter())
+                .find(|a| a.name == action && a.contract.as_ref().is_some_and(|c| c.cache.is_some()));
+            match (def, &customer, handles.is_empty()) {
+                (Some(def), None, true) => (None, get_input(&query, &def.params)?),
+                _ => return Err(refused("post", 400, "ask with POST: only a cacheable query of a visitor is a GET")),
+            }
+        }
+    };
+    let anonymous_read = customer.is_none() && method == Method::GET;
+    let _turns = turns(st, f.key.tenant_id, &f.net, anonymous_read || customer.is_none()).await?;
+    // Step 10: the exact (key, network) count, written only now that memory admitted it.
+    if st.kernel.db.count_hit(&format!("pk|{}|{}", f.key.id, f.net), Duration::from_secs(60)).await? > i64::from(f.key.per_minute) {
+        return Err(ApiError(Error::TooManyRequests("too many calls from here with this key; slow down".into())));
+    }
+    let guard = headers.get("ferrum-guard").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit_once(':')).map(|(t, n)| (t.to_string(), n.to_string()));
+    let req = DoorRequest {
+        tenant: f.key.tenant_id,
+        publishable_key: f.key.key.clone(),
+        capability: id.to_string(),
+        input,
+        idempotency_key: headers.get("idempotency-key").and_then(|v| v.to_str().ok()).map(str::to_string),
+        handles,
+        guard,
+        customer,
+        client_ip: f.ip.clone(),
+    };
+    let a = st.kernel.customer_door(req).await?;
+    let mut res = Json(a.receipt).into_response();
+    let h = res.headers_mut();
+    h.insert("ferrum-version", HeaderValue::from_static(f.version));
+    match a.cache {
+        Some(secs) => {
+            if let Ok(v) = HeaderValue::from_str(&format!("public, max-age={secs}, stale-if-error=300")) {
+                h.insert(header::CACHE_CONTROL, v);
+            }
+            h.append(header::VARY, HeaderValue::from_static("Origin, Ferrum-Version"));
+        }
+        None => {
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+        }
+    }
+    if let Some((since, sunset)) = a.deprecated {
+        let at = since.and_hms_opt(0, 0, 0).map(|d| d.and_utc().timestamp()).unwrap_or_default();
+        if let Ok(v) = HeaderValue::from_str(&format!("@{at}")) {
+            h.insert("deprecation", v);
+        }
+        if let Some(v) =
+            sunset.and_then(|s| s.and_hms_opt(0, 0, 0)).and_then(|d| HeaderValue::from_str(&d.and_utc().format("%a, %d %b %Y %H:%M:%S GMT").to_string()).ok())
+        {
+            h.insert("sunset", v);
+        }
+    }
+    Ok(res)
+}
+
+/// `GET /api/pk/{key}/capabilities`: what the caller may call, the key's audience view.
+async fn list(State(app): State<AppContext>, Path(value): Path<String>, headers: HeaderMap) -> ApiResult<Response> {
+    let st = app_state(&app)?;
+    let f = front(&st, &value, &Method::GET, &headers).await?;
+    let customer = customer_of(&st, &headers, &f.key).await?;
+    let ids = st.kernel.door_catalog(&f.key, customer.as_ref().map(|c| c.user)).await?;
+    Ok(with_cors(Json(json!({"capabilities": ids})).into_response(), f.origin.as_deref()))
+}
+
+/// `GET /api/pk/{key}/capabilities/{id}`: 404 for one not open to the caller.
+async fn describe(State(app): State<AppContext>, Path((value, id)): Path<(String, String)>, headers: HeaderMap) -> ApiResult<Response> {
+    let st = app_state(&app)?;
+    let f = front(&st, &value, &Method::GET, &headers).await?;
+    let customer = customer_of(&st, &headers, &f.key).await?;
+    let all = st.kernel.door_catalog(&f.key, customer.as_ref().map(|c| c.user)).await?;
+    let one = all.into_iter().find(|c| c["id"] == id.as_str()).ok_or_else(|| refused("not_found", 404, format!("there is no operation {id} here")))?;
+    Ok(with_cors(Json(one).into_response(), f.origin.as_deref()))
+}
+
+/// `GET /api/pk/{key}/guard?scope=`: S4-P5's challenge for a guarded call (or a code sign-in, API-5).
+async fn guard(
+    State(app): State<AppContext>,
+    Path(value): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let st = app_state(&app)?;
+    let f = front(&st, &value, &Method::GET, &headers).await?;
+    let scope = query.get("scope").cloned().unwrap_or_default();
+    let c = st.kernel.guard_challenge(f.key.tenant_id, &scope).await?;
+    let mut res = Json(json!({"token": c.token, "bits": c.bits})).into_response();
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(with_cors(res, f.origin.as_deref()))
+}
+
+pub fn routes() -> Routes {
+    use axum::routing::get;
+    Routes::new()
+        .prefix("/api/pk")
+        .add("/{key}/capabilities", get(list).options(preflight))
+        .add("/{key}/capabilities/{id}", get(describe).options(preflight))
+        .add("/{key}/capabilities/{id}/invoke", get(invoke).post(invoke).options(preflight))
+        .add("/{key}/guard", get(guard).options(preflight))
+}

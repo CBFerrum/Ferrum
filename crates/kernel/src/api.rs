@@ -9,6 +9,7 @@
 //! rebuilt with the audience it was asked with ([`as_call`]).
 
 use crate::Ctx;
+pub use crate::door::{DoorAnswer, DoorRequest};
 pub use ferrum_meta::api::Audience;
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -55,6 +56,12 @@ impl ApiCall {
     /// A secret key's call, with its narrowing.
     pub(crate) fn of_key(key: Uuid, apps: Option<Vec<String>>, operations: Option<Vec<String>>) -> ApiCall {
         ApiCall { key: Some(key), apps, operations, ..ApiCall::program(Audience::Staff) }
+    }
+
+    /// The customer door's call (API-4): a visitor's or a customer's, through publishable key `key`, narrowed to its
+    /// `apps`, sending payers back to its `origins`.
+    pub(crate) fn of_door(audience: Audience, key: Uuid, apps: Option<Vec<String>>, origins: Vec<String>) -> ApiCall {
+        ApiCall { key: Some(key), apps, origins, ..ApiCall::program(audience) }
     }
 
     /// Whether the caller holds record `id` of `entity` in this request.
@@ -209,6 +216,7 @@ fn owner_app(k: &crate::Kernel, schema: &ferrum_meta::Schema, entity: Option<&st
 /// `ctx` within what the switch leaves open at `level` (A11 2.5): the zone's limit, and the entities and packages of the
 /// apps at or above it with what they are built on and the platform's own; the workspace's own when it is open.
 pub(crate) fn switched(k: &crate::Kernel, ctx: Ctx, level: Level) -> Ctx {
+    // ponytail: the open packages are worked out per request; cached per schema version if a profile shows it.
     let open: BTreeSet<String> = levels(k, &ctx.schema).into_iter().filter(|(_, l)| *l >= level).map(|(a, _)| a).collect();
     let schema = &ctx.schema;
     let mut packages: BTreeSet<String> = BTreeSet::new();
@@ -652,7 +660,7 @@ impl crate::Kernel {
         .await?;
         tx.commit().await?;
         Ok(serde_json::json!({
-            "apps": apps, "keys": keys, "publishable": [], "integrations": self.integrations(ctx).await?, "deprecated": [],
+            "apps": apps, "keys": keys, "publishable": self.publishable_keys(ctx).await?, "integrations": self.integrations(ctx).await?, "deprecated": [],
         }))
     }
 }
@@ -697,6 +705,131 @@ pub(crate) fn outside_change(k: &crate::Kernel, ctx: &Ctx, ent: &ferrum_meta::Ef
         return Ok(());
     }
     Err(crate::error::Error::Forbidden(format!("{} is changed from outside the workspace only through its actions", ent.def.label)))
+}
+
+// ── What comes from outside, and what leaves (A11 2.14.4, 2.14.5; API-4) ──
+
+/// `schema_invalid` at `pointer`, naming only the parameter and the rule (kept word for word on the door).
+fn input_refused(pointer: &str, rule: &str) -> crate::error::Error {
+    crate::error::Error::Refused { code: "schema_invalid", status: 400, message: format!("{pointer}: {rule}"), pointer: Some(pointer.to_string()) }
+}
+
+/// The input an outside caller gives (A11 2.14.4, R6, R7): every parameter declared and of its declared type, a record
+/// named in a `link` parameter one the caller may read (else 404 at that parameter), a list only on the entity's `api`
+/// list block's filters, sort and limit, a read only where its `api` read block reaches the caller. Staff and the app's
+/// own work are not asked.
+pub(crate) async fn check_input(
+    k: &crate::Kernel,
+    ctx: &Ctx,
+    tx: &mut crate::db::Tx,
+    cap: &ferrum_logic::capability::Capability,
+    input: &serde_json::Value,
+) -> crate::error::Result<()> {
+    use ferrum_logic::capability::Operation;
+    use serde_json::Value;
+    if ctx.made == crate::ctx::Made::System || ctx.is_system || audience(ctx) == Audience::Staff {
+        return Ok(());
+    }
+    if serde_json::to_vec(input).map_or(true, |b| b.len() > crate::door::MAX_INPUT) {
+        return Err(input_refused("/", "at most 64 KiB"));
+    }
+    let who = audience(ctx);
+    let ent = cap.entity.as_deref().and_then(|e| ctx.schema.entity(e)).ok_or_else(|| gone(&cap.id))?;
+    match &cap.operation {
+        Operation::Action(name) => {
+            let def = ent.def.actions.iter().find(|a| &a.name == name).ok_or_else(|| gone(&cap.id))?;
+            for (p, v) in input.get("params").and_then(Value::as_object).into_iter().flatten() {
+                let at = format!("/params/{p}");
+                let decl = def.params.iter().find(|d| &d.name == p).ok_or_else(|| input_refused(&at, "not a parameter of this operation"))?;
+                let ok = match (decl.ptype.as_str(), v) {
+                    (_, Value::Null) => !decl.required,
+                    ("data" | "email", Value::String(s)) => s.chars().count() <= 200,
+                    ("text", Value::String(s)) => s.chars().count() <= 5000,
+                    ("int", Value::Number(n)) => n.is_i64(),
+                    ("check", Value::Bool(_)) => true,
+                    ("date", Value::String(s)) => chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok(),
+                    ("datetime", Value::String(s)) => chrono::DateTime::parse_from_rfc3339(s).is_ok(),
+                    ("select", Value::String(s)) => decl.options.contains(s),
+                    ("currency" | "decimal", Value::String(s)) => regex::Regex::new(r"^-?\d{1,15}(\.\d{1,6})?$").is_ok_and(|r| r.is_match(s)),
+                    ("link", Value::String(s)) => {
+                        let (Some(to), Ok(id)) = (decl.to.as_deref(), s.parse::<Uuid>()) else { return Err(input_refused(&at, "a record's id")) };
+                        // R7: a record the caller cannot read is not there.
+                        if k.get_tx(ctx, tx, to, id, false).await.is_err() {
+                            return Err(crate::error::Error::Refused {
+                                code: "not_found",
+                                status: 404,
+                                message: format!("{at}: no such record"),
+                                pointer: Some(at),
+                            });
+                        }
+                        true
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    return Err(input_refused(&at, &format!("not taken from outside as a {}", decl.ptype)));
+                }
+            }
+        }
+        Operation::List => {
+            let api = ent.def.api.as_ref().and_then(|a| a.list.as_ref()).filter(|l| l.audience >= who).ok_or_else(|| gone(&cap.id))?;
+            for f in input.get("filters").and_then(Value::as_array).into_iter().flatten() {
+                let [field, op, v] = f.as_array().map(Vec::as_slice).unwrap_or_default() else { return Err(input_refused("/filters", "[field, op, value]")) };
+                let field = field.as_str().unwrap_or_default();
+                if !api.filters.iter().any(|x| x == field) {
+                    return Err(input_refused("/filters", &format!("{field} is not a filter here")));
+                }
+                if !matches!(op.as_str(), Some("=" | "in" | ">=" | "<=")) || v.as_array().is_some_and(|a| a.len() > 50) {
+                    return Err(input_refused("/filters", "=, in (at most 50), >= or <="));
+                }
+            }
+            if let Some(sort) = input.get("sort").and_then(Value::as_str)
+                && !api.sort.iter().any(|s| s == sort)
+            {
+                return Err(input_refused("/sort", "one of the sorts declared"));
+            }
+            if input.get("limit").and_then(Value::as_u64).is_some_and(|n| n > u64::from(api.limit)) {
+                return Err(input_refused("/limit", &format!("at most {}", api.limit)));
+            }
+        }
+        Operation::Read => {
+            ent.def.api.as_ref().and_then(|a| a.read.as_ref()).filter(|r| r.audience >= who).ok_or_else(|| gone(&cap.id))?;
+        }
+        // The floor refused record writes already; anything else is no outside caller's.
+        _ => return Err(gone(&cap.id)),
+    }
+    Ok(())
+}
+
+/// What leaves for an outside caller (A11 2.14.5, R8): a read keeps its `api` read fields with `id` and `version`, a
+/// list each row's `api` list fields with `id`, an action what its `returns` declares; staff and the app's own work as
+/// they are.
+pub(crate) fn shape_receipt(ctx: &Ctx, cap: &ferrum_logic::capability::Capability, result: serde_json::Value) -> serde_json::Value {
+    use ferrum_logic::capability::Operation;
+    use serde_json::Value;
+    if ctx.made == crate::ctx::Made::System || ctx.is_system || audience(ctx) == Audience::Staff {
+        return result;
+    }
+    let api = cap.entity.as_deref().and_then(|e| ctx.schema.entity(e)).and_then(|e| e.def.api.clone());
+    let keep = |row: &Value, fields: &[String], also: &[&str]| -> Value {
+        Value::Object(
+            row.as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(k, _)| fields.contains(k) || also.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        )
+    };
+    match &cap.operation {
+        Operation::Read => api.and_then(|a| a.read).map_or(Value::Null, |r| keep(&result, &r.fields, &["id", "version"])),
+        Operation::List => match api.and_then(|a| a.list) {
+            Some(l) => Value::Array(result.as_array().into_iter().flatten().map(|row| keep(row, &l.fields, &["id"])).collect()),
+            None => Value::Array(vec![]),
+        },
+        Operation::Action(_) => shape(&cap.output, &result),
+        _ => Value::Null,
+    }
 }
 
 /// The output allow-list (A11 2.14.5): `v` kept to what `schema` (a contract's `returns`, closed by rule 2) declares,

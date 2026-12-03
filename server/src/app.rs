@@ -404,6 +404,7 @@ impl Hooks for App {
         let user_requests = settings.user_requests_per_minute;
         let address_requests = settings.address_requests_per_minute;
         let tenant_requests = settings.tenant_requests.unwrap_or((settings.db_max_connections / 2).max(2));
+        let door_connections = settings.db_max_connections;
         let settings_at_start = settings.clone();
         let state = AppState {
             kernel,
@@ -427,6 +428,8 @@ impl Hooks for App {
             address_limiter: Arc::new(RateLimiter::local_only("address", Duration::from_secs(60), address_requests)),
             // A workspace that floods the server waits for itself; everyone else has the rest.
             shares: Arc::new(crate::state::Shares::new(tenant_requests, Duration::from_secs(5))),
+            // The customer door's budgets and turns (A11 2.8): a quarter of the connections for all doors together.
+            door: Arc::new(crate::controllers::client_api::Door::new(door_connections, tenant_requests)),
             apps: Arc::new(apps),
             objects,
             shell,
@@ -629,6 +632,8 @@ impl Hooks for App {
             .layer(axum::middleware::from_fn(screen_paths))
             .layer(axum::middleware::from_fn(isolated_cors))
             .layer(axum::middleware::from_fn(traced))
+            // The customer door never reads or sets a cookie (A11 2.7, R10): taken off before every layer inside.
+            .layer(axum::middleware::from_fn(door_without_cookies))
             // A signed-out page goes by the browser's language (sign-in, a status page).
             .layer(axum::middleware::from_fn(crate::shell_words::browser))
             .layer(axum::middleware::from_fn(move |req, next| app_origins(origins.clone(), req, next)))
@@ -652,6 +657,7 @@ impl Hooks for App {
             .add_route(controllers::prefs::routes())
             .add_route(controllers::admin::routes())
             .add_route(controllers::api_admin::routes())
+            .add_route(controllers::client_api::routes())
             .add_route(controllers::jobs::routes())
             .add_route(controllers::connect::routes())
             .add_route(controllers::documents::routes())
@@ -922,6 +928,18 @@ async fn isolated_cors(req: axum::extract::Request, next: axum::middleware::Next
         h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("authorization, content-type, if-match, idempotency-key, idempotency-digest"));
         h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
     }
+    res
+}
+
+/// The customer door (`/api/pk/…`, A11 2.14.7, R10): the request's `Cookie` is removed before anything reads it, and
+/// a `Set-Cookie` of the answer after, so no session of the browser's is ever read or made there.
+async fn door_without_cookies(mut req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    if !req.uri().path().starts_with("/api/pk/") {
+        return next.run(req).await;
+    }
+    req.headers_mut().remove(axum::http::header::COOKIE);
+    let mut res = next.run(req).await;
+    res.headers_mut().remove(axum::http::header::SET_COOKIE);
     res
 }
 
