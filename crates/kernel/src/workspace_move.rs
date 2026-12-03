@@ -881,6 +881,8 @@ impl Kernel {
             if t == "outbox" {
                 let id = row.get("id").and_then(Value::as_i64).and_then(|id| events.get(&id).copied());
                 row.insert("id".into(), json!(id.ok_or_else(|| Error::Internal("an event appeared during the copy".into()))?));
+                // Its transaction id means nothing here: a feed's cursor never pages by it (crate::feed).
+                row.insert("xid".into(), Value::Null);
             }
             renumber_events(t, row, &events);
             // The audit sink here sends what is written here: events the source wrote were its to send,
