@@ -200,8 +200,19 @@ pub async fn append(tx: &mut Tx, tenant: Uuid, package: &str, id: Uuid, initial:
 /// are, and nothing they typed since is lost from its history. A document nobody has opened live yet starts from
 /// `initial`. The body, the headers and footers ([`format::REGIONS`]), the page setup and the named styles become
 /// `to`'s; the stored format is never lowered. The document's row is locked before it is read, so a change stored just
-/// before is in what it replaces. Returns the change's number and the document's state just before it.
-pub async fn replace(tx: &mut Tx, tenant: Uuid, package: &str, id: Uuid, initial: Option<&[u8]>, to: &[u8], author: Uuid) -> Result<(i64, Vec<u8>)> {
+/// before is in what it replaces. `seen`: the last change the person was shown; a later one refuses it (`Conflict`).
+/// Returns the change's number and the document's state just before it. Apps call [`crate::Kernel::replace_document`].
+#[allow(clippy::too_many_arguments)]
+async fn replace(
+    tx: &mut Tx,
+    tenant: Uuid,
+    package: &str,
+    id: Uuid,
+    initial: Option<&[u8]>,
+    to: &[u8],
+    author: Uuid,
+    seen: Option<i64>,
+) -> Result<(i64, Vec<u8>)> {
     if !to.is_empty() && !is_update(to) {
         return Err(Error::field("to", "is not a document's state"));
     }
@@ -219,6 +230,14 @@ pub async fn replace(tx: &mut Tx, tenant: Uuid, package: &str, id: Uuid, initial
         .execute(&mut **tx)
         .await?;
     let loaded = load(tx, tenant, package, id).await?.ok_or_else(|| Error::NotFound("document".into()))?;
+    if let Some(seen) = seen
+        && loaded.seen > seen
+    {
+        return Err(Error::Conflict(format!(
+            "the document changed since you looked at it (change {} is newer than {seen}): look at it again before putting a version back",
+            loaded.seen
+        )));
+    }
     let before = encode(&loaded.doc);
     let change = replace_change(&loaded.doc, &decode(to));
     if to.len().max(loaded.size) + change.len() > MAX_DOC {
@@ -226,6 +245,33 @@ pub async fn replace(tx: &mut Tx, tenant: Uuid, package: &str, id: Uuid, initial
     }
     let seq = store(tx, tenant, package, id, &change, &[author], "kernel").await?.ok_or_else(|| Error::NotFound("document".into()))?;
     Ok((seq, before))
+}
+
+impl crate::Kernel {
+    /// Puts `to` (an earlier version's state) in place of live document `id` of `package`, as `ctx`, in the caller's
+    /// transaction (see [`replace`]): only for someone the package's live editor lets write it
+    /// ([`crate::DocHost::access`]), in a package their workspace has and they see. `seen`: the last change the caller
+    /// showed the person (none: whatever is there now). Returns the change's number, which editors that have the
+    /// document open receive and an app may name to them, and the document's state just before it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn replace_document(
+        &self,
+        ctx: &crate::Ctx,
+        tx: &mut Tx,
+        package: &str,
+        id: Uuid,
+        initial: Option<&[u8]>,
+        to: &[u8],
+        seen: Option<i64>,
+    ) -> Result<(i64, Vec<u8>)> {
+        let missing = || Error::NotFound("document".into());
+        let host = self.hooks.doc_host(package).filter(|_| ctx.schema.packages.contains(package) && ctx.sees_package(package)).cloned().ok_or_else(missing)?;
+        match host.access(self, ctx, id).await? {
+            crate::DocAccess::Write => replace(tx, ctx.tenant, package, id, initial, to, ctx.user, seen).await,
+            crate::DocAccess::Read => Err(Error::Forbidden("you may read this document, not put a version of it back".into())),
+            crate::DocAccess::None => Err(missing()),
+        }
+    }
 }
 
 /// The change that makes `doc`'s content `to`'s (see [`replace`]).
