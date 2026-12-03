@@ -178,6 +178,13 @@ fn a_revoked_publishable_key_is_refused_at_the_next_request() {
             })
             .await;
         assert!(matches!(r, Err(ferrum_kernel::Error::Refused { status: 404, .. })), "{r:?}");
+        // Guard: `t.status = 'active'` in `publishable_key` (review M9): a suspended workspace's keys are no keys.
+        let live = w.storefront().await;
+        assert!(w.k.publishable_key(&live).await.unwrap().is_some(), "a live key");
+        let mut tx = w.k.db.system_tx().await.unwrap();
+        sqlx::query("update tenant set status = 'suspended' where id = $1").bind(w.tenant).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(w.k.publishable_key(&live).await.unwrap().is_none(), "a suspended workspace's key was found");
     });
 }
 
@@ -298,6 +305,19 @@ fn a_refusal_carries_fixed_words_not_the_records_values() {
         // Guard: door_error (the contract's refusal words in place of the hook's).
         assert_eq!(body["message"], "That cannot go in this cart.", "{body}");
         assert!(!body.to_string().contains("birthday"), "{body}");
+        // Guard: door_error's field and conflict words (review M9): a hook's field error or conflict names nothing of the record.
+        for (qty, what) in [(14, "a field error"), (15, "a conflict")] {
+            let (status, body) = w
+                .invoke(
+                    &pk,
+                    "shop.cart.add_item",
+                    json!({"id": cart, "params": {"qty": qty}}),
+                    &[("ferrum-handle", &handle), (STAFF_KEY, &format!("refused-{qty}-0123456789abcdef"))],
+                )
+                .await;
+            assert!(status.is_client_error(), "{what}: {body}");
+            assert!(!body.to_string().contains("birthday"), "{what} carries the record's words: {body}");
+        }
     });
 }
 
@@ -523,6 +543,9 @@ fn a_list_filters_sorts_and_selects_only_on_declared_fields() {
         assert_eq!(answer(json!({"filters": {"secret_note": [">=", "c"]}})).await, refused("/filters"), "the object form");
         assert_eq!(answer(json!({"fields": ["secret_note"]})).await, refused("/fields"), "a key the input does not have");
         assert_eq!(answer(json!({"sort": ["secret_note"]})).await, refused("/sort"));
+        // Guard: a sort is one the list declares, a limit at most its own (review M9).
+        assert_eq!(answer(json!({"sort": "secret_note desc"})).await, refused("/sort"), "an undeclared sort");
+        assert_eq!(answer(json!({"limit": 51})).await, refused("/limit"), "past the declared limit");
         let undeclared = answer(json!({"filters": [["secret_note", "=", "cost 3"]]})).await;
         assert_eq!(undeclared, answer(json!({"filters": [["no_such_field", "=", "x"]]})).await, "undeclared and unknown alike");
         assert_eq!(undeclared, refused("/filters"));

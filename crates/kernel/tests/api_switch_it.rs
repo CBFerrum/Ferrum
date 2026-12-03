@@ -266,6 +266,9 @@ fn each_needs_a_confirmation_of_that_change() {
         // Closing needs none; no program opens an app.
         w.k.set_api_level(&unproved, "crm", Level::Off).await.expect("closing");
         assert!(w.k.set_api_level(&w.admin, "crm", Level::Server).await.is_err(), "off a screen");
+        // Guard: `is_admin` in set_api_level (review M9): a member at a screen, however recently proved, changes no level.
+        let member = Ctx { is_admin: false, ..w.confirmed() };
+        assert!(matches!(w.k.set_api_level(&member, "crm", Level::Off).await, Err(Error::Forbidden(_))), "a member closed an app");
     });
 }
 

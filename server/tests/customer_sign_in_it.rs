@@ -249,6 +249,20 @@ fn customer_sign_out_everywhere_leaves_staff_screens_signed_in() {
         // Guard: logout_customer_everywhere moves no token version.
         let (status, _, _) = w.call(Method::GET, "/api/admin/api", Cred::Cookie(&w.cookie), &[], None).await;
         assert_eq!(status, StatusCode::OK, "the screens stay signed in");
+        // Guard: `client is not null` in logout_customer (review M9): a customer's sign-out never ends a screen's session.
+        let mut tx = w.k.db.system_tx().await.unwrap();
+        let screens: Vec<uuid::Uuid> = sqlx::query_scalar("select id from user_session where user_id = $1 and client is null and revoked_at is null")
+            .bind(w.admin.user)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert!(!screens.is_empty(), "the administrator's screen session");
+        for sid in screens {
+            w.k.logout_customer(w.tenant, w.admin.user, sid).await.unwrap();
+        }
+        let (status, _, _) = w.call(Method::GET, "/api/admin/api", Cred::Cookie(&w.cookie), &[], None).await;
+        assert_eq!(status, StatusCode::OK, "a screen session ended by a customer's sign-out");
     });
 }
 

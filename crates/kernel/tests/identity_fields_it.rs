@@ -60,6 +60,7 @@ roles:
   - name: Agents
     permissions:
       - {entity: Ticket, read: true, if_owner: true}
+      - {entity: Cart, read: true, create: true, write: true, if_owner: true}
 "#;
 
 static MAIL: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
@@ -274,7 +275,35 @@ fn a_proof_binds_only_the_record_it_was_sent_for() {
         assert_eq!(w.shopper(b).await, Value::Null);
         // A member cannot bind with a proof: only the outside person who answered, signed in.
         let code = w.invite("Cart", b, "shopper", None, "ann@x.test").await;
-        assert!(matches!(w.answer(&w.admin, &identity_purpose("Cart", b, "shopper", None), "ann@x.test", &code).await, Err(Error::Forbidden(_))));
+        // Guard: `!ctx.outside` in bind_identity.
+        assert!(
+            matches!(w.answer(&w.admin, &identity_purpose("Cart", b, "shopper", None), "ann@x.test", &code).await, Err(Error::Forbidden(_))),
+            "a member bound"
+        );
+        // Guard: `ctx.is_system || ctx.user.is_nil()` in bind_identity (review M9): not the system acting for the person,
+        // not a context with no person.
+        for (who, what) in [(Ctx { is_system: true, ..ann.clone() }, "the system bound"), (Ctx { user: Uuid::nil(), ..ann.clone() }, "no person bound")] {
+            let code = w.invite("Cart", b, "shopper", None, "ann@x.test").await;
+            assert!(matches!(w.answer(&who, &identity_purpose("Cart", b, "shopper", None), "ann@x.test", &code).await, Err(Error::Forbidden(_))), "{what}");
+        }
+        assert_eq!(w.shopper(b).await, Value::Null);
+    });
+}
+
+/// Review M9: a code is sent for a record only by someone who may change it (`invite_identity`'s write scope).
+#[test]
+fn an_identity_code_is_sent_only_for_a_record_the_sender_may_change() {
+    run(async {
+        let w = World::new().await;
+        let m = w.member("m@x.test").await;
+        let mine = id_of(&w.k.insert(&m, "Cart", obj(json!({"title": "Mine", "email": "ann@x.test"}))).await.unwrap());
+        let theirs = id_of(&w.k.insert(&w.admin, "Cart", obj(json!({"title": "Theirs", "email": "ann@x.test"}))).await.unwrap());
+        let mut tx = w.k.db.tenant_tx(w.admin.tenant).await.unwrap();
+        // Guard: `scope.admits` in invite_identity: a record the sender may not change is not there.
+        let r = w.k.invite_identity(&m, &mut tx, "Cart", theirs, "shopper", None).await;
+        assert!(matches!(r, Err(Error::NotFound(_))), "a code sent for another's record: {r:?}");
+        w.k.invite_identity(&m, &mut tx, "Cart", mine, "shopper", None).await.expect("for a record they may change");
+        tx.commit().await.unwrap();
     });
 }
 

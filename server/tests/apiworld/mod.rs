@@ -153,6 +153,12 @@ impl ferrum_kernel::DocHook for Carts {
             "add_item" if params["qty"] == 13 => {
                 return Err(ferrum_kernel::Error::invalid(format!("not in the cart noted {}", doc["note"].as_str().unwrap_or_default())));
             }
+            "add_item" if params["qty"] == 14 => {
+                return Err(ferrum_kernel::Error::field("qty", format!("the cart noted {} is full", doc["note"].as_str().unwrap_or_default())));
+            }
+            "add_item" if params["qty"] == 15 => {
+                return Err(ferrum_kernel::Error::Conflict(format!("the cart noted {} changed", doc["note"].as_str().unwrap_or_default())));
+            }
             "add_item" => {
                 let sys = Ctx::system(hc.ctx.tenant, hc.ctx.schema.clone());
                 let id = doc["id"].as_str().unwrap_or_default().parse().unwrap_or_default();

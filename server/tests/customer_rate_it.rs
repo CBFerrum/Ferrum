@@ -36,6 +36,14 @@ fn ferrum_client_address_without_the_renderer_secret_is_ignored() {
         // Guard: the secret's digest compared in `address`.
         assert_eq!(address(&headers(&[("ferrum-client-address", "203.0.113.77")]), &key), "198.51.100.7", "no secret");
         assert_eq!(address(&headers(&[("ferrum-client-address", "203.0.113.77"), ("ferrum-renderer", "fr_wrong")]), &key), "198.51.100.7", "a wrong one");
+        // Guard: the key's trusted networks in `address` (review M9): the right secret from elsewhere names no one.
+        let mut key = key;
+        key.renderer_hash = Some(<sha2::Sha256 as sha2::Digest>::digest(b"fr_right").to_vec());
+        let named = headers(&[("ferrum-client-address", "203.0.113.77"), ("ferrum-renderer", "fr_right")]);
+        key.trusted_networks = Some(vec!["10.9.0.0/16".into()]);
+        assert_eq!(address(&named, &key), "198.51.100.7", "the secret from outside the trusted networks");
+        key.trusted_networks = Some(vec!["198.51.100.0/24".into()]);
+        assert_eq!(address(&named, &key), "203.0.113.77", "from a trusted network the renderer names its visitor");
     });
 }
 
