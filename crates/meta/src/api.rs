@@ -120,6 +120,58 @@ pub struct OutsideCalls {
     pub operations: Vec<String>,
 }
 
+/// An identity field's declaration (`identity: {verified: true, address: email}`, A11 2.3.1 rule 12): the field (a link
+/// to `User`) names the person, and `address` is the data field of the same record or row a code is sent to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Identity {
+    pub verified: bool,
+    pub address: String,
+}
+
+/// The portal paths that do not end at an identity field and still load (crates/meta/data/unverified-portal-paths.md,
+/// a list that only shrinks: `scripts/identity_paths.py --check`): `(package, role, entity, via)` rows of its table.
+const UNVERIFIED_PORTAL_PATHS: &str = include_str!("../data/unverified-portal-paths.md");
+
+/// Whether `(package, role, entity, via)` is a listed unverified portal path.
+pub fn listed_unverified_path(package: &str, role: &str, entity: &str, via: &str) -> bool {
+    UNVERIFIED_PORTAL_PATHS.lines().any(|l| {
+        let cells: Vec<&str> = l.trim().trim_matches('|').split('|').map(|c| c.trim().trim_matches('`')).collect();
+        cells.len() >= 4 && cells[..4] == [package, role, entity, via]
+    })
+}
+
+/// What is wrong with a portal rule's path (A11 2.3.1 rule 12): it ends at an identity field, or it reaches nothing.
+/// `listed` says whether the rule is on the list of unverified paths (a workspace's own rules never are).
+pub fn portal_path_problem<'a>(perm: &crate::PermissionDef, def: impl Fn(&str) -> Option<&'a EntityDef>, listed: bool) -> Option<String> {
+    let via = perm.via.as_deref()?;
+    let steps = crate::via::resolve(&perm.entity, via, def).ok()?;
+    match steps.last() {
+        Some(crate::via::ViaStep::Email { identity: true, .. }) => None,
+        _ if listed => None,
+        _ => Some(format!(
+            "a portal rule on {} reaches records by {via}, an address someone typed: a portal path ends at an identity field \
+             (a link to User with identity: {{verified: true, address: ...}})",
+            perm.entity
+        )),
+    }
+}
+
+/// What is wrong with identity field `f` of `e` (A11 2.3.1 rule 12): only on a link to `User`, verified, its address a
+/// data or email field of the same record or row.
+fn identity_problem(e: &EntityDef, f: &crate::FieldDef, i: &Identity) -> Option<String> {
+    if f.ftype != FieldType::Link || f.to.as_deref() != Some("User") {
+        return Some(format!("{}.{}: identity is only on a link to User", e.name, f.name));
+    }
+    if !i.verified {
+        return Some(format!("{}.{}: identity is verified: true (it is set by the kernel or bound by a code, never typed)", e.name, f.name));
+    }
+    if !e.fields.iter().any(|a| a.name == i.address && matches!(a.ftype, FieldType::Data | FieldType::Email)) {
+        return Some(format!("{}.{}: identity address {} is no data or email field of {}", e.name, f.name, i.address, e.name));
+    }
+    None
+}
+
 /// The gate codes a refusal's own words may replace (docs/logic/capabilities.md, "Refusals").
 pub const REFUSAL_CODES: &[&str] = &["schema_invalid", "forbidden", "capability_unavailable", "input_changed", "not_found", "conflict", "invalid"];
 
@@ -190,6 +242,11 @@ pub(crate) fn check_package(all: &Loaded, name: &str, p: &Package) -> Result<(),
         }
     }
     for e in &p.entities {
+        for f in &e.fields {
+            if let Some(why) = f.identity.as_ref().and_then(|i| identity_problem(e, f, i)) {
+                return Err(why);
+            }
+        }
         if let Some(api) = &e.api {
             if all.floor(e) {
                 return Err(format!("{}: an entity of a package with internal entities, a ledger or a line is for staff only: no api", e.name));

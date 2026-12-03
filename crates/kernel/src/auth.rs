@@ -1620,6 +1620,14 @@ impl Kernel {
         if let Some(why) = portal.then(|| p.portal_problem(holds_personal(ctx, &p.entity))).flatten() {
             return Err(Error::field("entity", why));
         }
+        // A portal path to a record whose people are named by identity fields ends at one (A11 2.3.1 rule 12, APIQ-2);
+        // elsewhere the administrator's rule is the workspace's own declaration (BD-02), as before.
+        if portal && identity_path_needed(ctx, p) {
+            let def = |n: &str| ctx.schema.entity(n).map(|e| &e.def);
+            if let Some(why) = ferrum_meta::api::portal_path_problem(p, def, false) {
+                return Err(Error::field("via", why));
+            }
+        }
         sqlx::query(
             "insert into role_permission (tenant_id, role, entity, can_read, can_write, can_create, can_delete, can_submit, can_cancel, \
              can_export, can_import, if_owner, read_groups, write_groups, match_rule, rule_key, via, actions, shared, hide, packaged) \
@@ -1869,6 +1877,22 @@ pub(crate) async fn not_held_by_every_portal_person(tx: &mut Tx, tenant: Uuid, r
         Some(true) => Err(Error::invalid(format!("{what} may not name {role}: it is held by every portal person"))),
         _ => Ok(()),
     }
+}
+
+/// Whether portal rule `p`'s path must end at an identity field when saved (APIQ-2): the record (or child row) it ends on
+/// declares one, so an address on it names nobody's record.
+fn identity_path_needed(ctx: &Ctx, p: &PermissionDef) -> bool {
+    let Some(via) = p.via.as_deref() else { return false };
+    let Ok(steps) = ferrum_meta::via::resolve(&p.entity, via, |n| ctx.schema.entity(n).map(|e| &e.def)) else { return false };
+    let mut at = p.entity.clone();
+    for s in &steps {
+        match s {
+            ferrum_meta::via::ViaStep::Link { to, .. } => at = to.clone(),
+            ferrum_meta::via::ViaStep::Table { of, .. } => at = of.clone(),
+            ferrum_meta::via::ViaStep::Email { .. } => {}
+        }
+    }
+    ctx.schema.entity(&at).is_some_and(|e| e.def.fields.iter().any(|f| f.identity.is_some()))
 }
 
 #[cfg(test)]

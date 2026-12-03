@@ -380,6 +380,11 @@ impl Catalog {
                     if let Some(why) = role.portal.then(|| perm.portal_problem(personal)).flatten() {
                         return invalid(format!("{name}: portal role {}: {why}", role.name));
                     }
+                    // A portal path ends at an identity field, or is on the shrinking list (A11 2.3.1 rule 12, APIQ-2).
+                    let listed = perm.via.as_deref().is_some_and(|v| crate::api::listed_unverified_path(name, &role.name, &perm.entity, v));
+                    if let Some(why) = role.portal.then(|| crate::api::portal_path_problem(perm, entity, listed)).flatten() {
+                        return invalid(format!("{name}: portal role {}: {why}", role.name));
+                    }
                 }
             }
             crate::api::check_package(&crate::api::Loaded { entities: &self.entities, packages: &self.packages }, name, p)

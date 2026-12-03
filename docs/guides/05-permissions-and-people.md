@@ -195,6 +195,19 @@ administrator. The server refuses anything else when the rule is saved (`Permiss
 or changing a record that would end outside the person's reach is refused. A transition is a portal person's to
 take only when it names one of their portal roles.
 
+**Identity fields: whose record it is** (A11 2.3.1 rule 12). A customer's records are reached only through a verified
+identity, never by an address someone typed. An identity field is a link to `User` declaring
+`identity: {verified: true, address: <data field>}`, on a record or on each row of a party's people. Three writers set
+it: the kernel at create, to the outside person making the record (or the system acting for them); a member at a
+screen, who picks the person; and `Kernel::bind_identity(ctx, tx, proof)`, from a `CodeProof` that only
+`Kernel::verify_code_proof` makes, for a code `Kernel::invite_identity` sent to the address the record holds (the
+purpose is `identity_purpose(entity, id, field, row)`). A proof binds once, only while the record's address is still
+the one that answered, and never a field that names someone else; every other write is refused, the system's included.
+For an outside person `if_owner` means `created_by` and identity fields (an `owner_fields` address no longer counts),
+and a portal rule's `via` ends at an identity field. A package's rule that does not loads only while it is a row of
+`crates/meta/data/unverified-portal-paths.md`, which only shrinks (`scripts/identity_paths.py --check`, in local and
+app CI); a rule saved at a screen on a record whose people have identity fields must use them.
+
 **An app's portal pages** (`shell.portal` in the manifest; [docs/plugins.md](../plugins.md), *Portal pages*): drawn
 by the app's own interface at `/portal/{id}/`, calling the app's own endpoints. Portal people hold no roles, so those
 endpoints find what is theirs by `ctx.email` (proven by the code they signed in with), then read or change it as the
