@@ -1545,20 +1545,17 @@ delivery id named, the same body is taken again once that many seconds have pass
 (the public address + `/api/connections/inbound/{id}`), with `?{param}={secret}` for a `query` connection, masked as
 every secret value is in the call log and captures.
 
-**Answers from chat** (S14-2, [BD-TBD](builder/decisions.md#bd-tbd-answers-from-chat-action-tokens)) are **built and
-off**: saving a connection that takes answers, making a token and taking an answer are each refused ("answers from chat
-are not available in this build") unless the kernel turns them on, which only the test kit does. Why: the automation's
-author still picks the operation and destination of the call that carries a token, so the token can go where an
-administrator who knows the signing secret reads it, and editing `operations` resets nothing. S14-2b (a declared send,
-`act.send`, its destination the platform's; `operations` in the reset list; an identity-only sign-in for members' links)
-turns them on. What follows is what is built. A signature may
+**Answers from chat** (S14-2, S14-2b, [BD-TBD](builder/decisions.md#bd-tbd-answers-from-chat-action-tokens)). A signature may
 say what is signed, `base` (a template of `{timestamp}` and `{body}`, the body exactly once; Slack's
 `"v0:{timestamp}:{body}"`; default `{timestamp}.{body}` with a timestamp, `{body}` without). `inbound.json_in` names a
 form field whose value is the JSON payload (Slack's `payload`), read once the call is verified; one that is not JSON is
 refused as an unsigned call is. `inbound.act` (in place of `map` and `handler`) runs one operation as the person who
-answered: `{token_at, who_at, accounts, params?}`, pointers to the **action token** the answer carries and to the
-provider's id of who answered, the name of a connection each person signs in to with their own account (`auth.owner:
-person`, whose sign-ins say whose an account is), and `{input: pointer}` for what the answer gives. The job that
+answered: `{token_at, who_at, accounts, send, identify, params?}`, pointers to the **action token** the answer carries
+and to the provider's id of who answered, `accounts` naming the connection itself, `send` the one operation that carries
+a token (it declares the inputs `account` and `token`, which the platform sets), `identify` the identity-only sign-in
+people link their own accounts with (`{authorize_url, token_url, scopes, account_at}`, with the connection's client;
+`POST /api/connections/{id}/connect?link=true`, an administrator too; `GET /api/connections` lists such a connection with
+`link: true`), and `{input: pointer}` for what the answer gives. The job that
 processes the call takes the token's one use first; maps who answered through their own sign-in; refuses anyone but
 the token's person; then runs the token's capability as them, with their rights then, through the gate under the key
 `chat:{token}`. Any refusal (used, expired, unknown, another account, another connection, not connected, no right) marks
@@ -1571,7 +1568,9 @@ address of the workspace) must have linked their own account to that same connec
 takes answers has `auth: {type: oauth, owner: workspace}`, connected by an administrator, and `act.accounts` naming itself;
 another connection is refused when it is saved, when a token is made and when an answer comes; a member's link keeps
 their account's id and never a token of theirs); the message goes with the workspace's own sign-in, addressed to that
-account; the token is bound to that connection and that account, and the call is given `token` and `account` (where to send it) as inputs. No other way
+account; the token is bound to that connection and that account, and the call is given `token` and `account` (where to send it) as inputs. The call's
+operation must be `act.send` and its inputs never `account` or `token` (refused when the automation is saved and as it
+runs); its other declared inputs are the automation's. No other way
 makes one: not on request, not for someone else. A queued call's job keeps only what to ask for and makes the token as
 the call goes. The capability is one of the workspace's that changes something; `input.id` names the one record;
 `params` are the inputs the answer may give (`values.x` in an update's input, `params.x` in an action's), none fixed and
@@ -1581,10 +1580,12 @@ the one before it is dead, so one call has one live token. An answer is taken on
 on, signed with a timestamp, from the account it was sent to, which must still be that one person's own sign-in to that
 connection, made by them; it runs in
 the workspace's own transaction as that person, its audit line's request id `chat:{connection}:{delivery}` and its
-events' `origin` `chat:{connection}`. Changing such a connection's hosts or address, how answers are verified, its secrets
-or its provider uses up every live token and removes every member's link in the same transaction: members link again.
-What remains trusted: an administrator who changes the connection and then gets a member to link their account again can
-answer as that member; the change is on the administration trail and every answer names the connection on its audit line.
+events' `origin` `chat:{connection}`. Changing such a connection's hosts or address, how answers are verified, its secrets,
+its provider or its operations uses up every live token and removes every member's link in the same transaction: members
+link again. What remains trusted: an administrator who holds the signing secret can answer as a linked member only by
+reading what was sent to that member's own account, or by rewriting the send (which removes every link) and getting
+members to link again; every change is on the administration trail and every answer names the connection on its audit
+line. `act.identify`'s scopes and where the send writes its free inputs are the description's, not checked.
 
 **Pulling**: `"pulls": [{"name": "orders", "operation": "list_orders", "every_minutes": 15, "items_at": "/data",
 "cursor": "token", "next_at": "/next", "cursor_input": "cursor", "max_pages": 5, "map": {…}}]` (`cursor: "time"` gives

@@ -338,13 +338,29 @@ impl Kernel {
     /// ([`Kernel::connection_state_host`]), where the session and every check of
     /// [`Kernel::connect_finish`] are.
     pub async fn connect_start_on(&self, ctx: &Ctx, id: Uuid, session: Uuid, host: Option<&str>) -> Result<String> {
+        self.sign_in_start(ctx, id, session, host, false).await
+    }
+
+    /// Starts the person `ctx` (an administrator too) linking their own account to connection `id`, one that takes
+    /// answers from chat (S14-2b): its identity-only sign-in (`inbound.act.identify`), which says which account at the
+    /// provider is theirs and nothing more; nothing of it is kept but the account's id. The address to send their browser to.
+    pub async fn link_start_on(&self, ctx: &Ctx, id: Uuid, session: Uuid, host: Option<&str>) -> Result<String> {
+        self.sign_in_start(ctx, id, session, host, true).await
+    }
+
+    async fn sign_in_start(&self, ctx: &Ctx, id: Uuid, session: Uuid, host: Option<&str>, link: bool) -> Result<String> {
         let conn = self.load_connection(ctx.tenant, &id.to_string()).await?;
         super::as_owner(ctx, &conn.desc, &conn.name)?;
         let (provider, owner) = oauth(&conn)?;
+        let identify = conn.desc.inbound_more.act.as_ref().and_then(|a| a.identify.clone());
         let owner_id = match owner {
-            // A connection that takes answers: a member links their own account to it, which says which account is
-            // theirs and nothing more (S14-review M5); its tokens are not kept.
-            Owner::Workspace if conn.desc.inbound_more.act.is_some() && !ctx.is_admin && !ctx.outside && !ctx.user.is_nil() => {
+            _ if link => {
+                if identify.is_none() {
+                    return Err(Error::invalid(format!("{} takes no answers from chat: there is no account of yours to link", conn.name)));
+                }
+                if ctx.outside || ctx.user.is_nil() || ctx.agent.is_some() {
+                    return Err(Error::Forbidden("a person of the workspace links their own account".into()));
+                }
                 if !conn.enabled {
                     return Err(Error::invalid(format!("the connection {} is turned off", conn.name)));
                 }
@@ -394,15 +410,20 @@ impl Kernel {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        let mut url = reqwest::Url::parse(&provider.authorize_url).map_err(|_| Error::invalid("the provider's authorize_url is not an address"))?;
+        // A link asks only who the person is, never what the connection's own sign-in asks (S14-2b).
+        let (authorize, scope, params) = match identify.filter(|_| link) {
+            Some(i) => (i.authorize_url, i.scopes.join(" "), BTreeMap::new()),
+            None => (provider.authorize_url.clone(), provider.scope(), provider.params.clone()),
+        };
+        let mut url = reqwest::Url::parse(&authorize).map_err(|_| Error::invalid("the provider's authorize_url is not an address"))?;
         {
             let mut q = url.query_pairs_mut();
             q.append_pair("response_type", "code").append_pair(provider.id_param(), &client_id).append_pair("redirect_uri", &redirect);
-            if !provider.scopes.is_empty() {
-                q.append_pair("scope", &provider.scope());
+            if !scope.is_empty() {
+                q.append_pair("scope", &scope);
             }
             q.append_pair("state", &state).append_pair("code_challenge", &challenge).append_pair("code_challenge_method", "S256");
-            for (k, v) in &provider.params {
+            for (k, v) in &params {
                 q.append_pair(k, v);
             }
         }
@@ -443,13 +464,21 @@ impl Kernel {
         let verifier = self.open_for_platform(Scope::Workspace(ctx.tenant), &context, &sealed, Keyed::SignInState).await?;
         let conn = self.load_connection(ctx.tenant, &conn_id.to_string()).await?;
         let (provider, _) = oauth(&conn)?;
+        // A member's link (S14-2b): the identity-only sign-in's token address, and nothing after it.
+        let link = conn.desc.inbound_more.act.is_some() && !owner_id.is_nil();
+        let identify = conn.desc.inbound_more.act.as_ref().and_then(|a| a.identify.as_ref());
+        let token_url = match (link, identify) {
+            (true, Some(i)) => &i.token_url,
+            (true, None) => return Err(Error::invalid(format!("{} no longer says how a person links their account", conn.name))),
+            (false, _) => &provider.token_url,
+        };
         let form = [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", &self.connection_callback()?), ("code_verifier", &verifier)];
-        let mut answer = match self.token_request(&conn, provider, &provider.token_url, &form).await? {
+        let mut answer = match self.token_request(&conn, provider, token_url, &form).await? {
             Granted::Tokens(t) => t,
             Granted::Refused(why) | Granted::Later(why) => return Err(Error::invalid(format!("the provider did not give tokens: {why}"))),
         };
         // What follows the sign-in (a long-lived token for a short one, the account's facts): each result over the answer.
-        for op in &provider.after {
+        for op in provider.after.iter().filter(|_| !link) {
             match self.signing_op(&conn, op, self.token_inputs(&conn, &answer)?, &answer).await? {
                 Granted::Tokens(Value::Object(more)) => answer.as_object_mut().into_iter().for_each(|a| a.extend(more.clone())),
                 Granted::Tokens(_) => {}
@@ -675,13 +704,15 @@ impl Kernel {
         if let Some(id) = answer.get("id_token").and_then(Value::as_str) {
             seen["id_token"] = claims(id);
         }
-        let account_at = match &conn.desc.auth {
-            Auth::Oauth { provider, .. } => provider.account_at.as_deref(),
+        // A member's link to a connection that takes answers keeps their account's id alone, never their tokens; the
+        // account is where its identity-only sign-in says (S14-2b).
+        let identity_only = conn.desc.inbound_more.act.is_some() && !owner.is_nil();
+        let account_at = match (&conn.desc.auth, conn.desc.inbound_more.act.as_ref().and_then(|a| a.identify.as_ref())) {
+            (_, Some(i)) if identity_only => Some(i.account_at.as_str()),
+            (Auth::Oauth { provider, .. }, _) => provider.account_at.as_deref(),
             _ => None,
         };
         let account = super::at(&seen, account_at).map(|a| a.chars().take(200).collect::<String>());
-        // A member's link to a connection that takes answers keeps their account's id alone, never their tokens.
-        let identity_only = conn.desc.inbound_more.act.is_some() && !owner.is_nil();
         self.vault_open("a sign-in's tokens")?;
         // What the sign-in keeps (`auth.<name>`): this answer's, else what was kept before.
         let names: &[String] = match &conn.desc.auth {
@@ -1100,14 +1131,15 @@ impl Kernel {
         self.workspace_account(ctx.tenant, id).await
     }
 
-    /// The connections a person signs in to with their own account, and whether they have: `{id, name, label, status,
-    /// account}` (`status` null when not connected).
+    /// The connections a person signs in to with their own account, or links it to (one that takes answers from chat,
+    /// `link: true`, S14-2b), and whether they have: `{id, name, label, status, account, link}` (`status` null when not
+    /// connected).
     pub async fn personal_connections(&self, ctx: &Ctx) -> Result<Vec<Value>> {
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         let rows: Vec<(Uuid, String, String, Value, Option<String>, Option<String>)> = sqlx::query_as(
             "select c.id, c.name, c.label, c.description, t.status, t.account from conn c \
              left join conn_token t on t.tenant_id = c.tenant_id and t.conn_id = c.id and t.user_id = $2 \
-             where c.tenant_id = $1 and c.enabled and c.description->'auth'->>'type' = 'oauth' and c.description->'auth'->>'owner' = 'person' order by c.label",
+             where c.tenant_id = $1 and c.enabled and c.description->'auth'->>'type' = 'oauth' and (c.description->'auth'->>'owner' = 'person' or c.description->'inbound'->'act' is not null) order by c.label",
         )
         .bind(ctx.tenant)
         .bind(ctx.user)
@@ -1117,7 +1149,9 @@ impl Kernel {
         Ok(rows
             .into_iter()
             .filter(|r| serde_json::from_value::<super::Description>(r.3.clone()).is_ok_and(|d| super::may_use(ctx, None, &d).is_ok()))
-            .map(|(id, name, label, _, status, account)| json!({"id": id, "name": name, "label": label, "status": status, "account": account}))
+            .map(|(id, name, label, d, status, account)| {
+                json!({"id": id, "name": name, "label": label, "status": status, "account": account, "link": d.pointer("/inbound/act").is_some()})
+            })
             .collect())
     }
 

@@ -136,28 +136,12 @@ pub fn holds(v: &Value) -> bool {
     }
 }
 
-/// What a connection that takes answers, a token or an answer is told while answers from chat are off.
-pub const ANSWERS_OFF: &str = "answers from chat are not available in this build";
-
 impl Kernel {
-    /// Turns answers from chat on for this kernel (S14-2 is built and off until S14-2b): the test kit's alone, as only a
-    /// build with the feature `chat-answers` has it.
-    #[cfg(feature = "chat-answers")]
-    #[doc(hidden)]
-    pub fn allow_chat_answers(&self) {
-        self.chat_answers.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Refused unless answers from chat are on.
-    pub(crate) fn chat_answers_on(&self) -> Result<()> {
-        if self.chat_answers.load(std::sync::atomic::Ordering::SeqCst) { Ok(()) } else { Err(Error::invalid(ANSWERS_OFF)) }
-    }
-
     /// Makes a token for `req.for_user` as call `c` goes out on its connection (S14-2): the connection must take answers
-    /// (`inbound.act`), and the person must have connected their account to its `accounts`, whose id the token is bound
-    /// to with the connection. The call is given `token` and `account` (where to send it) as inputs. Made in `tx`.
+    /// (`inbound.act`), the call must be its `act.send` (S14-2b), and the person must have linked their own account to
+    /// it, whose id the token is bound to with the connection. The call is given `token` and `account` (where to send
+    /// it) as inputs, which the automation never gives. Made in `tx`.
     pub(crate) async fn mint_into(&self, tx: &mut Tx, ctx: &Ctx, c: &mut crate::connections::Call, req: &TokenRequest) -> Result<()> {
-        self.chat_answers_on()?;
         let conn = self.load_connection(ctx.tenant, &c.connection).await?;
         let act = conn
             .desc
@@ -168,6 +152,10 @@ impl Kernel {
         // Only an account the person connected to this same connection themselves (S14-review M2), whatever an older
         // saved description says.
         if let Some(p) = crate::connections::answers_problem(&conn.name, &conn.desc, &act) {
+            return Err(Error::invalid(format!("call: {p}")));
+        }
+        // Only the declared send, its destination the platform's (S14-2b).
+        if let Some(p) = crate::connections::token_call_problem(&act, &c.operation, c.inputs.as_object().into_iter().flat_map(|o| o.keys())) {
             return Err(Error::invalid(format!("call: {p}")));
         }
         let accounts: Vec<String> = sqlx::query_scalar(

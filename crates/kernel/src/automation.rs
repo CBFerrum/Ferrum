@@ -1836,6 +1836,25 @@ pub async fn save(k: &Kernel, ctx: &Ctx, input: &Map<String, Value>) -> Result<U
             }
         }
     }
+    // A call carrying an action token goes only on the operation its connection names for it (S14-2b), checked again
+    // as it runs (Kernel::mint_into).
+    if ctx.is_admin
+        && let Ok(list) = validate_actions(input.get("actions").unwrap_or(&Value::Null))
+    {
+        for (i, s) in list.iter().enumerate() {
+            for a in every(std::slice::from_ref(s)) {
+                if let AutomationAction::Call { connection, operation, inputs, token: Some(_), .. } = a {
+                    let refused = |m: String| Error::Validation(vec![FieldError::new("actions", format!("call: {m}")).in_row("actions", i)]);
+                    let conn = k.load_connection(ctx.tenant, connection).await.map_err(|_| refused(format!("{connection} is not a connection here")))?;
+                    let act =
+                        conn.desc.inbound_more.act.as_ref().ok_or_else(|| refused(format!("{connection} takes no answers, so it carries no action token")))?;
+                    if let Some(p) = crate::connections::token_call_problem(act, operation, inputs.keys()) {
+                        return Err(refused(p));
+                    }
+                }
+            }
+        }
+    }
     let mut tx = k.db.tenant_tx(ctx.tenant).await?;
     if let Ok(list) = validate_actions(input.get("actions").unwrap_or(&Value::Null)) {
         for a in every(&list) {

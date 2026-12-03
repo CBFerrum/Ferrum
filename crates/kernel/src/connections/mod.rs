@@ -1286,9 +1286,36 @@ fn rescheme(headers: &mut [(String, String)], scheme: Option<&str>) {
 pub(crate) fn answers_problem(name: &str, desc: &Description, act: &inbound::Act) -> Option<String> {
     // Sent with the workspace's own sign-in; members' sign-ins only say which account is theirs (S14-review M5).
     let own = matches!(&desc.auth, Auth::Oauth { owner: oauth::Owner::Workspace, .. });
-    (act.accounts != name || !own).then(|| {
-        "inbound.act takes answers only from accounts people connected to this same connection themselves: accounts names this connection, which sends with the workspace's own sign-in (oauth, owner: workspace)".into()
-    })
+    if act.accounts != name || !own {
+        return Some("inbound.act takes answers only from accounts people connected to this same connection themselves: accounts names this connection, which sends with the workspace's own sign-in (oauth, owner: workspace)".into());
+    }
+    // The one operation a token goes out on, its destination the platform's (S14-2b).
+    if !desc.operations.get(&act.send).is_some_and(|op| ["account", "token"].iter().all(|i| op.inputs.iter().any(|n| n == i))) {
+        return Some(
+            "inbound.act.send names the one operation that carries a token, which declares inputs account and token (both set by the platform)".into(),
+        );
+    }
+    // Members link with a sign-in that only says who they are (S14-2b).
+    let Some(i) = &act.identify else {
+        return Some("inbound.act.identify is the sign-in members link their own accounts with: {authorize_url, token_url, scopes, account_at}".into());
+    };
+    let https = |u: &str| reqwest::Url::parse(u).is_ok_and(|u| matches!(u.scheme(), "https" | "http") && u.host_str().is_some() && u.username().is_empty());
+    if !https(&i.authorize_url) || !https(&i.token_url) {
+        return Some("inbound.act.identify's authorize_url and token_url are addresses".into());
+    }
+    if i.scopes.iter().any(|s| s.is_empty() || s.contains(char::is_whitespace)) {
+        return Some("inbound.act.identify.scopes are words without spaces".into());
+    }
+    pointer_problem(&i.account_at).map(|p| format!("inbound.act.identify.account_at: {p}"))
+}
+
+/// Why an automation's `call` with a token to `operation`, given `inputs`, may not go on a connection taking answers as
+/// `act` says (S14-2b): only `act.send` carries a token, and its `account` and `token` are the platform's.
+pub(crate) fn token_call_problem<'a>(act: &inbound::Act, operation: &str, mut inputs: impl Iterator<Item = &'a String>) -> Option<String> {
+    if operation != act.send {
+        return Some(format!("a token goes out only on {}, the operation the connection names for it (inbound.act.send)", act.send));
+    }
+    inputs.any(|n| n == "account" || n == "token").then(|| "account and token are set by the platform, never by the automation".into())
 }
 
 /// Every live action token of connection `conn` used up and its members' account links removed, in `tx` (S14-review
@@ -2535,9 +2562,6 @@ impl Kernel {
         if let Some(p) = self.description_problem(&ctx.schema, &input.description) {
             return Err(Error::field("description", p));
         }
-        if input.description.inbound_more.act.is_some() {
-            self.chat_answers_on().map_err(|e| Error::field("description", e.to_string()))?;
-        }
         if let Some(p) = input.description.inbound_more.act.as_ref().and_then(|a| answers_problem(&input.name, &input.description, a)) {
             return Err(Error::field("description", p));
         }
@@ -2619,11 +2643,12 @@ impl Kernel {
             other => other?,
         };
         self.after_save(&mut tx, ctx.tenant, id, &input.description).await?;
-        // A connection that takes answers, moved (its hosts, address, verification, signing secret or provider): what
-        // was sent and linked before is no one's now (S14-review M2).
+        // A connection that takes answers, moved (its hosts, address, verification, signing secret, provider, or its
+        // operations, the one that sends a token among them): what was sent and linked before is no one's now (S14-review
+        // M2, S14-2b).
         let new_desc = serde_json::to_value(&input.description).map_err(Error::internal)?;
         if let Some((_, was)) = &before {
-            let moved = ["base", "allowed_hosts", "auth", "inbound"].iter().any(|k| was.get(*k) != new_desc.get(*k)) || input.secrets.is_some();
+            let moved = ["base", "allowed_hosts", "auth", "inbound", "operations"].iter().any(|k| was.get(*k) != new_desc.get(*k)) || input.secrets.is_some();
             let answers = was.pointer("/inbound/act").is_some() || input.description.inbound_more.act.is_some();
             if answers && moved {
                 reset_answers(&mut tx, ctx.tenant, id).await?;

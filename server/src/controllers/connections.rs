@@ -122,10 +122,25 @@ fn session(sid: Option<Uuid>) -> Result<Uuid, ApiError> {
     sid.ok_or_else(|| ApiError(Error::Unauthorized("connecting an account is done in the browser, signed in".into())))
 }
 
+#[derive(Deserialize, Default)]
+struct Link {
+    #[serde(default)]
+    link: bool,
+}
+
 /// `POST /api/connections/{id}/connect`: from the browser, signed in → `{url}` to send the browser to. The workspace's
-/// account is an administrator's; a person's own is theirs.
-async fn connect(BrowserSession(ctx, sid): BrowserSession, State(app): State<AppContext>, headers: HeaderMap, Path(id): Path<Uuid>) -> ApiResult<Response> {
-    let url = app_state(&app)?.kernel.connect_start_on(&ctx, id, session(sid)?, crate::shell::request_host(&headers)).await?;
+/// account is an administrator's; a person's own is theirs. `?link=true`: the person (an administrator too) links their
+/// own account to a connection that takes answers from chat, with its identity-only sign-in.
+async fn connect(
+    BrowserSession(ctx, sid): BrowserSession,
+    State(app): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(l): Query<Link>,
+) -> ApiResult<Response> {
+    let k = &app_state(&app)?.kernel;
+    let (sid, host) = (session(sid)?, crate::shell::request_host(&headers));
+    let url = if l.link { k.link_start_on(&ctx, id, sid, host).await? } else { k.connect_start_on(&ctx, id, sid, host).await? };
     Ok(Json(json!({"url": url})).into_response())
 }
 
