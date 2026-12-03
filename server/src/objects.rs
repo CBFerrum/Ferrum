@@ -547,8 +547,8 @@ pub async fn complete(k: &Kernel, objects: &Objects, ctx: &Ctx, id: Uuid) -> Res
         if !objects.exists(&staged).await? {
             return Err(Error::Conflict("nothing has been uploaded yet: send the file to the upload URL first".into()));
         }
+        // The staged copy stays until the file is recorded: a scanner that is down leaves it for another try.
         objects.op.copy(&staged, &key).await.map_err(storage_err)?;
-        objects.delete(&staged).await;
     }
     let Some((stored, sha)) = objects.digest(&key).await? else {
         return Err(Error::Unavailable("storage: the uploaded file vanished while it was being recorded".into()));
@@ -613,6 +613,8 @@ pub async fn complete(k: &Kernel, objects: &Objects, ctx: &Ctx, id: Uuid) -> Res
     tx.commit().await?;
     if parts {
         objects.drop_parts(ctx.tenant, id).await;
+    } else {
+        objects.delete(&staging_key(ctx.tenant, id)).await;
     }
     Ok(json!({"id": id, "url": format!("/files/{id}"), "file_name": name, "size": size, "sha256": sha, "public": false}))
 }
@@ -649,27 +651,30 @@ async fn forget(k: &Kernel, objects: &Objects, tenant: Uuid, id: Uuid) -> Result
     sqlx::query("delete from file_upload where tenant_id = $1 and id = $2").bind(tenant).bind(id).execute(&mut *tx).await?;
     tx.commit().await?;
     objects.drop_parts(tenant, id).await;
+    objects.delete(&staging_key(tenant, id)).await;
     Ok(())
 }
 
 /// Deletes uploads that expired without completing, and whatever bytes they left in the store.
 pub async fn sweep(k: &Kernel, objects: &Objects) -> Result<usize> {
     let mut tx = k.db.system_tx().await?;
-    let gone: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(
+    let gone: Vec<(Uuid, Uuid, bool, String)> = sqlx::query_as(
         // Replicas sweep at the same time: each takes rows nobody else holds.
         "delete from file_upload where (tenant_id, id) in (select tenant_id, id from file_upload \
            where expires_at < now() - interval '5 minutes' and not ferrum_workspace_held(tenant_id) order by expires_at limit 500 for update skip locked) \
-         returning tenant_id, id, parts",
+         returning tenant_id, id, parts, storage_key",
     )
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    for (tenant, id, parts) in &gone {
+    for (tenant, id, parts, key) in &gone {
         if *parts {
             objects.drop_parts(*tenant, *id).await;
         } else {
             objects.delete(&staging_key(*tenant, *id)).await;
         }
+        // A copy a completion made before its scanner failed: never recorded, since the row was still there.
+        objects.delete(key).await;
     }
     Ok(gone.len())
 }

@@ -177,17 +177,20 @@ impl Kernel {
     pub async fn scanner_ok(&self) -> Option<Result<()>> {
         let live = self.live();
         let addr = live.clamd.as_deref()?;
-        Some(
-            async {
-                let mut conn = TcpStream::connect(addr).await.map_err(|e| Error::Unavailable(e.to_string()))?;
-                conn.write_all(b"zPING\0").await.map_err(|e| Error::Unavailable(e.to_string()))?;
-                let mut out = [0u8; 8];
-                let n = conn.read(&mut out).await.map_err(|e| Error::Unavailable(e.to_string()))?;
-                if out[..n].starts_with(b"PONG") { Ok(()) } else { Err(Error::Unavailable("it answered something other than PONG".into())) }
-            }
-            .await,
-        )
+        Some(ping(addr).await)
     }
+}
+
+/// Whether the scanner at `addr` answers `PONG`.
+async fn ping(addr: &str) -> Result<()> {
+    let mut conn = TcpStream::connect(addr).await.map_err(|e| Error::Unavailable(e.to_string()))?;
+    conn.write_all(b"zPING\0").await.map_err(|e| Error::Unavailable(e.to_string()))?;
+    let mut out = [0u8; 8];
+    let n = tokio::time::timeout(Duration::from_secs(10), conn.read(&mut out))
+        .await
+        .map_err(|_| Error::Unavailable("it did not answer".into()))?
+        .map_err(|e| Error::Unavailable(e.to_string()))?;
+    if out[..n].starts_with(b"PONG") { Ok(()) } else { Err(Error::Unavailable("it answered something other than PONG".into())) }
 }
 
 // ── rescans (S7-P1) ──
@@ -263,22 +266,32 @@ impl Kernel {
                         return None;
                     }
                     let end = (at + PIECE).min(size as u64);
-                    // Told apart from the scanner's own failures: a storage error is this file's, not an outage.
-                    Some((store.get_range(&key, at..end).await.map_err(|e| Error::Internal(format!("storage: {e}"))), end))
+                    // Told apart from the scanner's own failures: an object that is gone is this file's; any other
+                    // storage error is storage's, and the run waits for it (`Retryable`).
+                    let piece = store.get_range(&key, at..end).await.map_err(|e| match e {
+                        Error::NotFound(m) => Error::NotFound(m),
+                        e => Error::Retryable(format!("storage: {e}")),
+                    });
+                    Some((piece, end))
                 }
             });
             let verdict = match tokio::time::timeout(SCAN_TIMEOUT, send_to_scanner(&addr, Box::pin(pieces))).await {
                 Ok(Ok(v)) => v,
-                // The scanner cannot be reached or did not answer: the whole run waits, costing nothing.
-                Ok(Err(Error::Unavailable(_))) => return Err(Error::Wait("the malware scanner is down".into(), 300)),
-                // This file alone (a scan past its time, an object storage cannot give): marked tried at these
-                // signatures and passed, so the files after it are still reached (S7 review M2).
+                // Object storage cannot give the bytes now: nothing about this file; the whole run waits, costing nothing.
+                Ok(Err(Error::Retryable(why))) => return Err(Error::Wait(format!("object storage is not answering: {why}"), 300)),
+                // This file alone: its object is gone, or the scanner failed on it (an error, a scan past its time) and
+                // still answers a ping. Marked tried at these signatures and passed, so the files after it are still
+                // reached (S7 review M2, F4). A scanner that no longer answers makes the whole run wait.
                 other => {
+                    let gone = matches!(other, Ok(Err(Error::NotFound(_))));
                     let why = match other {
                         Err(_) => "the scan took longer than its time".to_string(),
                         Ok(Err(e)) => e.to_string(),
                         Ok(Ok(_)) => unreachable!(),
                     };
+                    if !gone && ping(&addr).await.is_err() {
+                        return Err(Error::Wait("the malware scanner is down".into(), 300));
+                    }
                     tracing::warn!(%tenant, file = %id, "rescan: passed over: {why}");
                     let mut tx = self.db.system_tenant_tx(tenant).await?;
                     sqlx::query("update file_object set scanned_at = now(), scan_signatures = coalesce($3, scan_signatures) where tenant_id = $1 and id = $2")

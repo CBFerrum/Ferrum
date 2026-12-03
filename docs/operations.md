@@ -100,6 +100,7 @@ start; a secret, or a setting read from the environment by someone else, lives i
 | `ui_dir` | `FERRUM_UI_DIR` | text |  | installation, next start | Interfaces registered at start-up from a directory with one directory of built files per app id (`<dir>/<app>/index.html`), for apps whose crate carries none: an interface compiled into an app's crate is the one served, and a copy of it here is skipped with a warning. The image sets it to `/app/ui`, which holds the shell's and Studio's (built from Ferrum-Frontend at the commit the Dockerfile pins); point it elsewhere to run others. |
 | `ui_source` | `FERRUM_UI_SOURCE` | text |  | installation, next start | Development: a server listing built interfaces (`index.json`, as Ferrum-Frontend's `npm run build:apps` writes `dist-apps/`), fetched at start-up and every ten minutes, files checked against their digests. |
 | `connection_hosts` | `FERRUM_CONNECTION_HOSTS` | text |  | installation, at once | Hosts a connection may reach on a private address or over plain http, comma-separated: a service inside your own network. Others are https on public addresses only. |
+| `helpers` | `FERRUM_HELPERS` | int | `2` | installation, next start | How many file helpers (apps' parsers of untrusted files) run at once on a replica (default 2), so that parsing never takes the processor from requests. Helpers run only inside the operator's sandbox (see *File helpers*). |
 | `connection_upload_mb` | `FERRUM_CONNECTION_UPLOAD_MB` | int | `25` | installation, at once | The most a connection's call sends of stored files in one request, and the largest file it sends in chunks, in MiB (default 25). Raise it for services that take larger media in one request (Telegram 50); a description's file part may declare up to it, never past it ([BD-71](builder/decisions.md#bd-71-the-servers-upload-ceiling-and-a-file-parts-own)). |
 | `sso_allow_private` | `FERRUM_SSO_ALLOW_PRIVATE` | bool | `false` | installation, next start | `true` lets single sign-on reach an identity provider on a private address or over plain http (one inside your own network, such as an in-cluster Keycloak); default `false`. |
 | `push_services` | `FERRUM_PUSH_SERVICES` | text |  | installation, at once | The push services notifications go to, comma-separated: hosts (their subdomains too, over https) or exact origins. Empty: the browsers' own, Chrome's and Edge's (`fcm.googleapis.com`), Firefox's (`push.services.mozilla.com`), Safari's (`push.apple.com`) and Windows' (`notify.windows.com`); see [Notifications on devices](#notifications-on-devices-web-push). |
@@ -1854,8 +1855,8 @@ announced as the event `ferrum.file.quarantined`, and told to every administrato
 told it is held back (403 `quarantined`); anyone else finds nothing. An administrator lists them
 (`GET /api/admin/files/quarantined`) and deletes one, or releases a false positive with a reason
 (`POST /api/admin/files/{id}/release`, audited `malware_released`; a released file is not rescanned). The doctor counts
-both. An upload the scanner refuses answers 422 `malware_found`. Files the platform makes itself (generated documents,
-a workspace's export) are stored `unscanned` and are not rescanned as a backlog.
+both. An upload the scanner refuses answers 422 `malware_found`. Files the platform makes itself are stored `unscanned`:
+generated documents are then rescanned as any backlog is; a workspace's export is not rescanned.
 
 Known limits of holding a file back: a copy already out of the server's hands stays readable where it went (a public
 file or a brand file a browser or CDN cached, sent `immutable` for a year; an export made before the hold; a direct link
@@ -1872,7 +1873,9 @@ without one ("file helpers are not configured on this installation"). Apps then 
 text, the file itself still stored and scanned.
 
 The sandbox is the first line of `/run/ferrum/helper-sandbox` (a mounted file, never a setting in the database:
-whoever writes it runs a program; the server refuses to start when it can be written by anyone but its owner). It is
+whoever writes it runs a program). The server opens it once, never through a symlink (on Kubernetes, mount it by
+`subPath`), and refuses to start unless the file and its directory belong to root or the server's user and no one else
+may write either. It is
 split on spaces, with no quoting; `{dir}` stands for the helper's private working directory and `{program}` for the
 server's program; the helper's command is appended. The server reads it at start.
 
@@ -1880,7 +1883,7 @@ server's program; the helper's command is appended. The server reads it at start
 |---|---|
 | A fixed command (no name, type or field of a request reaches it); an empty environment; stdin, stdout and stderr only | That the helper does not read the server's files, the vault's key files or `/proc/<server>/environ` (it runs as the server's user) |
 | A private, empty working directory (mode 0700) removed with all it holds afterwards | No network |
-| Its own process group, killed whole at the wall time, at the output cap and when it ends | A process that leaves the group (`setsid`) or outlives it: use a PID namespace and die-with-parent |
+| Its own process group, killed whole at the wall time, at the output cap, when it ends, and when the caller stops waiting (a client that disconnects) | A process that leaves the group (`setsid`) or outlives it: use a PID namespace and die-with-parent |
 | CPU time, open files (16), no core dumps, a file size of 0 (a file cannot grow; it can still be truncated, renamed or deleted where the user may); memory on Linux only (macOS ignores it); no-new-privileges on Linux | Which system calls it may make (seccomp, Landlock) |
 | `FERRUM_HELPERS` (default 2) at once per replica; its output capped by the caller | |
 

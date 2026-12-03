@@ -535,6 +535,13 @@
   doc: >-
     Hosts a connection may reach on a private address or over plain http, comma-separated: a service inside your own
     network. Others are https on public addresses only.
+- key: helpers
+  env: FERRUM_HELPERS
+  type: int
+  default: "2"
+  doc: >-
+    How many file helpers (apps' parsers of untrusted files) run at once on a replica (default 2), so that parsing
+    never takes the processor from requests. Helpers run only inside the operator's sandbox (see *File helpers*).
 - key: connection_upload_mb
   env: FERRUM_CONNECTION_UPLOAD_MB
   type: int
