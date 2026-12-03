@@ -2322,3 +2322,15 @@ closed refuses guarded writes (503). No third party: no captcha, nothing to see 
 **Why.** Every public write needs the same protections, and one implementation is easier to keep right than one per
 app (design S4 §2.8). A wrong code must never lock its person out (A11 D10), so the way past the hour's block on an
 address is work a stranger must spend per request, not a lock.
+
+## BD-103. An identity is bound by whoever answers the code sent to the record's address
+
+**Decision.** An identity field (APIQ-2) is bound to the signed-in outside person who answers the code sent to the
+address the record holds (`Kernel::bind_identity`), whether or not that address is the one their own account signs in
+with. The code is sent only by the workspace's people or the app's own work for them (`invite_identity` refuses a
+context outside the workspace, review L12), so the address it goes to is one staff accepted on the record.
+
+**Why.** A customer books with a work address and signs in with a personal one; requiring the two to match would turn
+every such record into a support case, while the proof already shows the person holds the record's address now (and
+the bind refuses once that address changes, or the field names someone else). Letting a customer send the code would
+let anyone who can type into the address field choose where it goes.

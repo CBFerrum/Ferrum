@@ -1227,6 +1227,11 @@ impl Kernel {
     /// ([`Kernel::bind_identity`]). For app code acting for a person with write rights on the record; one live code per
     /// record, field and row (a new one ends the one before).
     pub async fn invite_identity(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, field: &str, row: Option<Uuid>) -> Result<crate::messages::Sent> {
+        // Staff (or the app's own work for them) send it, never a person outside (review L12, BD-103): whoever may type
+        // the address would choose where the code that binds the record goes.
+        if ctx.outside {
+            return Err(Error::Forbidden("an identity code is sent by the workspace's people, not from outside".into()));
+        }
         let ent = self.entity(ctx, entity)?;
         let scope = crate::ctx::row_scope(ctx, &ent, crate::ctx::Action::Write)?;
         let doc = self.get_tx(ctx, tx, entity, id, true).await?;

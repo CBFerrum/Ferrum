@@ -308,6 +308,13 @@ fn an_identity_code_is_sent_only_for_a_record_the_sender_may_change() {
         assert!(matches!(r, Err(Error::NotFound(_))), "a code sent for another's record: {r:?}");
         w.k.invite_identity(&m, &mut tx, "Cart", mine, "shopper", None).await.expect("for a record they may change");
         tx.commit().await.unwrap();
+        // Guard: `ctx.outside` in invite_identity (review L12): a customer, even on a cart they may change, sends no code.
+        let ann = w.customer("ann@x.test").await;
+        let made = id_of(&w.k.insert(&ann, "Cart", obj(json!({"title": "Ann's", "email": "eve@x.test"}))).await.unwrap());
+        let mut tx = w.k.db.tenant_tx(w.admin.tenant).await.unwrap();
+        let r = w.k.invite_identity(&ann, &mut tx, "Cart", made, "shopper", None).await;
+        assert!(matches!(r, Err(Error::Forbidden(_))), "a code sent from outside: {r:?}");
+        tx.rollback().await.unwrap();
     });
 }
 
