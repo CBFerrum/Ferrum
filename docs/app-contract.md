@@ -189,6 +189,16 @@ create does something outside the system (sends, calls, charges) may refuse a wr
 door does it at most once; a key with a prefix an app reserves (`platform:` for a provider's own sends) it may refuse from
 anyone but the caller it is reserved to, by `ctx.user`.
 
+**A role every member holds** ([BD-96](builder/decisions.md#bd-96-a-role-every-member-holds)): a package role with
+`member_default: true` is held by every active member without being given it (never by a portal person, a guest or a
+customer context). It may hold only `read` and named `actions`; it counts for entity rights and a record's action and
+transition roles, never where a role is asked for by name (tasks, connections, capability grants, recipients, conflict
+rules). Studio's `Dashboard Viewer` is one: an app shipping dashboards needs give nobody a role to read them.
+
+**A collection action that writes (N5a).** A collection action (`collection: true`) may ask `permission: write`: a
+role whose rule names it (`{entity: Device, actions: [fleet_command]}`) runs it with no `create` or `write` on the
+entity; anyone else needs entity-wide `write`. The rule takes no `where`, `via`, `if_owner` or `shared`.
+
 ## Files an app keeps for its own work
 
 What an app keeps for its own work in the platform's file store (built artifacts, databases' backups, a customer's

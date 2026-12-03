@@ -336,6 +336,7 @@ fn blank(f: &FieldDef, id: Uuid) -> Value {
         FieldType::Url => json!("https://erased.invalid"),
         FieldType::Date => json!("1900-01-01"),
         FieldType::Json => json!({}),
+        FieldType::Decimal | FieldType::Currency | FieldType::Percent | FieldType::Int => json!(0),
         _ => json!(format!("Erased {token}")),
     }
 }
@@ -748,7 +749,9 @@ impl Kernel {
                'created_at', created_at, 'last_login_at', last_login_at, \
                'roles', coalesce((select jsonb_agg(role order by role) from user_role r where r.tenant_id = u.tenant_id and r.user_id = u.id), '[]'::jsonb), \
                'held_by_every_portal_person', coalesce((select jsonb_agg(d.name order by d.name) from role d \
-                 where d.tenant_id = u.tenant_id and d.portal and d.portal_default and u.kind = 'portal'), '[]'::jsonb)) \
+                 where d.tenant_id = u.tenant_id and d.portal and d.portal_default and u.kind = 'portal'), '[]'::jsonb), \
+               'held_by_every_member', coalesce((select jsonb_agg(d.name order by d.name) from role d \
+                 where d.tenant_id = u.tenant_id and d.member_default and not d.portal and u.kind not in ('portal', 'guest')), '[]'::jsonb)) \
              from app_user u where tenant_id = $1 and lower(email::text) = any($2)",
         )
         .bind(ctx.tenant)
@@ -814,12 +817,21 @@ impl Kernel {
         for held in crate::connections::personal::held_report(&mut tx, ctx.tenant, account_id, &emails, &theirs).await? {
             apps.push(json!({"app": "connections", "held": held}));
         }
+        // Which of their addresses proved themselves here (N9), and when.
+        let lower: Vec<String> = emails.iter().map(|e| e.trim().to_lowercase()).collect();
+        let proven: Vec<Value> = sqlx::query_scalar(
+            "select jsonb_build_object('address', address, 'proven_at', proven_at, 'how', how) from proven_address where tenant_id = $1 and address = any($2) order by address",
+        )
+        .bind(ctx.tenant)
+        .bind(&lower)
+        .fetch_all(&mut *tx)
+        .await?;
         tx.rollback().await?;
         // Sandboxes of this workspace hold a copy of what it held of them when each was made (sandbox.rs).
         let sandboxes = self.sandboxes_of(ctx.tenant).await?;
         Ok(json!({
             "email": email, "addresses": emails, "phone": phone, "records": records, "possibly": possibly, "account": account, "held": held,
-            "sign_ins": sign_ins, "reads": read, "reads_of_their_records": read_of_theirs, "agents": agents, "apps": apps, "not_searched": ctx.schema.undeclared_personal_data, "sandboxes": sandboxes,
+            "proven_addresses": proven, "sign_ins": sign_ins, "reads": read, "reads_of_their_records": read_of_theirs, "agents": agents, "apps": apps, "not_searched": ctx.schema.undeclared_personal_data, "sandboxes": sandboxes,
         }))
     }
 
@@ -906,6 +918,9 @@ impl Kernel {
         if !messages.is_empty() {
             apps.push(json!({"app": "messages", "erased": messages.len()}));
         }
+        // Their addresses' proofs (N9): a later sender asks again, and finds none.
+        let lower: Vec<String> = emails.iter().map(|e| e.trim().to_lowercase()).collect();
+        sqlx::query("delete from proven_address where tenant_id = $1 and address = any($2)").bind(ctx.tenant).bind(&lower).execute(&mut *tx).await?;
         // What connections keep of them; their own sign-ins' tokens go here, and are revoked once this commits.
         let records: Vec<(String, Uuid)> = erased.iter().filter_map(|e| Some((e["entity"].as_str()?.to_string(), e["id"].as_str()?.parse().ok()?))).collect();
         let conns = crate::connections::personal::erase_held(self, &mut tx, ctx.tenant, account, &emails, &records).await?;

@@ -691,6 +691,11 @@ pub const ERASABLE_TYPES: &[FieldType] = &[
     FieldType::Date,
     FieldType::Json,
     FieldType::Table,
+    // Coordinates and other figures about a person (N7): erased to null, a required one to 0.
+    FieldType::Decimal,
+    FieldType::Currency,
+    FieldType::Percent,
+    FieldType::Int,
 ];
 
 /// A fully loaded package: manifest + entity files + SQL + print templates.
@@ -1006,7 +1011,8 @@ pub struct ActionDef {
     /// writing an audit entry, in a read-only transaction when run on its own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
-    /// Bound to no record (A11 2.3.1): input `{params}`, permission `read` (then `read_only`) or `create`.
+    /// Bound to no record (A11 2.3.1): input `{params}`, permission `read` (then `read_only`), `create`, or `write` (N5a:
+    /// given by name to people who cannot create records; anyone else needs entity-wide `write`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub collection: bool,
     /// What the action asks for before it runs (the UI shows a dialog; the API takes them as the
@@ -1532,6 +1538,9 @@ pub struct RoleDef {
     /// whose rules reach only the person's own records. Only a portal role may be one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub portal_default: bool,
+    /// Held by every member without being given it: read and named actions only. Never with `portal` or `visitor`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub member_default: bool,
     /// Held by anyone on the customer door, an anonymous visitor included (A11 2.3.1): only what
     /// [`PermissionDef::visitor_problem`] lets through. Never with `portal`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

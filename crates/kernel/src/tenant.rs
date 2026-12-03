@@ -154,11 +154,28 @@ impl Kernel {
                             .await?;
                     }
                 }
+                // A version that drops the mark every member holds takes the role from everyone, and the audit trail says so.
+                if !role.member_default {
+                    let cleared: bool =
+                        sqlx::query_scalar("select exists (select 1 from role where tenant_id = $1 and name = $2 and package = $3 and member_default)")
+                            .bind(tenant)
+                            .bind(&role.name)
+                            .bind(name)
+                            .fetch_one(&mut *tx)
+                            .await?;
+                    if cleared {
+                        let diff = serde_json::json!({"role": role.name, "member_default": false, "by": format!("package {name}")});
+                        crate::audit::record_as(&mut tx, tenant, None, "package", crate::audit::ADMIN, "Role", Uuid::nil(), "member_default", None, diff)
+                            .await?;
+                    }
+                }
                 // A package's portal mark follows its version (BD-02); its roles stay its own. Whether every portal person
-                // holds one is the workspace's once it has the role: set on install, never again (BD-89).
+                // holds one is the workspace's once it has the role: set on install, never again (BD-89). Whether every
+                // member holds one follows the package always: no route changes it.
                 sqlx::query(
-                    "insert into role (tenant_id, name, description, package, portal, portal_default) values ($1, $2, $3, $4, $5, $6) \
-                     on conflict (tenant_id, name) do update set portal = excluded.portal, portal_default = role.portal_default and excluded.portal \
+                    "insert into role (tenant_id, name, description, package, portal, portal_default, member_default) values ($1, $2, $3, $4, $5, $6, $7) \
+                     on conflict (tenant_id, name) do update set portal = excluded.portal, portal_default = role.portal_default and excluded.portal, \
+                     member_default = excluded.member_default \
                      where role.package = excluded.package",
                 )
                 .bind(tenant)
@@ -167,6 +184,7 @@ impl Kernel {
                 .bind(name)
                 .bind(role.portal)
                 .bind(role.portal_default)
+                .bind(role.member_default)
                 .execute(&mut *tx)
                 .await?;
                 // A rule row follows the releases of the package that wrote it, and of none other: two packages

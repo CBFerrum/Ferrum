@@ -94,6 +94,14 @@ const PEOPLE: &str = r#"
   fields:
     - {name: visitor, type: link, to: Visitor}
     - {name: notes, type: text}
+- name: Spot
+  label: Spot
+  kind: master
+  fields:
+    - {name: owner, type: email}
+    - {name: lat, type: decimal}
+    - {name: lng, type: decimal}
+    - {name: visits, type: int, required: true}
 - name: Diner
   label: Diner
   kind: master
@@ -127,7 +135,8 @@ fn catalog() -> Catalog {
         "  - {entity: Visitor, match: email, phone: phone, name: full_name, erase: [full_name, email, phone, notes]}\n  - {entity: Receipt, match: payer, retain: \"Accounting records\"}\n  \
          - {entity: Diner, match: phone, phone: phone, name: guest_name, erase: [guest_name, phone]}\n  \
          - {entity: Visit, match: visitor, erase: [notes]}\n  \
-         - {entity: Visitor, match: companions.email, erase: [companions]}\n",
+         - {entity: Visitor, match: companions.email, erase: [companions]}\n  \
+         - {entity: Spot, match: owner, erase: [owner, lat, lng, visits]}\n",
     );
     let c = Catalog::load_dir(&dir).expect("catalog");
     let _ = std::fs::remove_dir_all(&dir);
@@ -747,4 +756,32 @@ async fn scenario() {
     tx.commit().await.unwrap();
     assert!(!old_text.contains("Kept too long") && old_text.contains("Old question") && old_text.contains("tool_result"), "{old_text}");
     assert!(new_text.contains("Read just now"), "a recent result stays: {new_text}");
+
+    // ── N7: an_erasure_blanks_declared_numbers (coordinates and a count, in a workspace of their own) ──
+    let spots = workspace(&k, "spots").await;
+    let session = k.login("spots", "admin@spots.test", "Correct-Horse-9").await.unwrap();
+    let boss = k.load_ctx(spots, session.user, Some(session.token_version), "it".into()).await.unwrap();
+    let spot = k.insert(&boss, "Spot", obj(json!({"owner": "sam@spots.test", "lat": "51.5", "lng": "-0.12", "visits": 7}))).await.unwrap();
+    let spot_id: Uuid = spot["id"].as_str().unwrap().parse().unwrap();
+    k.update(&boss, "Spot", spot_id, obj(json!({"lat": "51.51", "lng": "-0.13"})), None).await.unwrap();
+    k.erase_personal_data(&boss, "sam@spots.test", "Request N7").await.unwrap();
+    let after = k.get(&boss, "Spot", spot_id, false).await.unwrap();
+    assert_eq!(
+        (after["lat"].clone(), after["lng"].clone(), after["visits"].clone()),
+        (Value::Null, Value::Null, json!(0)),
+        "an_erasure_blanks_declared_numbers: optional figures null, a required count 0"
+    );
+    let mut tx = k.db.system_tx().await.unwrap();
+    let history: Vec<String> = sqlx::query_scalar("select coalesce(diff::text, '') from audit_event where tenant_id = $1 and record_id = $2")
+        .bind(spots)
+        .bind(spot_id)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    for h in &history {
+        for figure in ["51.5", "-0.12", "-0.13"] {
+            assert!(!h.contains(figure), "an_erasure_blanks_declared_numbers: the history still holds {figure}: {h}");
+        }
+    }
 }

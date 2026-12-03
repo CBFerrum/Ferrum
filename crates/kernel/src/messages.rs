@@ -2827,7 +2827,35 @@ impl Kernel {
             .bind(right)
             .execute(&mut **tx)
             .await?;
+        // An e-mail address that answered its code proved itself (N9); a number never counts as one.
+        if right && to.phone.is_none() {
+            self.prove_address(tx, ctx.tenant, &key, "message_code").await?;
+        }
         Ok(right)
+    }
+
+    /// Records that `email` proved itself in workspace `tenant` (N9): it answered a code sent to it. Only the kernel's
+    /// three code writers call it (a code sign-in, a code sign-up, a verified message code), in the transaction that
+    /// accepted the code.
+    pub(crate) async fn prove_address(&self, tx: &mut Tx, tenant: Uuid, email: &str, how: &str) -> Result<()> {
+        sqlx::query("insert into proven_address (tenant_id, address, how) values ($1, lower(trim($2)), $3) on conflict (tenant_id, address) do nothing")
+            .bind(tenant)
+            .bind(email)
+            .bind(how)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
+    /// Whether `email` proved itself in this workspace: it answered a code sent to it (code sign-in, code sign-up, a
+    /// verified message code). Lower-cased and trimmed here. Asked in the sender's transaction (N9): a sender of later
+    /// mail skips an address for which this is false.
+    pub async fn address_proven(&self, tx: &mut Tx, tenant: Uuid, email: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar("select exists (select 1 from proven_address where tenant_id = $1 and address = lower(trim($2)))")
+            .bind(tenant)
+            .bind(email)
+            .fetch_one(&mut **tx)
+            .await?)
     }
 }
 

@@ -226,17 +226,29 @@ impl Catalog {
         Ok(())
     }
 
-    /// The entities packages `deps` add fields to, with those fields (in dependency order, as a workspace has them).
+    /// The entities packages `deps` add fields and actions to, with those fields and actions (in dependency order, as a
+    /// workspace has them).
     fn seen_by(&self, deps: &[String]) -> HashMap<String, EntityDef> {
         let mut out: HashMap<String, EntityDef> = HashMap::new();
         for p in self.order.iter().filter(|n| deps.contains(n)).filter_map(|n| self.packages.get(n)) {
             for ov in &p.manifest.overlays {
                 for op in &ov.ops {
-                    let OverlayOp::AddField { field, .. } = op else { continue };
                     let Some((_, base)) = self.entities.get(&ov.entity) else { continue };
-                    let e = out.entry(ov.entity.clone()).or_insert_with(|| base.clone());
-                    if !e.fields.iter().any(|f| f.name == field.name) {
-                        e.fields.push(field.clone());
+                    match op {
+                        OverlayOp::AddField { field, .. } => {
+                            let e = out.entry(ov.entity.clone()).or_insert_with(|| base.clone());
+                            if !e.fields.iter().any(|f| f.name == field.name) {
+                                e.fields.push(field.clone());
+                            }
+                        }
+                        // N5b: a package role may name an action an overlay it depends on (or its own) adds.
+                        OverlayOp::AddAction { action } => {
+                            let e = out.entry(ov.entity.clone()).or_insert_with(|| base.clone());
+                            if !e.actions.iter().any(|a| a.name == action.name) {
+                                e.actions.push(action.clone());
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -360,6 +372,29 @@ impl Catalog {
                 if role.visitor && role.portal {
                     return invalid(format!("{name}: role {}: a role is visitor or portal, never both", role.name));
                 }
+                if role.member_default && (role.portal || role.visitor) {
+                    return invalid(format!("{name}: role {}: a role every member holds is no portal or visitor role (member_default)", role.name));
+                }
+                if role.member_default
+                    && let Some(perm) = role.permissions.iter().find(|p| {
+                        p.write
+                            || p.create
+                            || p.delete
+                            || p.submit
+                            || p.cancel
+                            || p.export
+                            || p.import
+                            || !p.read_groups.is_empty()
+                            || !p.write_groups.is_empty()
+                            || !p.hide.is_empty()
+                            || p.if_owner
+                            || p.via.is_some()
+                            || p.shared.is_some()
+                            || !p.condition.is_empty()
+                    })
+                {
+                    return invalid(format!("{name}: role {} on {}: a role every member holds grants read and named actions only", role.name, perm.entity));
+                }
                 for perm in &role.permissions {
                     if perm.entity != "*" && !self.entities.contains_key(&perm.entity) {
                         return invalid(format!("{name}: role {} references unknown entity {}", role.name, perm.entity));
@@ -461,7 +496,7 @@ impl Catalog {
                 }
                 for f in &pd.erase {
                     if field(f).is_none_or(|x| !crate::types::ERASABLE_TYPES.contains(&x.ftype)) {
-                        return invalid(format!("{name}: personal data of {}: {f} is not a text, contact, date, JSON or table field", pd.entity));
+                        return invalid(format!("{name}: personal data of {}: {f} is not a text, contact, date, number, JSON or table field", pd.entity));
                     }
                 }
                 if pd.phone.as_deref().is_some_and(|f| field(f).is_none_or(|x| !matches!(x.ftype, FieldType::Phone | FieldType::Data))) {
@@ -1960,5 +1995,115 @@ mod tests {
         let e =
             Catalog::from_packages(vec![core, aa, bb("{x: 0, y: 0, w: 3, h: 2, type: shortcut, label: Go, dashboard: Elsewhere}")]).unwrap_err().to_string();
         assert!(e.contains("names the Dashboard 'Elsewhere'"), "{e}");
+    }
+
+    /// A package `boards` with entity Board and `role` as its one role.
+    fn with_role(role: &str) -> std::result::Result<Catalog, MetaError> {
+        let boards = "[{name: Board, label: Board, kind: master, fields: [{name: name, type: data}], \
+                      actions: [{name: data, label: Data, collection: true, permission: read, read_only: true}]}]";
+        Catalog::from_packages(vec![
+            pkg("{package: core, version: '1'}", CORE),
+            pkg(&format!("{{package: boards, version: '0.1.0', depends: [core], roles: [{role}]}}"), boards),
+        ])
+    }
+
+    #[test]
+    fn a_member_default_role_is_never_portal_or_visitor() {
+        with_role("{name: Board Viewer, member_default: true, permissions: [{entity: Board, actions: [data]}]}").expect("a member's default role");
+        for marks in ["portal: true", "visitor: true"] {
+            let e = with_role(&format!("{{name: Board Viewer, member_default: true, {marks}, permissions: []}}")).unwrap_err().to_string();
+            assert!(e.contains("boards: role Board Viewer: a role every member holds is no portal or visitor role (member_default)"), "{marks}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_member_default_role_grants_read_and_actions_only() {
+        with_role("{name: Board Viewer, member_default: true, permissions: [{entity: Board, read: true, actions: [data]}]}").expect("read and an action");
+        for rule in [
+            "write: true",
+            "create: true",
+            "delete: true",
+            "export: true",
+            "import: true",
+            "if_owner: true",
+            "read_groups: [x]",
+            "hide: [name]",
+            "condition: {name: x}",
+        ] {
+            let e = with_role(&format!("{{name: Board Viewer, member_default: true, permissions: [{{entity: Board, read: true, {rule}}}]}}"))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("boards: role Board Viewer on Board: a role every member holds grants read and named actions only"), "{rule}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_collection_action_may_ask_write() {
+        let with = |permission: &str| {
+            Catalog::from_packages(vec![
+                pkg("{package: core, version: '1'}", CORE),
+                pkg(
+                    "{package: fleet, version: '0.1.0', depends: [core]}",
+                    &format!(
+                        "[{{name: Device, label: Device, kind: master, fields: [{{name: name, type: data}}], \
+                         actions: [{{name: fleet_command, label: Send Command, collection: true, permission: {permission}}}]}}]"
+                    ),
+                ),
+            ])
+        };
+        with("write").expect("a collection action may ask write");
+        let e = with("delete").unwrap_err().to_string();
+        assert!(e.contains("a collection action's permission is create or write, or read with read_only"), "{e}");
+    }
+
+    /// N5b: `holds` (Hold, its own action `place`), `plus` adding `weigh`, and `role` as `role_pkg`'s one role.
+    fn with_overlay_role(role_pkg: &str, depends: &str, role: &str) -> Result<Catalog, MetaError> {
+        let holds = "[{name: Hold, label: Hold, kind: document, fields: [{name: qty, type: int}], actions: [{name: place, label: Place}]}]";
+        let plus =
+            "{package: plus, version: '0.9.0', depends: [holds], overlays: [{entity: Hold, ops: [{op: add_action, action: {name: weigh, label: Weigh}}]}]}";
+        let mut pkgs = vec![pkg("{package: core, version: '1'}", CORE), pkg("{package: holds, version: '0.1.0', depends: [core]}", holds)];
+        if role_pkg == "plus" {
+            let manifest = plus.trim_end_matches('}').to_string() + &format!(", roles: [{role}]}}");
+            pkgs.push(pkg(&manifest, "[]"));
+        } else {
+            pkgs.push(pkg(plus, "[]"));
+            pkgs.push(pkg(&format!("{{package: {role_pkg}, version: '0.1.0', depends: [{depends}], roles: [{role}]}}"), "[]"));
+        }
+        Catalog::from_packages(pkgs)
+    }
+
+    #[test]
+    fn a_package_role_may_name_an_action_an_overlay_adds() {
+        with_overlay_role("plus", "", "{name: Weigher, permissions: [{entity: Hold, actions: [weigh]}]}").expect("the overlay's own package");
+        with_overlay_role("staff", "plus", "{name: Weigher, permissions: [{entity: Hold, actions: [weigh]}]}").expect("a package depending on it");
+    }
+
+    #[test]
+    fn an_action_nobody_adds_is_still_refused() {
+        let e = with_overlay_role("plus", "", "{name: Weigher, permissions: [{entity: Hold, actions: [nope]}]}").unwrap_err().to_string();
+        assert!(e.contains("Hold has no action nope"), "{e}");
+    }
+
+    #[test]
+    fn a_package_that_does_not_depend_on_the_overlay_cannot_name_it() {
+        let e = with_overlay_role("staff", "holds", "{name: Weigher, permissions: [{entity: Hold, actions: [weigh]}]}").unwrap_err().to_string();
+        assert!(e.contains("Hold has no action weigh"), "{e}");
+    }
+
+    #[test]
+    fn a_decimal_field_may_be_declared_for_erasure() {
+        let with = |erase: &str| {
+            Catalog::from_packages(vec![
+                pkg("{package: core, version: '1'}", CORE),
+                pkg(
+                    &format!("{{package: maps, version: '0.1.0', depends: [core], personal_data: [{{entity: Place, match: owner, erase: [{erase}]}}]}}"),
+                    "[{name: Place, label: Place, kind: master, fields: [{name: owner, type: email}, {name: lat, type: decimal}, \
+                      {name: visits, type: int}, {name: seen, type: check}]}]",
+                ),
+            ])
+        };
+        with("owner, lat, visits").expect("coordinates and counts may be erased");
+        let e = with("seen").unwrap_err().to_string();
+        assert!(e.contains("seen is not a text, contact, date, number, JSON or table field"), "{e}");
     }
 }

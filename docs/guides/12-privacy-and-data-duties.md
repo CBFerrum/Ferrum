@@ -46,6 +46,9 @@ personal_data:
   - {entity: CalendarFeed, match: person, erase: [person]}
 ```
 
+`erase:` may list text, contact, date, JSON and table fields, and numbers (`decimal`, `currency`, `percent`, `int`: a
+place's coordinates, N7): an erasure sets a number to null, or 0 where it is required.
+
 The catalog refuses a declaration for an entity outside the package's dependencies
 (`crates/meta/src/catalog.rs`). A package that declares nothing is named in every answer as declaring nothing, so a
 silence is never taken for a search: declare, or say in the README why the app holds no one's data.
