@@ -736,7 +736,7 @@ pub fn grid<T: ReadTxn>(rows: &[Vec<Slot>], txn: &T, cols: usize, text_px: u32) 
 
 // ── what a document uses ──
 
-const NODES: [&str; 25] = [
+const NODES: [&str; 27] = [
     "paragraph",
     "heading",
     "blockquote",
