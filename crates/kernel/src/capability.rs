@@ -622,7 +622,7 @@ impl Kernel {
         // runs itself.
         let run = cap.effect.changes().then(crate::agent::claim_run).flatten();
         let run = &run;
-        with_retry(|| async {
+        let out = with_retry(|| async {
             let mut tx = self.db.tenant_tx(ctx.tenant).await?;
             if let Some(run) = run {
                 crate::agent::open_run(&mut tx, run).await?;
@@ -631,11 +631,13 @@ impl Kernel {
                 // A read promises not to write; the database holds it to that.
                 sqlx::query("set transaction read only").execute(&mut *tx).await?;
             }
-            let out = self.invoke_tx_as(ctx, &mut tx, &inv, granted).await?;
+            let out = self.invoke_tx_inner(ctx, &mut tx, &inv, granted).await?;
             tx.commit().await?;
             Ok(out)
         })
-        .await
+        .await?;
+        // An outside answer is asked once the transaction is gone: no connection is held while the service answers (N3).
+        self.answered_outside(ctx, &cap.operation, cap.entity.as_deref(), out).await
     }
 
     /// Runs a capability in the caller's transaction, with its receipt.
@@ -645,7 +647,32 @@ impl Kernel {
 
     async fn invoke_tx_as(&self, ctx: &Ctx, tx: &mut Tx, inv: &Invocation, granted: bool) -> Result<Receipt> {
         let cap = self.capability_as(ctx, &inv.capability, granted)?;
+        let (operation, entity) = (cap.operation.clone(), cap.entity.clone());
+        let done = self.run_capability(ctx, tx, cap, inv, None).await?;
+        // In a caller's transaction an outside answer is asked in place (N3).
+        self.answered_outside(ctx, &operation, entity.as_deref(), done).await
+    }
+
+    /// [`Kernel::invoke_tx_as`] without the outside answer: [`Kernel::invoke_as`] asks for it after its transaction.
+    async fn invoke_tx_inner(&self, ctx: &Ctx, tx: &mut Tx, inv: &Invocation, granted: bool) -> Result<Receipt> {
+        let cap = self.capability_as(ctx, &inv.capability, granted)?;
         self.run_capability(ctx, tx, cap, inv, None).await
+    }
+
+    /// `receipt` with its result answered by the service outside (N3) when `operation` is an action declared `outside`:
+    /// the first hook of the entity that answers `answer_outside` with what the read prepared. Any other: as it is.
+    async fn answered_outside(&self, ctx: &Ctx, operation: &Operation, entity: Option<&str>, mut receipt: Receipt) -> Result<Receipt> {
+        let (Operation::Action(name), Some(entity)) = (operation, entity) else { return Ok(receipt) };
+        if !crate::receipt::action_def(ctx, entity, name).is_some_and(|a| a.outside) {
+            return Ok(receipt);
+        }
+        for h in self.hooks.for_tenant(entity, &ctx.schema.packages) {
+            if let Some(v) = h.answer_outside(self, ctx, name, &receipt.result).await? {
+                receipt.result = v;
+                return Ok(receipt);
+            }
+        }
+        Err(Error::NotFound(format!("handler for the outside answer of {name}")))
     }
 
     /// App `handle`'s call of another app's operation, for `ctx`'s person, in the caller's transaction `tx`
@@ -706,10 +733,12 @@ impl Kernel {
             _ => None,
         };
         let runner = asking.as_ref().unwrap_or(&system);
+        let (operation, entity) = (cap.operation.clone(), cap.entity.clone());
         let done = match self.run_capability(runner, tx, cap, &Invocation { effect_key: key, ..inv.clone() }, Some(app)).await {
             Ok(done) if done.result.get("_approval").is_some() => {
                 Err(refused(Code::PermissionDenied, format!("{} waits for an approval here, and a call from {app} does it or fails", done.capability)))
             }
+            Ok(done) => self.answered_outside(runner, &operation, entity.as_deref(), done).await,
             done => done,
         };
         // Rolled back to, a savepoint stays: released as well, so that a refusal of the call around this one rolls back

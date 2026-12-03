@@ -80,6 +80,13 @@ pub trait DocHook: Send + Sync {
     async fn collection(&self, hc: &mut HookCtx<'_>, name: &str, params: &Value) -> Result<Option<Value>> {
         Ok(None)
     }
+    /// For an action declared `outside: true` (N3): called after the gate's read-only transaction has ended, with what
+    /// `action`/`collection` answered (`prepared`: everything read from the database). No connection is held. Return
+    /// `Some` with the operation's result when handled. Inside a caller's transaction (`invoke_tx`, `call_tx`, a tile) it
+    /// is called in place.
+    async fn answer_outside(&self, k: &Kernel, ctx: &Ctx, name: &str, prepared: &Value) -> Result<Option<Value>> {
+        Ok(None)
+    }
     /// After any hook handled action `name`, in the same transaction, with the document as the
     /// action left it: lets an app extend a platform action (re-costing a BOM's operations when
     /// "Update Cost" re-costs its materials) and add to its `result`.

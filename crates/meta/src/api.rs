@@ -244,6 +244,9 @@ fn link_of(a: &ActionDef, field: &str) -> Option<String> {
 }
 
 fn action(all: &Loaded, package: &str, e: &EntityDef, a: &ActionDef, granted: &BTreeSet<(String, String)>) -> Result<(), String> {
+    if a.outside && !a.read_only {
+        return Err("an action that asks an outside service after its read is read_only".into());
+    }
     if a.collection {
         if !a.docstatus.is_empty() || a.condition.is_some() || !a.effects.is_empty() {
             return Err("a collection action takes no docstatus, condition or effects: there is no record".into());
