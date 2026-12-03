@@ -771,7 +771,7 @@ impl Kernel {
         let (receipt, given) = self
             .door_invoke(&ctx, &inv, &cap, contract.as_ref(), key.id, audience == Audience::Anyone && handle.is_none())
             .await
-            .map_err(|e| door_error(e, contract.as_ref(), id))?;
+            .map_err(|e| door_error(e, contract.as_ref(), id, &declared_params(&ctx, &cap)))?;
         let mut envelope = serde_json::to_value(&receipt).map_err(Error::internal)?;
         if let Some((token, info)) = &given {
             envelope["handle"] = info.clone();
@@ -931,17 +931,39 @@ fn for_call(ctx: Ctx, id: &str, input: &Value, handles: &[Held]) -> (Ctx, Option
 /// A refusal on the door (A11 2.4 "Errors", R8): its code, status, pointer and fields kept; its words the contract's
 /// `refusals` for that code or the code's own, never a message rendered over a record or a hook's text. A refusal of the
 /// operation itself (a right, the floor) is the door's one 404.
-fn door_error(e: Error, contract: Option<&ferrum_meta::ActionContract>, id: &str) -> Error {
+/// The parameters an action of `cap` declares (none for any other operation): what a refusal may name.
+fn declared_params(ctx: &Ctx, cap: &ferrum_logic::capability::Capability) -> Vec<String> {
+    let Operation::Action(name) = &cap.operation else { return vec![] };
+    let ent = cap.entity.as_deref().and_then(|e| ctx.schema.entity(e));
+    ent.and_then(|e| e.def.actions.iter().find(|a| &a.name == name)).map(|a| a.params.iter().map(|p| p.name.clone()).collect()).unwrap_or_default()
+}
+
+fn door_error(e: Error, contract: Option<&ferrum_meta::ActionContract>, id: &str, params: &[String]) -> Error {
     let code = e.code();
     let words = |fixed: &str| contract.and_then(|c| c.refusals.get(code)).cloned().unwrap_or_else(|| fixed.to_string());
+    // A field or pointer is kept only when it names a declared parameter or a part of the input (review L7): a hook's
+    // refusal may name a field of the record no outside caller is shown.
+    let named = |field: &str| params.iter().any(|p| p == field);
+    let pointer_ok =
+        |p: &str| p.strip_prefix("/params/").map_or_else(|| ["/", "/id", "/params", "/filters", "/sort", "/limit", "/cursor", "/q"].contains(&p), named);
     match e {
         Error::Forbidden(_) | Error::NotFound(_) => gone(id),
-        Error::Validation(fields) => {
-            Error::Validation(fields.into_iter().map(|f| crate::error::FieldError { message: words("this value is not taken"), ..f }).collect())
-        }
+        Error::Validation(fields) => Error::Validation(
+            fields
+                .into_iter()
+                .map(|f| crate::error::FieldError {
+                    message: words("this value is not taken"),
+                    field: if named(&f.field) { f.field } else { String::new() },
+                    row: None,
+                    path: None,
+                })
+                .collect(),
+        ),
         Error::Invalid(_) => Error::Invalid(words("this cannot be done as asked")),
         Error::Conflict(_) => Error::Conflict(words("it changed meanwhile, or was done already")),
-        Error::Refused { code, status, pointer, .. } => Error::Refused { code, status, message: words("this cannot be done as asked"), pointer },
+        Error::Refused { code, status, pointer, .. } => {
+            Error::Refused { code, status, message: words("this cannot be done as asked"), pointer: pointer.filter(|p| pointer_ok(p)) }
+        }
         other => other,
     }
 }

@@ -346,6 +346,18 @@ fn a_refusal_carries_fixed_words_not_the_records_values() {
             assert!(status.is_client_error(), "{what}: {body}");
             assert!(!body.to_string().contains("birthday"), "{what} carries the record's words: {body}");
         }
+        // Guard: a refusal names only declared parameters (door_error, review L7): a hook's field error on a record field
+        // no api block shows is told without the field's name.
+        let (status, body) = w
+            .invoke(
+                &pk,
+                "shop.cart.add_item",
+                json!({"id": cart, "params": {"qty": 16}}),
+                &[("ferrum-handle", &handle), (STAFF_KEY, "refused-16-0123456789abcdef")],
+            )
+            .await;
+        assert!(status.is_client_error(), "{body}");
+        assert!(!body.to_string().contains("secret_note"), "a refusal named an undeclared field: {body}");
     });
 }
 
