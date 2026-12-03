@@ -312,7 +312,7 @@ pub fn customer_token(st: &AppState, key: &PublishableKey, s: &ferrum_kernel::cu
     let mut claims = serde_json::Map::new();
     claims.insert("tenant".into(), json!(key.tenant_id));
     claims.insert("tv".into(), json!(s.token_version));
-    claims.insert("aud".into(), json!("customer"));
+    claims.insert(crate::sessions::AUDIENCE.into(), json!("customer"));
     claims.insert("client_id".into(), json!(key.key));
     claims.insert("csid".into(), json!(s.session));
     Ok(st.sessions.sign(600, s.user.to_string(), claims)?)

@@ -25,6 +25,11 @@ use std::time::{Duration, Instant};
 /// The vault's name of the environment's secret, copied (crate::secrets): it verifies what carries no key id.
 pub const COPY: &str = "jwt_secret";
 
+/// The claim naming a token's audience (a customer's: A11 2.7, R12). Not JWT's registered `aud`: the `JWT_SECRET` path
+/// (loco's `JWT::validate`, jsonwebtoken) refuses any `aud` it was not told to expect, so a customer token would never
+/// validate where that secret is set (review L9).
+pub const AUDIENCE: &str = "ferrum_aud";
+
 /// The vault's name of the key `n`.
 fn name_of(n: u32) -> String {
     format!("session.{n}")
@@ -191,13 +196,13 @@ impl Sessions {
     /// A token with an `aud` claim (a customer's, A11 2.7, R12) is none of these routes': only
     /// [`Sessions::validate_customer`], which the customer door alone calls, takes one.
     pub async fn validate(&self, token: &str) -> Option<UserClaims> {
-        self.validate_any(token).await.filter(|c| !c.claims.contains_key("aud"))
+        self.validate_any(token).await.filter(|c| !c.claims.contains_key(AUDIENCE))
     }
 
     /// A customer's access token (A11 2.14.8): signed, unexpired, `aud: "customer"` and naming its session. The customer
     /// door (crate::controllers::client_api) alone calls it.
     pub async fn validate_customer(&self, token: &str) -> Option<UserClaims> {
-        self.validate_any(token).await.filter(|c| c.claims.get("aud").and_then(Value::as_str) == Some("customer") && c.claims.contains_key("csid"))
+        self.validate_any(token).await.filter(|c| c.claims.get(AUDIENCE).and_then(Value::as_str) == Some("customer") && c.claims.contains_key("csid"))
     }
 
     async fn validate_any(&self, token: &str) -> Option<UserClaims> {
@@ -217,9 +222,15 @@ impl Sessions {
     /// [`Sessions::validate`] with the keys held now, without reading the vault (where nothing may wait for it).
     pub fn validate_held(&self, token: &str) -> Option<UserClaims> {
         match self.check(token) {
-            Checked::Good(c) if !c.claims.contains_key("aud") => Some(c),
+            Checked::Good(c) if !c.claims.contains_key(AUDIENCE) => Some(c),
             _ => None,
         }
+    }
+
+    /// [`Sessions::validate_customer`] with the keys held now (the unit tests').
+    #[cfg(test)]
+    fn check_customer_held(&self, token: &str) -> bool {
+        matches!(self.check(token), Checked::Good(c) if c.claims.get(AUDIENCE).and_then(Value::as_str) == Some("customer") && c.claims.contains_key("csid"))
     }
 
     async fn read_again(&self, kid: Option<u32>) {
@@ -398,6 +409,13 @@ mod tests {
         let token = configured.sign(60, "pid".into(), claims()).unwrap();
         assert_eq!(key_id(&token), Some(None), "where it is set it signs, naming no key");
         assert!(JWT::new(secret).validate(&token).is_ok(), "as an older build reads it");
+        // A customer's token (review L9) validates where the environment's secret signs too, and only as a customer's.
+        let mut customer = claims();
+        customer.insert(AUDIENCE.into(), json!("customer"));
+        customer.insert("csid".into(), json!("00000000-0000-0000-0000-000000000001"));
+        let token = configured.sign(60, "pid".into(), customer).unwrap();
+        assert!(configured.check_customer_held(&token), "a customer token where JWT_SECRET is set");
+        assert!(configured.validate_held(&token).is_none(), "and never a staff route's");
         assert_eq!(horizon(14, 28_800), Duration::from_secs(14 * 86_400 + 300));
         assert_eq!(horizon(0, 60), Duration::from_secs(86_400 + 300), "a day at least");
     }
