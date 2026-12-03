@@ -387,6 +387,17 @@ impl Catalog {
             for wf in &p.manifest.workflows {
                 validate_workflow(wf, &self.entities).map_err(|m| MetaError::Invalid(format!("{name}: workflow {}: {m}", wf.name)))?;
             }
+            // Each entity's agent block against its workflow, or none (A2-A3 2.2): the transitions and states it names are there.
+            for e in &p.entities {
+                let none = WorkflowDef { name: String::new(), entity: e.name.clone(), initial_state: String::new(), states: vec![], transitions: vec![] };
+                let wf = self.packages.values().flat_map(|q| &q.manifest.workflows).find(|w| w.entity == e.name).unwrap_or(&none);
+                if let Some(problem) = crate::agents::entity_problem(e, Some(wf)) {
+                    return invalid(format!("{name}: {}: {problem}", e.name));
+                }
+            }
+            if let Some(problem) = crate::agents::tables_problem(&p.manifest, &p.sql, |e| self.entities.contains_key(e)) {
+                return invalid(format!("{name}: {problem}"));
+            }
             self.validate_defaults(name, p, &deps)?;
             for pd in &p.manifest.personal_data {
                 let Some(e) = entity(&pd.entity) else {
@@ -1057,6 +1068,10 @@ pub(crate) fn validate_entity(e: &EntityDef, all: &HashMap<&str, &EntityDef>, cu
     if let Some(n) = &e.numbering {
         validate_numbering(e, n)?;
     }
+    // Its agent block (A2-A3 2.2); a workflow's transitions and states are asked where the package's workflow is known.
+    if let Some(problem) = crate::agents::entity_problem(e, None) {
+        return Err(problem);
+    }
     crate::effective::validate_targets(e)
 }
 
@@ -1159,6 +1174,11 @@ fn validate_contract(e: &EntityDef, a: &ActionDef, c: &ActionContract) -> Result
     }
     if c.completion.as_deref().is_some_and(|t| t.trim().is_empty()) {
         return Err(format!("action {}: completion says nothing", a.name));
+    }
+    if let Some(agent) = &c.agent
+        && let Some(problem) = crate::agents::contract_problem(e, a, agent)
+    {
+        return Err(format!("action {}: {problem}", a.name));
     }
     if let Some(once) = &c.answer_once {
         let declared = c.returns.as_ref().and_then(|r| r.get("properties")).and_then(Value::as_object);

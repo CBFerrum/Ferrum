@@ -2,6 +2,7 @@
   label: Device Profile
   label_plural: Device Profiles
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: ops
   title_field: profile_name
   description: What was actually tried with a product, on what firmware, and what it can and cannot do. A profile is a record of evidence, never a claim of compatibility beyond it.
@@ -51,6 +52,7 @@
 - name: Device
   label: Device
   kind: master
+  agent: {money: false, decides: [lifecycle], sends: false}
   module: ops
   title_field: device_name
   search_fields: [device_code, serial_no]

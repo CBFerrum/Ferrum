@@ -14,6 +14,7 @@
   label: Report
   label_plural: Reports
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: studio
   icon: table
   title_field: label
@@ -56,6 +57,7 @@
   label: Dashboard Chart
   label_plural: Dashboard Charts
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: studio
   icon: chart
   title_field: label
@@ -104,6 +106,7 @@
   label: Number Card
   label_plural: Number Cards
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: studio
   icon: hash
   title_field: label
@@ -151,6 +154,7 @@
   label: Dashboard
   label_plural: Dashboards
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: studio
   icon: layout
   title_field: label
@@ -195,12 +199,14 @@
         effect: transactional_action
         returns: {type: object, properties: {id: {type: string, x-ferrum-link: Dashboard}}}
         completion: "A dashboard the caller owns exists, shared with nobody yet, showing copies of the charts and cards when deep"
+        agent: {money: false, destructive: false, decides: false}
   list: {columns: [label, module, sharing], sort: label asc}
 
 - name: Space
   label: Space
   label_plural: Spaces
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: studio
   icon: home
   title_field: label

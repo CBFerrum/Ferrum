@@ -695,8 +695,15 @@ impl Ctx {
     /// The one test of "a decision only a person makes" (BD-83): a context `request_ctx_as` built for this HTTP request
     /// from an interactive session credential, not the system, carrying no app, not the assistant. An automation, a key,
     /// a job, an approval completing later, the assistant and an app's call are each refused where this is required.
+    /// Inside an agent's request no context is (A2-A3 2.3, AG-6): its `Trace` names the agent whatever context the code
+    /// acts as, a person's own included.
     pub fn at_screen(&self) -> bool {
-        self.made == Made::Screen && !self.is_system && self.app.is_none() && self.egress.is_none() && self.agent.is_none()
+        self.made == Made::Screen
+            && !self.is_system
+            && self.app.is_none()
+            && self.egress.is_none()
+            && self.agent.is_none()
+            && crate::db::Trace::agent().is_none()
     }
 
     /// Refused (403 `at_screen`) unless [`Ctx::at_screen`]: a decision only a person makes (A2-A3 2.3), `what` saying

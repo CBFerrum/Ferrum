@@ -2,6 +2,7 @@
   label: Currency
   label_plural: Currencies
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: setup
   title_field: code
   search_fields: [currency_name]
@@ -19,6 +20,7 @@
   label: Unit of Measure
   label_plural: Units of Measure
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: setup
   title_field: uom_name
   fields:
@@ -30,6 +32,7 @@
   label: Company
   label_plural: Companies
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: setup
   title_field: company_name
   search_fields: [abbr]
@@ -54,6 +57,7 @@
 - name: ExchangeRate
   label: Exchange Rate
   kind: master
+  agent: {money: false, decides: true, sends: false}
   module: setup
   fields:
     - {name: from_currency, type: link, to: Currency, required: true, in_list: true, in_filter: true}

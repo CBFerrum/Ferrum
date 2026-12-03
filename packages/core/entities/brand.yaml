@@ -6,6 +6,7 @@
   label: Brand
   label_plural: Brands
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: setup
   title_field: brand_name
   description: "A name, a logo, a colour and a typeface for public pages. The colour is shown as given where text on it and around it reads well, and nudged until it does where it would not (see Shown Colour)."

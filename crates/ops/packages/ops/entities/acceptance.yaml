@@ -2,6 +2,7 @@
   label: Acceptance Procedure
   label_plural: Acceptance Procedures
   kind: master
+  agent: {money: false, decides: false, sends: false}
   module: ops
   title_field: procedure_name
   description: What a device of a profile passes on site before it is commissioned, as the app that brought it says (an industrial solution, FERRUM-IND-018). A passed run records what was checked; it certifies nothing beyond it.
@@ -32,6 +33,7 @@
   label: Acceptance Run
   label_plural: Acceptance Runs
   kind: master
+  agent: {money: false, decides: [status], sends: false}
   module: ops
   title_field: procedure
   description: One device going through one acceptance procedure on site, step by step, with who saw what. Commissioning waits for a passed run of every procedure its profile has.
