@@ -632,6 +632,7 @@ impl Kernel {
         step("recording usage", self.record_usage().await.map(|_| 0));
         step("closing expired support access", self.expire_support().await);
         step("removing ended role grants", self.expire_roles().await);
+        step("ending what lapsed agents left waiting", self.end_lapsed_agents_waiting().await);
         step("starting backfills", self.start_backfills().await.map(|n| n as u64));
         step("telling administrators of narrowed field groups", self.tell_of_narrowed_groups().await);
         step("settling message deliveries that stopped mid-call", self.settle_stalled_messages().await);

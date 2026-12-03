@@ -35,6 +35,11 @@ impl Class {
         }
     }
 
+    /// The class `as_str` names.
+    pub fn parse(s: &str) -> Option<Class> {
+        Class::ALL.into_iter().find(|c| c.as_str() == s)
+    }
+
     /// The least a decision of this class may be: a decision only a person makes, and what has not been classified,
     /// always wait for a person (or are refused).
     pub fn floor(self) -> Decision {
@@ -194,6 +199,14 @@ struct Block<'a> {
     decides: &'a Decides,
     sends: Option<&'a Sends>,
     external: &'a [String],
+}
+
+/// The states `e`'s records wait in to be sent, as its block gives them (§2.2 `sends`): what the stamp and the claim read.
+pub fn sends_of(e: &EntityDef) -> Option<&Sends> {
+    match e.agent.as_ref()?.sends.as_ref()? {
+        SendsDecl::States(s) => Some(s),
+        SendsDecl::Flag(_) => None,
+    }
 }
 
 fn block(e: &EntityDef) -> Option<Block<'_>> {

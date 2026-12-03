@@ -572,6 +572,10 @@ impl Kernel {
             }
         }
         sqlx::query("update tenant set settings = settings || $2 where id = $1").bind(ctx.tenant).bind(Value::Object(clean.clone())).execute(&mut *tx).await?;
+        // Agents on: what active agents left waiting and was held goes on at its senders' next restore (A2-A3 2.7.7).
+        if clean.get("agents").and_then(|a| a.get("enabled")) == Some(&Value::Bool(true)) {
+            crate::agent::release_held(&mut tx, &ctx.schema, ctx.tenant, None).await?;
+        }
         // People's cached contexts hold the networks: every replica drops them now.
         let people = clean.contains_key("staff_networks");
         if people {
