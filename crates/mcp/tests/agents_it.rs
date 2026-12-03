@@ -62,6 +62,20 @@ impl ferrum_domain::reports::ReportSource for Many {
     }
 }
 
+/// A report with a total over what its reader may read (re-read M6): its rows and the count it says they make.
+struct Totals;
+
+#[async_trait::async_trait]
+impl ferrum_domain::reports::ReportSource for Totals {
+    fn catalog(&self) -> Vec<Value> {
+        vec![json!({"name": "mcpagents_totals", "label": "Totals", "module": "mcpagents", "entity": "AgentNote", "scoped": false, "params": []})]
+    }
+    async fn run(&self, k: &Kernel, ctx: &Ctx, _: &str, _: &std::collections::HashMap<String, String>) -> Result<Value> {
+        let rows = k.list(ctx, "AgentNote", &ferrum_kernel::ListQuery { limit: Some(500), ..Default::default() }).await?.rows;
+        Ok(json!({"total": rows.len(), "rows": rows.iter().map(|r| json!({"id": r["id"]})).collect::<Vec<_>>()}))
+    }
+}
+
 static KIT: OnceCell<Kit> = OnceCell::const_new();
 
 /// The agent's calls counted today.
@@ -190,7 +204,11 @@ fn every_agent_tool_is_refused_or_receipted() {
         }
         // A report's rows: at most the agent's records per call (100 by default), saying it was cut; a person's whole.
         ferrum_domain::reports::add_source(Arc::new(Many));
-        ferrum_domain::reports::set_owners(std::collections::HashMap::from([("mcpagents_many".to_string(), vec!["mcpagents".to_string()])]));
+        ferrum_domain::reports::add_source(Arc::new(Totals));
+        ferrum_domain::reports::set_owners(std::collections::HashMap::from([
+            ("mcpagents_many".to_string(), vec!["mcpagents".to_string()]),
+            ("mcpagents_totals".to_string(), vec!["mcpagents".to_string()]),
+        ]));
         let report = json!({"name": "run_report", "arguments": {"name": "mcpagents_many"}});
         let cut = w.as_agent("tools/call", report.clone(), &[]).await["result"]["structuredContent"].clone();
         assert_eq!(
@@ -200,6 +218,19 @@ fn every_agent_tool_is_refused_or_receipted() {
         );
         let whole = w.as_person(&w.owner, "tools/call", report, &[]).await["result"]["structuredContent"].clone();
         assert_eq!(whole["rows"].as_array().map(Vec::len), Some(300), "a person's report is whole");
+        // Its totals cover everything it may read; only its rows are cut (re-read M6): never a total over fewer records.
+        let have: usize = w.k().list(&w.owner, "AgentNote", &ferrum_kernel::ListQuery { limit: Some(500), ..Default::default() }).await.unwrap().rows.len();
+        for n in have..150 {
+            w.k().insert(&w.owner, "AgentNote", obj(json!({"body": format!("counted {n}")}))).await.expect("a note");
+        }
+        let all = w.k().list(&w.owner, "AgentNote", &ferrum_kernel::ListQuery { limit: Some(500), ..Default::default() }).await.unwrap().rows.len();
+        let totals = json!({"name": "run_report", "arguments": {"name": "mcpagents_totals"}});
+        let theirs = w.as_agent("tools/call", totals, &[]).await["result"]["structuredContent"].clone();
+        assert_eq!(
+            (theirs["total"].clone(), theirs["rows"].as_array().map(Vec::len), theirs["truncated"].clone()),
+            (json!(all), Some(100), json!(true)),
+            "the total over every note, the rows cut to 100 (guard: report-totals-whole): {theirs}"
+        );
         // A poll that waits counts `wait_ms / 2000` calls beyond its request; a batch its steps beyond the first (the
         // request itself is counted where its key opens the agent, not here).
         let cursor = w.as_agent("tools/call", json!({"name": "subscribe", "arguments": {}}), &[]).await["result"]["structuredContent"]["cursor"].clone();

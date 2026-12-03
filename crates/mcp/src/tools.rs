@@ -761,15 +761,8 @@ async fn run_tool(k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Result<Val
                         .collect()
                 })
                 .unwrap_or_default();
-            let mut out = ferrum_domain::reports::run(k, ctx, arg(args, "name")?, &params).await?;
-            // An agent's rows at most its records per call (A2-A3 2.9.3), in every rows array of the report (review M6),
-            // saying so.
-            if let Some(a) = &ctx.agent
-                && cut_rows(&mut out, a.limits.records_per_call as usize)
-            {
-                out["truncated"] = json!(true);
-            }
-            Ok(out)
+            // For an agent: totals over all it may read, its rows cut to its records per call, saying so (reports::run).
+            Ok(ferrum_domain::reports::run(k, ctx, arg(args, "name")?, &params).await?)
         }
         "get_audit_trail" => Ok(k.audit_trail(ctx, arg(args, "entity")?, uuid_arg(args, "id")?).await?),
         "get_collaboration" => {
@@ -840,32 +833,6 @@ async fn gated(k: &Kernel, ctx: &Ctx, args: &Value, inv: Invocation) -> Result<V
     }
 }
 
-/// Every array named `rows` in `v`, at any depth, cut to `most`: whether any was cut.
-fn cut_rows(v: &mut Value, most: usize) -> bool {
-    let mut cut = false;
-    match v {
-        Value::Object(m) => {
-            for (k, x) in m.iter_mut() {
-                if k == "rows"
-                    && let Some(rows) = x.as_array_mut()
-                    && rows.len() > most
-                {
-                    rows.truncate(most);
-                    cut = true;
-                }
-                cut |= cut_rows(x, most);
-            }
-        }
-        Value::Array(a) => {
-            for x in a.iter_mut() {
-                cut |= cut_rows(x, most);
-            }
-        }
-        _ => {}
-    }
-    cut
-}
-
 /// The gate's receipt as a write tool answers it.
 fn receipt(r: Receipt) -> Result<Value, Fail> {
     // A call waiting for a person says so (A2-A3 2.5); what it set going outside is named (A2-A3 8, A5.2 receipts).
@@ -897,19 +864,4 @@ pub(crate) fn overview(ctx: &Ctx) -> Value {
         // An agent's own standing (A2-A3 2.10 4): what it is, what it may name, what each class needs, its limits.
         "agent": ctx.agent.as_ref().map(|a| json!({"id": a.id, "name": a.name, "grants": {"operations": a.operations}, "classes": a.table, "limits": a.limits})),
     })
-}
-
-#[cfg(test)]
-mod report_rows {
-    use super::cut_rows;
-    use serde_json::json;
-
-    /// Review M6: every rows array of a report is cut for an agent, not only a top-level one.
-    #[test]
-    fn every_rows_array_is_cut() {
-        let mut report = json!({"rows": [1, 2, 3], "sections": [{"title": "a", "rows": [1, 2, 3]}], "totals": {"rows": [1, 2]}});
-        assert!(cut_rows(&mut report, 2));
-        assert_eq!(report, json!({"rows": [1, 2], "sections": [{"title": "a", "rows": [1, 2]}], "totals": {"rows": [1, 2]}}), "guard: report-rows-nested");
-        assert!(!cut_rows(&mut report, 5), "nothing over: nothing cut");
-    }
 }
