@@ -69,8 +69,8 @@ fn short_hash(s: &str) -> String {
 
 /// What this file makes of a catalog, beside the catalog itself: a new version syncs every database
 /// once, though no package changed. 2: indexes in lists' default order. 4: the agents' fence on every entity and child
-/// table (A2-A3 AG-6).
-const DDL_VERSION: u32 = 4;
+/// table (A2-A3 AG-6). 5: the stamp and the claim on every table whose records wait to be sent (AG-6).
+const DDL_VERSION: u32 = 5;
 
 /// Constraint/index name that fits Postgres' 63-byte limit and is stable.
 fn obj_name(kind: &str, table: &str, cols: &[&str]) -> String {
@@ -182,7 +182,7 @@ impl Ddl<'_> {
         self.triggers = sqlx::query_as::<_, (String, String, String, String)>(
             "select c.relname::text, t.tgname::text, pg_get_triggerdef(t.oid), t.tgenabled::text from pg_trigger t join pg_class c on c.oid = t.tgrelid \
              join pg_namespace n on n.oid = c.relnamespace where n.nspname = current_schema() and not t.tgisinternal and t.tgparentid = 0 \
-             and t.tgname in ('ferrum_held', 'ferrum_held_keep', 'ferrum_agent_fence')",
+             and t.tgname in ('ferrum_held', 'ferrum_held_keep', 'ferrum_agent_fence', 'ferrum_agent_stamp', 'ferrum_agent_claim')",
         )
         .fetch_all(&mut *self.conn)
         .await?
@@ -246,6 +246,33 @@ impl Ddl<'_> {
         .await
     }
 
+    /// The stamp and the claim on `table`, whose records wait to be sent as `s` says (A2-A3 2.4 rows 9-10,
+    /// `ferrum_agent_stamp` before every insert or update, `ferrum_agent_claim` before every update), each unless it is
+    /// there as it would be made.
+    async fn stamp(&mut self, table: &str, s: &ferrum_meta::agents::Sends) -> Result<()> {
+        for (name, events, lists) in
+            [("ferrum_agent_stamp", "insert or update", [&s.waiting, &s.done, &s.ended]), ("ferrum_agent_claim", "update", [&s.waiting, &s.sending, &s.ended])]
+        {
+            let args = std::iter::once(s.field.clone())
+                .chain(lists.map(|l| l.join(",")))
+                .map(|a| format!("'{}'", a.replace('\'', "''")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let there = self
+                .triggers
+                .get(&(table.to_string(), name.to_string()))
+                .is_some_and(|(def, enabled)| *enabled && def.ends_with(&format!(" EXECUTE FUNCTION {name}({args})")) && def.contains("ferrum.copy"));
+            if !there {
+                self.exec(format!(
+                    "create or replace trigger {name} before {events} on {} for each row when ({STANDS_ASIDE}) execute function {name}({args})",
+                    q(table)
+                ))
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn rls(&mut self, table: &str) -> Result<()> {
         if self.policies.contains(&format!("{table}.tenant_isolation")) {
             return Ok(());
@@ -297,6 +324,7 @@ impl Ddl<'_> {
                 "ext",
                 "parent_id",
                 "idx",
+                "agent_stamp",
             ];
             if !known.contains(col.as_str()) && !system.contains(&col.as_str()) {
                 self.report.warnings.push(format!("{table}.{col}: column no longer defined in metadata (kept)"));
@@ -506,7 +534,7 @@ pub async fn is_current(db: &Db, catalog: &Catalog) -> Result<bool> {
 }
 
 /// The entities that have tables of their own.
-fn managed(schema: &Schema) -> Vec<&EffEntity> {
+pub(crate) fn managed(schema: &Schema) -> Vec<&EffEntity> {
     schema.entities.values().map(|e| e.as_ref()).filter(|e| !e.custom && e.def.kind != EntityKind::Child && e.def.kind != EntityKind::Ledger).collect()
 }
 
@@ -519,6 +547,11 @@ async fn tables_and_columns(ddl: &mut Ddl<'_>, schema: &Schema, managed: &[&EffE
             ddl.new_tables.insert(ent.table.clone());
         }
         ddl.add_columns(&ent.table, ent).await?;
+        // A record an agent leaves waiting to be sent carries the agent and its run here (A2-A3 2.4 row 9).
+        if ferrum_meta::agents::sends_of(&ent.def).is_some() && !ddl.columns.get(&ent.table).is_some_and(|c| c.contains_key("agent_stamp")) {
+            ddl.exec(format!("alter table {} add column if not exists agent_stamp jsonb", q(&ent.table))).await?;
+            ddl.columns.entry(ent.table.clone()).or_default().insert("agent_stamp".into(), "jsonb".into());
+        }
         for child in ent.children.values() {
             let Some(cent) = schema.entity(&child.entity) else { continue };
             if !ddl.columns.contains_key(&child.table) {
@@ -862,6 +895,10 @@ async fn sync_locked(conn: &mut PgConnection, catalog: &Catalog, force: bool) ->
         let (decides, money) = fence_args(ent);
         let initial = ent.workflow.as_ref().map_or("", |w| w.def.initial_state.as_str());
         ddl.fence(&t, &ent.def.name, &decides, &money, initial).await?;
+        // A record an agent left waiting keeps its stamp until sent or ended, and moves only inside its run, claimed first.
+        if let Some(s) = ferrum_meta::agents::sends_of(&ent.def) {
+            ddl.stamp(&t, s).await?;
+        }
         for child in ent.children.values() {
             if let Some(cent) = schema.entity(&child.entity) {
                 ddl.links(&child.table, cent, &schema).await?;

@@ -236,6 +236,12 @@ impl AgentRun {
         AgentRun { id: Uuid::now_v7(), agent, allow, request, queued, opened: Default::default() }
     }
 
+    /// Run `id` of `agent`, restored for its queued work allowing `allow` (A2-A3 §2.7.7): every transaction of it is the
+    /// work's, and what that run left waiting is its to move.
+    pub fn restored(id: Uuid, agent: Uuid, allow: BTreeSet<Class>, request: Option<Uuid>) -> AgentRun {
+        AgentRun { id, agent, allow, request, queued: true, opened: Default::default() }
+    }
+
     /// `<run>;<class>,<class>;<request or ->`, as `ferrum.agent_run` holds it: ids and class names only.
     pub fn setting(&self) -> String {
         let classes: Vec<&str> = self.allow.iter().map(|c| c.as_str()).collect();
@@ -303,6 +309,214 @@ pub(crate) fn guard_update(ent: &ferrum_meta::EffEntity, values: &serde_json::Ma
 pub async fn open_run(tx: &mut Tx, run: &AgentRun) -> Result<()> {
     sqlx::query("select set_config('ferrum.agent_tx', $1, true)").bind(run.id.to_string()).execute(&mut **tx).await?;
     Ok(())
+}
+
+/// What the stop rule says of an agent's queued work (A2-A3 §2.7.7).
+pub(crate) enum Stop {
+    /// It goes on, in this run.
+    Go(Arc<AgentRun>),
+    /// It waits (why): its agent is paused, or agents are off.
+    Wait(String),
+    /// It ends (why): its agent is revoked, expired or its owner gone, or the agent may no longer do what it does.
+    End(String),
+}
+
+/// The stop rule (A2-A3 §2.7.7) for queued work of agent `agent`, frozen as `frozen` (`<run>;<classes>;<request or ->`, as
+/// a stamp or a queued row keeps it), that does `declared`: one read of the agent, its owner and the workspace's switch,
+/// in `tx`. Its run goes on allowing what it allowed and the agent's table allows now, never more. Work a person approved
+/// (a run naming a request) goes on through a revocation (C:U8): that is AG-7's, and until then no run names a request.
+pub(crate) async fn stop_rule(tx: &mut Tx, tenant: Uuid, agent: Uuid, frozen: &str, declared: &BTreeSet<Class>) -> Result<Stop> {
+    let mut parts = frozen.split(';');
+    let (run, classes, request) = (parts.next().and_then(|r| r.parse::<Uuid>().ok()), parts.next().unwrap_or_default(), parts.next().unwrap_or("-"));
+    let Some(run) = run else { return Ok(Stop::End("its run could not be read".into())) };
+    if request != "-" {
+        // ponytail: approved work is AG-7's (decide_agent_request makes the only runs that name a request).
+        return Ok(Stop::End("approved work waits for agents' requests (AG-7)".into()));
+    }
+    let found: Option<Row> = sqlx::query_as(AssertSqlSafe(format!("select {COLUMNS} from agent a where a.tenant_id = $1 and a.id = $2")))
+        .bind(tenant)
+        .bind(agent)
+        .fetch_optional(&mut **tx)
+        .await?;
+    let Some(a) = found else { return Ok(Stop::End("its agent is gone".into())) };
+    let owner: bool = sqlx::query_scalar("select coalesce((select kind = 'member' and is_active from app_user where tenant_id = $1 and id = $2), false)")
+        .bind(tenant)
+        .bind(a.owner_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    if a.state == "revoked" || a.expires_at.is_some_and(|at| at <= Utc::now()) || !owner {
+        return Ok(Stop::End(format!("the agent {} was revoked before this ran", a.name)));
+    }
+    let ws = settings(tx, tenant).await?;
+    if !ws.enabled {
+        return Ok(Stop::Wait("waiting: agents are off in this workspace".into()));
+    }
+    if a.state == "paused" {
+        return Ok(Stop::Wait(format!("waiting: the agent {} is paused", a.name)));
+    }
+    let table = a.table(&ws)?;
+    let allow: BTreeSet<Class> = classes.split(',').filter_map(Class::parse).filter(|c| table.get(c) == Some(&Decision::Allowed)).collect();
+    if let Some(c) = declared.iter().find(|c| !allow.contains(c)) {
+        return Ok(Stop::End(format!("the agent's settings no longer allow {}", c.as_str())));
+    }
+    Ok(Stop::Go(Arc::new(AgentRun::restored(run, agent, allow, None))))
+}
+
+/// What became of a waiting record its sender asked for ([`Kernel::restore_record`]).
+#[derive(Debug)]
+pub enum Restored<T> {
+    /// The work ran: as the agent's queued work when an agent left the record waiting, else as before.
+    Done(T),
+    /// It waits, held, its fields as they were (why): its agent is paused, or agents are off.
+    Held(String),
+    /// It was ended, its `sends` field set to the first `ended` value (why): its agent can no longer have it sent.
+    Ended(String),
+}
+
+/// Holds or releases waiting record `id` of `table` (A2-A3 §2.7.7): only the kernel's hold changes `held`, which sits
+/// beside the app's fields; they stay as they are (C:U5).
+async fn hold(tx: &mut Tx, table: &str, tenant: Uuid, id: Uuid, held: bool) -> Result<()> {
+    sqlx::query("select set_config('ferrum.agent_hold', 'on', true)").execute(&mut **tx).await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "/* ferrum:write */ update {table} set agent_stamp = jsonb_set(agent_stamp, '{{held}}', to_jsonb($3::boolean)) where tenant_id = $1 and id = $2"
+    )))
+    .bind(tenant)
+    .bind(id)
+    .bind(held)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("select set_config('ferrum.agent_hold', '', true)").execute(&mut **tx).await?;
+    Ok(())
+}
+
+/// The held waiting records of active agent `agent` (of every active agent: agents switched on) released, in `tx` (A2-A3
+/// §2.7.7 `release_held`): their senders' next restore lets them go.
+pub(crate) async fn release_held(tx: &mut Tx, schema: &ferrum_meta::Schema, tenant: Uuid, agent: Option<Uuid>) -> Result<u64> {
+    sqlx::query("select set_config('ferrum.agent_hold', 'on', true)").execute(&mut **tx).await?;
+    let mut n = 0;
+    for ent in crate::ddl::managed(schema).into_iter().filter(|e| ferrum_meta::agents::sends_of(&e.def).is_some()) {
+        n += sqlx::query(AssertSqlSafe(format!(
+            "/* ferrum:write */ update {} set agent_stamp = jsonb_set(agent_stamp, '{{held}}', 'false') where tenant_id = $1 \
+             and coalesce((agent_stamp ->> 'held')::boolean, false) and ($2::uuid is null or agent_stamp ->> 'agent' = $2::text) \
+             and (agent_stamp ->> 'agent')::uuid in (select id from agent where tenant_id = $1 and state = 'active')",
+            crate::ddl::q(&ent.table)
+        )))
+        .bind(tenant)
+        .bind(agent)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+    }
+    sqlx::query("select set_config('ferrum.agent_hold', '', true)").execute(&mut **tx).await?;
+    Ok(n)
+}
+
+/// The waiting records agent `agent` left ended in `tx`, those a person approved (`approved`) or the others (A2-A3 §2.7.7
+/// `end_waiting`): each `sends` field set to its first `ended` value, which clears the stamp; one audit line saying why.
+pub(crate) async fn end_waiting(tx: &mut Tx, ctx: &Ctx, agent: Uuid, why: &str, approved: bool) -> Result<u64> {
+    let mut n = 0;
+    for ent in crate::ddl::managed(&ctx.schema) {
+        let Some(s) = ferrum_meta::agents::sends_of(&ent.def) else { continue };
+        n += sqlx::query(AssertSqlSafe(format!(
+            "/* ferrum:write */ update {} set {} = $3 where tenant_id = $1 and agent_stamp ->> 'agent' = $2::text \
+             and (split_part(agent_stamp ->> 'run', ';', 3) not in ('', '-')) = $4",
+            crate::ddl::q(&ent.table),
+            crate::ddl::q(&s.field)
+        )))
+        .bind(ctx.tenant)
+        .bind(agent)
+        .bind(&s.ended[0])
+        .bind(approved)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+    }
+    if n > 0 {
+        crate::audit::record_admin(tx, ctx, "Agent", agent, "ended_waiting", None, json!({"records": n, "why": why})).await?;
+    }
+    Ok(n)
+}
+
+impl Kernel {
+    /// The only way to move a record an agent left waiting to be sent (A2-A3 §2.4 row 10, §2.7.7): upkeep, a sink or a job
+    /// calls it with `work`, which claims record `id` of `entity` (into a `sending` value) and sends it. In one short
+    /// transaction, committed before `work` runs, so no lock is held while it works (C:U7): a record no agent left
+    /// waiting runs `work` as before; else the stop rule ends it (its `sends` field set to the first `ended` value), holds
+    /// it while its agent is paused or agents are off (selections skip it: `ferrum_agent_free`), or lets `work` run as the
+    /// agent's queued work in the run that left it waiting, the only run that may move it (`ferrum_agent_claim`).
+    pub async fn restore_record<T, F, Fut>(&self, tenant: Uuid, entity: &str, id: Uuid, work: F) -> Result<Restored<T>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let schema = self.registry.schema(tenant).await?;
+        let ent = schema.entity(entity).ok_or_else(|| Error::NotFound(entity.to_string()))?;
+        let Some(s) = ferrum_meta::agents::sends_of(&ent.def) else { return work().await.map(Restored::Done) };
+        let table = crate::ddl::q(&ent.table);
+        let mut tx = self.db.tenant_tx(tenant).await?;
+        let stamp: Option<Value> = sqlx::query_scalar(AssertSqlSafe(format!("select agent_stamp from {table} where tenant_id = $1 and id = $2 for update")))
+            .bind(tenant)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+        let origin = stamp.as_ref().and_then(|s| Some((s["agent"].as_str()?.parse::<Uuid>().ok()?, s["run"].as_str()?.to_string(), s["held"] == json!(true))));
+        let Some((agent, run, held)) = origin else {
+            tx.commit().await?;
+            return work().await.map(Restored::Done);
+        };
+        match stop_rule(&mut tx, tenant, agent, &run, &BTreeSet::from([Class::External])).await? {
+            Stop::End(why) => {
+                sqlx::query(AssertSqlSafe(format!("/* ferrum:write */ update {table} set {} = $3 where tenant_id = $1 and id = $2", crate::ddl::q(&s.field))))
+                    .bind(tenant)
+                    .bind(id)
+                    .bind(&s.ended[0])
+                    .execute(&mut *tx)
+                    .await?;
+                crate::audit::record(&mut tx, &Ctx::system(tenant, schema.clone()), entity, id, "agent_ended", None, json!({"why": why})).await?;
+                tx.commit().await?;
+                Ok(Restored::Ended(why))
+            }
+            Stop::Wait(why) => {
+                hold(&mut tx, &table, tenant, id, true).await?;
+                tx.commit().await?;
+                Ok(Restored::Held(why))
+            }
+            Stop::Go(run) => {
+                if held {
+                    hold(&mut tx, &table, tenant, id, false).await?;
+                }
+                tx.commit().await?;
+                let out = crate::db::Trace::in_run(run).scope(work()).await?;
+                Ok(Restored::Done(out))
+            }
+        }
+    }
+
+    /// Hourly (A2-A3 §2.7.7): the waiting records of agents revoked or expired that no person approved, ended, in every
+    /// workspace that is neither held nor moving.
+    pub(crate) async fn end_lapsed_agents_waiting(&self) -> Result<u64> {
+        let schema = crate::ddl::cluster_schema(&self.registry.catalog())?;
+        let mut tx = self.db.system_tx().await?;
+        let mut n = 0;
+        for ent in crate::ddl::managed(&schema) {
+            let Some(s) = ferrum_meta::agents::sends_of(&ent.def) else { continue };
+            n += sqlx::query(AssertSqlSafe(format!(
+                "/* ferrum:write */ update {} x set {} = $1 where x.agent_stamp is not null and split_part(x.agent_stamp ->> 'run', ';', 3) in ('', '-') \
+                 and not ferrum_workspace_held(x.tenant_id) and not ferrum_workspace_frozen(x.tenant_id::text) \
+                 and exists (select 1 from agent a where a.tenant_id = x.tenant_id and a.id = (x.agent_stamp ->> 'agent')::uuid \
+                             and (a.state = 'revoked' or a.expires_at <= now()))",
+                crate::ddl::q(&ent.table),
+                crate::ddl::q(&s.field)
+            )))
+            .bind(&s.ended[0])
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        tx.commit().await?;
+        Ok(n)
+    }
 }
 
 /// An agent's row.
@@ -1023,8 +1237,17 @@ impl Kernel {
         .await?
         .rows_affected();
         if changed > 0 {
-            if state == "revoked" {
-                revoke_credentials(&mut tx, ctx.tenant, id).await?;
+            // What it left waiting: ended with a revocation (what a person approved goes on, C:U8), released on a resume
+            // (a pause holds each at its sender's next restore).
+            match state {
+                "revoked" => {
+                    revoke_credentials(&mut tx, ctx.tenant, id).await?;
+                    end_waiting(&mut tx, ctx, id, "its agent was revoked", false).await?;
+                }
+                "active" => {
+                    release_held(&mut tx, &ctx.schema, ctx.tenant, Some(id)).await?;
+                }
+                _ => {}
             }
             crate::audit::record_admin(&mut tx, ctx, "Agent", id, to, None, json!({"state": state})).await?;
         }
