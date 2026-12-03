@@ -226,17 +226,29 @@ impl Catalog {
         Ok(())
     }
 
-    /// The entities packages `deps` add fields to, with those fields (in dependency order, as a workspace has them).
+    /// The entities packages `deps` add fields and actions to, with those fields and actions (in dependency order, as a
+    /// workspace has them).
     fn seen_by(&self, deps: &[String]) -> HashMap<String, EntityDef> {
         let mut out: HashMap<String, EntityDef> = HashMap::new();
         for p in self.order.iter().filter(|n| deps.contains(n)).filter_map(|n| self.packages.get(n)) {
             for ov in &p.manifest.overlays {
                 for op in &ov.ops {
-                    let OverlayOp::AddField { field, .. } = op else { continue };
                     let Some((_, base)) = self.entities.get(&ov.entity) else { continue };
-                    let e = out.entry(ov.entity.clone()).or_insert_with(|| base.clone());
-                    if !e.fields.iter().any(|f| f.name == field.name) {
-                        e.fields.push(field.clone());
+                    match op {
+                        OverlayOp::AddField { field, .. } => {
+                            let e = out.entry(ov.entity.clone()).or_insert_with(|| base.clone());
+                            if !e.fields.iter().any(|f| f.name == field.name) {
+                                e.fields.push(field.clone());
+                            }
+                        }
+                        // N5b: a package role may name an action an overlay it depends on (or its own) adds.
+                        OverlayOp::AddAction { action } => {
+                            let e = out.entry(ov.entity.clone()).or_insert_with(|| base.clone());
+                            if !e.actions.iter().any(|a| a.name == action.name) {
+                                e.actions.push(action.clone());
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -2042,5 +2054,39 @@ mod tests {
         with("write").expect("a collection action may ask write");
         let e = with("delete").unwrap_err().to_string();
         assert!(e.contains("a collection action's permission is create or write, or read with read_only"), "{e}");
+    }
+
+    /// N5b: `holds` (Hold, its own action `place`), `plus` adding `weigh`, and `role` as `role_pkg`'s one role.
+    fn with_overlay_role(role_pkg: &str, depends: &str, role: &str) -> Result<Catalog, MetaError> {
+        let holds = "[{name: Hold, label: Hold, kind: document, fields: [{name: qty, type: int}], actions: [{name: place, label: Place}]}]";
+        let plus =
+            "{package: plus, version: '0.9.0', depends: [holds], overlays: [{entity: Hold, ops: [{op: add_action, action: {name: weigh, label: Weigh}}]}]}";
+        let mut pkgs = vec![pkg("{package: core, version: '1'}", CORE), pkg("{package: holds, version: '0.1.0', depends: [core]}", holds)];
+        if role_pkg == "plus" {
+            let manifest = plus.trim_end_matches('}').to_string() + &format!(", roles: [{role}]}}");
+            pkgs.push(pkg(&manifest, "[]"));
+        } else {
+            pkgs.push(pkg(plus, "[]"));
+            pkgs.push(pkg(&format!("{{package: {role_pkg}, version: '0.1.0', depends: [{depends}], roles: [{role}]}}"), "[]"));
+        }
+        Catalog::from_packages(pkgs)
+    }
+
+    #[test]
+    fn a_package_role_may_name_an_action_an_overlay_adds() {
+        with_overlay_role("plus", "", "{name: Weigher, permissions: [{entity: Hold, actions: [weigh]}]}").expect("the overlay's own package");
+        with_overlay_role("staff", "plus", "{name: Weigher, permissions: [{entity: Hold, actions: [weigh]}]}").expect("a package depending on it");
+    }
+
+    #[test]
+    fn an_action_nobody_adds_is_still_refused() {
+        let e = with_overlay_role("plus", "", "{name: Weigher, permissions: [{entity: Hold, actions: [nope]}]}").unwrap_err().to_string();
+        assert!(e.contains("Hold has no action nope"), "{e}");
+    }
+
+    #[test]
+    fn a_package_that_does_not_depend_on_the_overlay_cannot_name_it() {
+        let e = with_overlay_role("staff", "holds", "{name: Weigher, permissions: [{entity: Hold, actions: [weigh]}]}").unwrap_err().to_string();
+        assert!(e.contains("Hold has no action weigh"), "{e}");
     }
 }
