@@ -1572,3 +1572,19 @@ fn a_batch_counts_toward_its_owners_calls_a_minute() {
         assert_eq!(made, 0, "refused before it ran (guard: batch-counts-owner)");
     });
 }
+
+/// Re-read (low): the requests one may decide list only members' as approvers: a role holder who is not a member (a
+/// portal person) is shown none they could not decide.
+#[test]
+fn only_members_are_listed_requests_to_decide() {
+    run(async {
+        let g = gate_with("gate-decide-list", &["Clerk"], json!({"approver_role": "Approver"})).await;
+        let approver = g.ws.user("approver@gate-decide-list.test", &["Approver"]).await;
+        let id = g.invoice("Listed", "10.00").await;
+        pending(&g.call("gatetest.invoice.submit", json!({"id": id}), "decide-list-1").await.unwrap());
+        let listed = || g.k().agent_requests(&approver, None, None, Some("decide"), 50);
+        assert_eq!(listed().await.expect("a member's list").len(), 1, "a member holding the role");
+        g.exec(&format!("update app_user set kind = 'portal' where tenant_id = $1 and id = '{}'", approver.user)).await;
+        assert_eq!(listed().await.expect("its list").len(), 0, "not a member: none to decide (guard: decide-list-members)");
+    });
+}

@@ -856,7 +856,7 @@ impl Kernel {
             (None, "decide") => (
                 "((r.approver_role is null and r.owner_id = any($4)) or (r.approver_role is not null and exists (select 1 from user_role ur \
                    join app_user u on u.tenant_id = ur.tenant_id and u.id = ur.user_id where ur.tenant_id = r.tenant_id and ur.role = r.approver_role \
-                   and ur.user_id = any($4) and ur.user_id <> r.owner_id and u.is_active)))",
+                   and ur.user_id = any($4) and ur.user_id <> r.owner_id and u.is_active and u.kind = 'member')))",
                 None,
             ),
             (None, "owned") => ("r.owner_id = $6", None),
