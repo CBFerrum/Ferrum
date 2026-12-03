@@ -472,4 +472,26 @@ async fn scenario() {
     assert!(again.repeated, "{again:?}");
     assert_eq!((again.result["id"].clone(), again.result["label"].clone()), (first.result["id"].clone(), json!("From a hold")), "{again:?}");
     assert_eq!(count(&k, &clerk, "select count(*) from e_safe where label = 'From a hold'").await, 1, "made once");
+
+    // ── API-0 part B: undeclared_params_are_refused_on_invoke_mcp_and_the_records_route (MCP's tools call `invoke`; the
+    // records route calls `run_action_idempotent` with a key, `run_action` without), 422 naming the key, nothing run ──
+    let before = stock.planned.lock().unwrap().len();
+    let stray = json!({"days": ["Monday"], "stray": 1});
+    let doors = [
+        k.invoke(&clerk, plan(stray.clone(), "api0b/stray")).await.map(|r| r.result),
+        k.run_action(&clerk, "Hold", hold, "plan", stray.clone()).await,
+        k.run_action_idempotent(&clerk, "Hold", hold, "plan", stray.clone(), "api0b/stray/route", "digest").await.map(|r| r.0),
+    ];
+    for (n, door) in doors.into_iter().enumerate() {
+        let e = door.expect_err("an undeclared parameter");
+        assert!(matches!(code(&e), "validation_failed" | "schema_invalid") && format!("{e} {e:?}").contains("stray"), "door {n}: {e:?}");
+    }
+    assert_eq!(stock.planned.lock().unwrap().len(), before, "the handler never ran");
+
+    // ── API-0 part B: a_handler_gets_only_declared_params: each it declares, null when not given; and the receipt digests
+    // what the action is given, so the same request with a declared parameter left out or given null is one request ──
+    let first = k.invoke(&clerk, plan(json!({"days": ["Monday"]}), "api0b/declared")).await.expect("declared only");
+    assert_eq!(stock.planned.lock().unwrap().last().cloned(), Some(json!({"days": ["Monday"], "lines": null, "address": null})), "only what it declares");
+    let again = k.invoke(&clerk, plan(json!({"days": ["Monday"], "lines": null}), "api0b/declared")).await.expect("the same request");
+    assert!(again.repeated && !first.repeated, "the receipt digests only what it declares: {again:?}");
 }

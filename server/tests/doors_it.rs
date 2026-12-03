@@ -96,6 +96,9 @@ impl Site for Doors {
 /// The effect key each write of an employee saw on its context (TP-K): saved, or stamped.
 static KEYS: std::sync::Mutex<Vec<Option<String>>> = std::sync::Mutex::new(Vec::new());
 
+/// The parameters each stamp was given (API-0 part B).
+static PARAMS: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
+
 struct Seen;
 
 #[async_trait]
@@ -105,8 +108,9 @@ impl ferrum_kernel::DocHook for Seen {
         Ok(())
     }
 
-    async fn action(&self, hc: &mut ferrum_kernel::HookCtx<'_>, _: &str, _: &ferrum_kernel::Doc, _: &Value) -> ferrum_kernel::Result<Option<Value>> {
+    async fn action(&self, hc: &mut ferrum_kernel::HookCtx<'_>, _: &str, _: &ferrum_kernel::Doc, params: &Value) -> ferrum_kernel::Result<Option<Value>> {
         KEYS.lock().unwrap().push(hc.ctx.effect_key.as_deref().map(str::to_string));
+        PARAMS.lock().unwrap().push(params.clone());
         Ok(Some(json!({"stamped": true})))
     }
 }
@@ -430,6 +434,16 @@ async fn scenario() {
     let (status, body) = write(Method::POST, format!("/api/v1/DoorsEmployee/{id}/actions/stamp"), None, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(last(), Some(None), "an action without a key");
+
+    // ── API-0 part B, the records route: undeclared_params_are_refused_on_invoke_mcp_and_the_records_route (422 naming the
+    // key, the handler not run); a_handler_gets_only_declared_params (what it declares, the rest null) ──
+    let ran = PARAMS.lock().unwrap().len();
+    let (status, body) = write(Method::POST, format!("/api/v1/DoorsEmployee/{id}/actions/stamp"), None, json!({"tags": ["a"], "stray": 1})).await;
+    assert!(status == StatusCode::UNPROCESSABLE_ENTITY && body.to_string().contains("stray"), "an undeclared key by the records route: {status} {body}");
+    assert_eq!(PARAMS.lock().unwrap().len(), ran, "the handler never ran");
+    let (status, body) = write(Method::POST, format!("/api/v1/DoorsEmployee/{id}/actions/stamp"), Some("api0b/stamp/1"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(PARAMS.lock().unwrap().last().cloned(), Some(json!({"tags": null})), "the handler gets only what it declares");
 
     // ── param-lists in the OpenAPI document: an action's body is its declared parameters, a list one as an array ──
     let (status, spec) = answer(get(&r, ACME, "/api/openapi.json", Some(&key)).await);

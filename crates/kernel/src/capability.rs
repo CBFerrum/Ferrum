@@ -716,11 +716,6 @@ impl Kernel {
                 format!("{} is at {} here, and {app} was built for {}", cap.id, cap.version, ranges.join(" or ")),
             ));
         }
-        if let Operation::Action(name) = &cap.operation
-            && let Some(a) = crate::receipt::action_def(ctx, cap.entity.as_deref().unwrap_or_default(), name)
-        {
-            crate::doc::given_params(&a.name, &a.params, inv.input.get("params").unwrap_or(&Value::Null))?;
-        }
         let key = inv.effect_key.as_deref().filter(|k| !k.trim().is_empty()).map(|k| format!("{app}:{k}"));
         // A refusal takes back all the call wrote, its receipt too, and nothing the caller wrote before it: a caller that
         // carries on commits none of it. Savepoints nest, so a call made inside another's operation is undone alone.
@@ -759,6 +754,16 @@ impl Kernel {
             return Err(refused(Code::CapabilityUnavailable, format!("{} is bound to version {v}; this workspace has {}", cap.id, cap.version)));
         }
         cap.check_input(&inv.input)?;
+        // An action is given only the parameters it declares, by every door (invoke, MCP, call_tx; API-0 part B): refused
+        // before a key is claimed, and the receipt digests what the action is given.
+        let mut input = std::borrow::Cow::Borrowed(&inv.input);
+        if let Operation::Action(name) = &cap.operation
+            && let Some(a) = crate::receipt::action_def(ctx, cap.entity.as_deref().unwrap_or_default(), name)
+        {
+            let checked = crate::doc::given_params(&a.name, &a.params, inv.input.get("params").unwrap_or(&Value::Null))?;
+            input.to_mut()["params"] = checked;
+        }
+        let inv = &Invocation { input: input.into_owned(), ..inv.clone() };
         if !cap.effect.changes() {
             let result = self.carry_out(ctx, tx, &cap, &inv.input, None).await?;
             return Ok(Receipt { capability: cap.id, version: cap.version, effect_key: None, repeated: false, result, answered_once: None });
