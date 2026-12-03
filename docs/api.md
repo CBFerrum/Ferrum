@@ -1460,7 +1460,7 @@ call to it: `call_expecting` / `call_answer_expecting` take the `connections::de
 checked and refuse with `description_changed` (nothing sent) when the stored one differs at call time. `ferrum_kernel::connections::call_answer(&k, &ctx, app, &call)` answers
 `CallAnswer {sent, status, result, later, exists, wait, error}` (whether a request left the server, the service's status, the
 mapped result when it answered as described, whether to try later and when, why not; `Err` only for the platform's own
-failures), for a caller that moves money and must tell "refused" from "unknown"; `call` is unchanged. An operation's
+failures), for a caller that moves money and must tell "refused" from "unknown"; `call` is unchanged. `call_answer_with_secrets(&k, &ctx, app, &call, &secrets)` (N8) is the same with input values marked secret, masked as `call_with_secrets` masks them: `sent == false` is a refusal before a byte left (safe to send again), `sent && later` an outcome unknown. An operation's
 `exists_if` (an expression over `answer`, `headers`, `status` and `inputs`, checked when saved like `temporary_if`)
 says a refusal means the object asked for already exists (a duplicate of an id the caller chose: Hyperswitch's
 `answer.error.code == 'HE_01'`, at 400 or 422): `call_answer` says `exists: true`, for the caller to read it back by

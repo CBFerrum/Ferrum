@@ -1547,7 +1547,13 @@ pub struct CallAnswer {
 /// [`call`], answered as [`CallAnswer`]: `Err` only for the platform's own failures (its database), never for what the
 /// service or the connection's checks said.
 pub async fn call_answer(k: &Kernel, ctx: &Ctx, app: Option<&str>, c: &Call) -> Result<CallAnswer> {
-    k.call_answered(ctx, app, c, None).await
+    k.call_answered(ctx, app, c, None, &[]).await
+}
+
+/// [`call_answer`] with secret input values, masked as [`call_with_secrets`] masks them (N8): `sent == false` is a
+/// refusal before a byte left (safe to send again); `sent && later` an outcome unknown.
+pub async fn call_answer_with_secrets(k: &Kernel, ctx: &Ctx, app: Option<&str>, c: &Call, secrets: &[String]) -> Result<CallAnswer> {
+    k.call_answered(ctx, app, c, None, secrets).await
 }
 
 /// The digest of a connection's whole description (as `connection_defs` lists it, or as an app wrote it): what a caller
@@ -1565,7 +1571,7 @@ pub async fn call_expecting(k: &Kernel, ctx: &Ctx, app: Option<&str>, c: &Call, 
 
 /// [`call_answer`], pinned as [`call_expecting`] is.
 pub async fn call_answer_expecting(k: &Kernel, ctx: &Ctx, app: Option<&str>, c: &Call, expect: &str) -> Result<CallAnswer> {
-    k.call_answered(ctx, app, c, Some(expect)).await
+    k.call_answered(ctx, app, c, Some(expect), &[]).await
 }
 
 /// `app` holds connection `connection_id` for `reason`: deleting it is refused, naming both, until [`release`].
@@ -1626,8 +1632,8 @@ impl Kernel {
         }
     }
 
-    async fn call_answered(&self, ctx: &Ctx, app: Option<&str>, c: &Call, expect: Option<&str>) -> Result<CallAnswer> {
-        let (outcome, status, sent, exists) = match Box::pin(self.call_outcome(ctx, app, c, expect, &[])).await {
+    async fn call_answered(&self, ctx: &Ctx, app: Option<&str>, c: &Call, expect: Option<&str>, secrets: &[String]) -> Result<CallAnswer> {
+        let (outcome, status, sent, exists) = match Box::pin(self.call_outcome(ctx, app, c, expect, secrets)).await {
             Ok(o) => o,
             // Refused before anything was sent: the connection's checks, its inputs, its rights, a key in use.
             Err(e @ (Error::Db(_) | Error::Internal(_))) => return Err(e),
