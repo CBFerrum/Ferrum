@@ -220,6 +220,7 @@ impl W {
         }
         let mut d = obj(json!({"title": title}));
         d.extend(obj(extra));
+        let margin = d.remove("margin").unwrap_or(json!(margin));
         let id = id_of(&self.k.insert(by, "S9Deal", d).await.unwrap());
         let system = Ctx::system(self.tenant, by.schema.clone());
         let mut tx = self.k.db.system_tenant_tx(self.tenant).await.unwrap();
