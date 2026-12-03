@@ -680,7 +680,7 @@ pub struct HandoverDef {
 }
 
 /// Field types erasure can blank (text, contact details, dates and JSON such as form answers); a
-/// child table loses its rows.
+/// child table loses its rows; a secret field's stored secret is deleted (the record shows none set).
 pub const ERASABLE_TYPES: &[FieldType] = &[
     FieldType::Data,
     FieldType::Text,
@@ -691,6 +691,7 @@ pub const ERASABLE_TYPES: &[FieldType] = &[
     FieldType::Date,
     FieldType::Json,
     FieldType::Table,
+    FieldType::Secret,
 ];
 
 /// A fully loaded package: manifest + entity files + SQL + print templates.

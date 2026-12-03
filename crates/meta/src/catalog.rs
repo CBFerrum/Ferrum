@@ -434,7 +434,7 @@ impl Catalog {
                             || f.strip_prefix(table)
                                 .and_then(|r| r.strip_prefix('.'))
                                 .and_then(row_field)
-                                .is_some_and(|x| crate::types::ERASABLE_TYPES.contains(&x.ftype) && x.ftype != FieldType::Table)
+                                .is_some_and(|x| crate::types::ERASABLE_TYPES.contains(&x.ftype) && !matches!(x.ftype, FieldType::Table | FieldType::Secret))
                     };
                     if let Some(f) = pd.erase.iter().find(|f| !erasable(f)) {
                         return invalid(format!("{name}: personal data of {}: erase {f}: name {table} (its rows go) or {table}.<field> (blanked)", pd.entity));
@@ -462,7 +462,7 @@ impl Catalog {
                 }
                 for f in &pd.erase {
                     if field(f).is_none_or(|x| !crate::types::ERASABLE_TYPES.contains(&x.ftype)) {
-                        return invalid(format!("{name}: personal data of {}: {f} is not a text, contact, date, JSON or table field", pd.entity));
+                        return invalid(format!("{name}: personal data of {}: {f} is not a text, contact, date, JSON, table or secret field", pd.entity));
                     }
                 }
                 if pd.phone.as_deref().is_some_and(|f| field(f).is_none_or(|x| !matches!(x.ftype, FieldType::Phone | FieldType::Data))) {
