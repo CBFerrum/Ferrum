@@ -15,6 +15,7 @@ use crate::Kernel;
 use crate::ctx::Ctx;
 use crate::db::{Trace, Tx};
 use crate::error::{Error, Result};
+use ferrum_meta::agents::Class;
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -25,6 +26,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::watch;
 use uuid::Uuid;
+
+/// What became of one webhook delivery's attempt that was not a post answered: it failed, or (an agent's) the stop rule
+/// ended it or put it off.
+enum Sent {
+    Failed((Option<u16>, String)),
+    Ended(String),
+    Waits(String),
+}
 
 /// How the replica's loops that look for work in the database (events, webhook deliveries, jobs) pace their looks:
 /// soon after a wake or after finding work, then twice as long after each look that finds nothing, up to [`Pace::CAP`].
@@ -291,6 +300,8 @@ pub async fn enqueue(tx: &mut Tx, tenant: Uuid, topic: &str, entity: Option<&str
     // Mail and push carry what someone is waiting for, whatever work queued them; a send to a whole
     // list carries nothing anyone is waiting for, and stays behind that.
     let urgent = matches!(topic, MAIL_TOPIC | crate::notify::MAIL_TOPIC | crate::webpush::PUSH_TOPIC);
+    // Inside an agent's call, only an event whose consumers its run allows (A2-A3 2.4 row 8).
+    crate::agent::on_event(topic, entity)?;
     sqlx::query(
         "/* ferrum:write */ insert into outbox (tenant_id, topic, entity, record_id, payload, priority, build_date) \
          values ($1, $2, $3, $4, $5, case when $6 and coalesce(nullif(current_setting('ferrum.priority', true), '')::smallint, 1) < 2 then 0 \
@@ -322,6 +333,8 @@ pub struct Source<'a> {
 
 /// [`enqueue`] for a change to a record, saying who made it and which version it made.
 pub async fn enqueue_change(tx: &mut Tx, tenant: Uuid, topic: &str, source: Source<'_>, payload: Value) -> Result<()> {
+    // Inside an agent's call, only an event whose consumers its run allows (A2-A3 2.4 row 8).
+    crate::agent::on_event(topic, Some(source.entity))?;
     sqlx::query(
         "/* ferrum:write */ insert into outbox (tenant_id, topic, entity, record_id, payload, actor, legal_entity, source_version, build_date) \
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
@@ -366,6 +379,11 @@ pub struct Event {
     /// what acts on it for that request acts within the zone.
     #[sqlx(default)]
     pub zone: Option<String>,
+    /// The agent whose work queued it, and its run (`<run>;<classes>;<request or ->`), by the columns' defaults (A2-A3 2.4).
+    #[sqlx(default)]
+    pub agent_id: Option<Uuid>,
+    #[sqlx(default)]
+    pub agent_run: Option<String>,
 }
 
 /// Whether this consumer should act on this event, asked in the transaction that does it. A repeat, even
@@ -574,7 +592,7 @@ impl Kernel {
                  and o.available_at <= now() and o.build_date <= $4 \
                  order by o.priority, o.id limit $2 for update skip locked) claimed \
                limit $3) \
-             returning id, tenant_id, topic, entity, record_id, payload, attempts, correlation_id, traceparent, actor, legal_entity, source_version, schema_version, depth, available_at as lease, zone, priority) \
+             returning id, tenant_id, topic, entity, record_id, payload, attempts, correlation_id, traceparent, actor, legal_entity, source_version, schema_version, depth, available_at as lease, zone, priority, agent_id, agent_run) \
              select * from taken order by priority, id",
         )
         .bind(CLAIM_SECS)
@@ -654,7 +672,7 @@ impl Kernel {
                 tx.commit().await?;
                 continue;
             }
-            let trace = Trace {
+            let mut trace = Trace {
                 correlation: ev.correlation_id.clone().unwrap_or_else(|| format!("event-{}", ev.id)),
                 causation: Some(ev.id),
                 traceparent: ev.traceparent.clone(),
@@ -663,10 +681,39 @@ impl Kernel {
                 zone: Trace::in_zone(ev.zone.clone()),
                 ..Default::default()
             };
+            // An agent's event is handled as its queued work, after the stop rule (A2-A3 2.7.7 `restore`): ended saying why
+            // (done: there is nothing to replay), or put off five minutes, costing no attempt.
+            let mut waits = None;
+            if let (Some(agent), Some(frozen)) = (ev.agent_id, ev.agent_run.as_deref()) {
+                match self.event_stop(ev, agent, frozen).await? {
+                    crate::agent::Stop::End(why) => {
+                        let mut tx = self.db.system_tx().await?;
+                        sqlx::query("update outbox set processed_at = now(), last_error = $2 where id = $1 and available_at = $3")
+                            .bind(ev.id)
+                            .bind(&why)
+                            .bind(lease)
+                            .execute(&mut *tx)
+                            .await?;
+                        tx.commit().await?;
+                        continue;
+                    }
+                    crate::agent::Stop::Wait(why) => waits = Some(why),
+                    crate::agent::Stop::Go(run) => {
+                        trace.agent = std::sync::Arc::new(std::sync::OnceLock::from(agent));
+                        trace.run = Some(run);
+                    }
+                }
+            }
             // The sinks that handle it, kept here so that they are known however the attempt ends.
             let handled = std::sync::Mutex::new(Vec::new());
-            let outcome =
-                trace.scope(tokio::time::timeout(EVENT_TIMEOUT, crate::sandbox::in_hand(ev.tenant_id, self.handle_event(ev, first, &handled, &put_off)))).await;
+            let outcome = match waits {
+                Some(why) => Ok(Err(Error::Wait(why, 300))),
+                None => {
+                    trace
+                        .scope(tokio::time::timeout(EVENT_TIMEOUT, crate::sandbox::in_hand(ev.tenant_id, self.handle_event(ev, first, &handled, &put_off))))
+                        .await
+                }
+            };
             let outcome = outcome.unwrap_or_else(|_| Err(Error::Unavailable(format!("handlers took longer than {} s", EVENT_TIMEOUT.as_secs()))));
             let mut tx = self.db.system_tx().await?;
             match outcome {
@@ -715,6 +762,17 @@ impl Kernel {
             tx.commit().await?;
         }
         Ok(())
+    }
+
+    /// The stop rule (A2-A3 2.7.7) for agent `agent`'s event `ev`, queued in run `frozen`, against what consumes it now.
+    async fn event_stop(&self, ev: &Event, agent: Uuid, frozen: &str) -> Result<crate::agent::Stop> {
+        let schema = self.registry.schema(ev.tenant_id).await?;
+        let mut tx = self.db.tenant_tx(ev.tenant_id).await?;
+        let consumers = crate::agent::KernelConsumers::load(self, &mut tx, &schema, ev.tenant_id, Some(vec![ev.topic.clone()])).await?;
+        let declared = consumers.event_classes(&ev.topic, ev.entity.as_deref());
+        let stop = crate::agent::stop_rule(&mut tx, ev.tenant_id, agent, frozen, &declared).await?;
+        tx.commit().await?;
+        Ok(stop)
     }
 
     /// Why an event's chain stops here, if it does: it is too many steps from the change that started it,
@@ -1147,6 +1205,8 @@ impl Kernel {
             payload: Value,
             attempts: i32,
             url: String,
+            agent_id: Option<Uuid>,
+            agent_run: Option<String>,
         }
         let turn = self.turn().await?;
         let mut tx = self.db.system_tx().await?;
@@ -1155,8 +1215,8 @@ impl Kernel {
                and not ferrum_workspace_held(tenant_id) and not exists (select 1 from platform_incarnation where held_since is not null) and not exists (select 1 from platform_move) \
                order by next_attempt_at limit 20 for update skip locked), \
              leased as (update webhook_delivery d set next_attempt_at = now() + make_interval(secs => $1) from claimed c \
-               where d.tenant_id = c.tenant_id and d.id = c.id returning d.tenant_id, d.id, d.webhook_id, d.topic, d.payload, d.attempts) \
-             select l.tenant_id, l.id, l.webhook_id, l.topic, l.payload, l.attempts, w.url from leased l \
+               where d.tenant_id = c.tenant_id and d.id = c.id returning d.tenant_id, d.id, d.webhook_id, d.topic, d.payload, d.attempts, d.agent_id, d.agent_run) \
+             select l.tenant_id, l.id, l.webhook_id, l.topic, l.payload, l.attempts, w.url, l.agent_id, l.agent_run from leased l \
              join webhook w on w.tenant_id = l.tenant_id and w.id = l.webhook_id",
         )
         .bind(WEBHOOK_LEASE_SECS)
@@ -1165,21 +1225,70 @@ impl Kernel {
         tx.commit().await?;
         drop(turn);
         let outcomes = futures::future::join_all(due.iter().map(|d| async move {
-            // A turn at the pool while it reads what it needs, never while it waits for the endpoint.
-            let secret = {
-                let _turn = self.turn().await.map_err(|e| (None, e.to_string()))?;
-                // Nothing goes out for a sandbox (sandbox.rs).
-                self.outward(d.tenant_id).await.map_err(|e| (None, e.to_string()))?;
-                // One whose secret cannot be opened is not sent unsigned: it fails, and says why.
-                self.webhook_secret(d.tenant_id, d.webhook_id).await.map_err(|e| (None, e.to_string()))?
-            };
-            self.post_webhook(&d.url, &secret, &d.topic, d.id, &d.payload).await
+            // An agent's delivery goes as its queued work, after the stop rule (A2-A3 2.7.7 `restore`): dead saying why, or
+            // put off five minutes, costing no attempt.
+            let mut trace = Trace::default();
+            if let (Some(agent), Some(frozen)) = (d.agent_id, d.agent_run.as_deref()) {
+                let stop = async {
+                    let mut tx = self.db.tenant_tx(d.tenant_id).await?;
+                    let stop = crate::agent::stop_rule(&mut tx, d.tenant_id, agent, frozen, &[Class::External].into()).await?;
+                    tx.commit().await?;
+                    Ok::<_, Error>(stop)
+                };
+                match stop.await.map_err(|e| Sent::Failed((None, e.to_string())))? {
+                    crate::agent::Stop::End(why) => return Err(Sent::Ended(why)),
+                    crate::agent::Stop::Wait(why) => return Err(Sent::Waits(why)),
+                    crate::agent::Stop::Go(run) => {
+                        trace.agent = std::sync::Arc::new(std::sync::OnceLock::from(agent));
+                        trace.run = Some(run);
+                    }
+                }
+            }
+            trace
+                .scope(async {
+                    // A turn at the pool while it reads what it needs, never while it waits for the endpoint.
+                    let secret = {
+                        let _turn = self.turn().await.map_err(|e| (None, e.to_string()))?;
+                        // Nothing goes out for a sandbox (sandbox.rs), nor for an agent that may no longer send.
+                        self.outward(d.tenant_id).await.map_err(|e| (None, e.to_string()))?;
+                        // One whose secret cannot be opened is not sent unsigned: it fails, and says why.
+                        self.webhook_secret(d.tenant_id, d.webhook_id).await.map_err(|e| (None, e.to_string()))?
+                    };
+                    self.post_webhook(&d.url, &secret, &d.topic, d.id, &d.payload).await
+                })
+                .await
+                .map_err(Sent::Failed)
         }))
         .await;
         let _turn = self.turn().await?;
         let mut tx = self.db.system_tx().await?;
         for (d, outcome) in due.iter().zip(outcomes) {
             let attempts = d.attempts + 1;
+            let outcome = match outcome {
+                Ok(code) => Ok(code),
+                Err(Sent::Failed(e)) => Err(e),
+                Err(Sent::Ended(why)) => {
+                    sqlx::query("update webhook_delivery set status = 'dead', last_error = $3, updated_at = now() where tenant_id = $1 and id = $2")
+                        .bind(d.tenant_id)
+                        .bind(d.id)
+                        .bind(why)
+                        .execute(&mut *tx)
+                        .await?;
+                    continue;
+                }
+                Err(Sent::Waits(why)) => {
+                    sqlx::query(
+                        "update webhook_delivery set last_error = $3, next_attempt_at = now() + interval '300 seconds', updated_at = now() \
+                         where tenant_id = $1 and id = $2",
+                    )
+                    .bind(d.tenant_id)
+                    .bind(d.id)
+                    .bind(why)
+                    .execute(&mut *tx)
+                    .await?;
+                    continue;
+                }
+            };
             match outcome {
                 Ok(code) => {
                     sqlx::query(

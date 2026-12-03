@@ -285,6 +285,11 @@ pub struct LiveEvents;
 
 #[async_trait]
 impl EventSink for LiveEvents {
+    /// It tells sockets which record changed: nothing an agent's classes care about.
+    async fn agent_classes(&self, _: &Kernel, _: uuid::Uuid, _: &str) -> Option<ferrum_kernel::SinkUse> {
+        Some(ferrum_kernel::SinkUse::Nothing)
+    }
+
     async fn on_event(&self, k: &Kernel, ev: &Event) -> ferrum_kernel::Result<()> {
         let (Some(entity), Some(id)) = (&ev.entity, ev.record_id) else { return Ok(()) };
         let payload = json!({"tenant": ev.tenant_id, "entity": entity, "id": id, "event": ev.topic, "actor": ev.payload.get("actor")}).to_string();

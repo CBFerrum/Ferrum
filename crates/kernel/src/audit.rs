@@ -202,6 +202,7 @@ async fn insert(
             Some(request_id.to_string()),
             hash,
             Some(category.to_string()),
+            agent,
         );
         crate::outbox::enqueue(tx, tenant, &topic, None, None, event_json(&row)).await?;
     }
@@ -209,18 +210,25 @@ async fn insert(
 }
 
 /// The columns [`event_json`] reads, of `audit_event e`.
-pub const EVENT_COLUMNS: &str = "e.tenant_id, e.id, e.at, e.actor, e.entity, e.record_id, e.action, e.diff, e.request_id, e.hash, e.category";
+pub const EVENT_COLUMNS: &str = "e.tenant_id, e.id, e.at, e.actor, e.entity, e.record_id, e.action, e.diff, e.request_id, e.hash, e.category, e.agent_id";
 
 /// One audit event as it leaves the server (docs/operations.md, "Sending the audit log elsewhere"): the
 /// administrators' audit API, the deployment's sink and a workspace's webhooks all send this.
-pub type EventRow = (Uuid, i64, chrono::DateTime<Utc>, Option<Uuid>, String, Uuid, String, Option<Value>, Option<String>, Vec<u8>, Option<String>);
+/// The last: the agent whose request it was, when it was one (A2-A3 AG-6).
+pub type EventRow =
+    (Uuid, i64, chrono::DateTime<Utc>, Option<Uuid>, String, Uuid, String, Option<Value>, Option<String>, Vec<u8>, Option<String>, Option<Uuid>);
 
 pub fn event_json(r: &EventRow) -> Value {
-    let (tenant, id, at, actor, entity, record, action, diff, request_id, hash, kind) = r;
-    json!({
+    let (tenant, id, at, actor, entity, record, action, diff, request_id, hash, kind, agent) = r;
+    let mut out = json!({
         "id": id.to_string(), "workspace": tenant, "at": at, "category": kind, "entity": entity, "record": record, "action": action,
         "actor": actor, "request_id": request_id.as_deref().filter(|r| !r.is_empty()), "details": diff, "hash": hex::encode(hash),
-    })
+    });
+    // Named only when set: a line without an agent leaves as it always has.
+    if let Some(agent) = agent {
+        out["agent"] = json!(agent);
+    }
+    out
 }
 
 impl crate::Kernel {

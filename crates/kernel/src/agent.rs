@@ -229,17 +229,40 @@ pub struct AgentRun {
     pub queued: bool,
     /// Whether its call's own transaction is open: the first the gate opens in the run is the call's, and no other.
     opened: std::sync::atomic::AtomicBool,
+    /// What reacts to the workspace's events, read once for the call ([`KernelConsumers`]): the gate's classes and the
+    /// outbox's (§2.4 row 8) are the same answer.
+    pub consumers: std::sync::OnceLock<Arc<KernelConsumers>>,
+    /// The outside work its call set going, each checked before the answer (`job:<kind>`, `event:<topic>`): the receipt's
+    /// `queued`.
+    pub queued_work: std::sync::Mutex<Vec<String>>,
 }
 
 impl AgentRun {
     pub fn new(agent: Uuid, allow: BTreeSet<Class>, request: Option<Uuid>, queued: bool) -> AgentRun {
-        AgentRun { id: Uuid::now_v7(), agent, allow, request, queued, opened: Default::default() }
+        AgentRun {
+            id: Uuid::now_v7(),
+            agent,
+            allow,
+            request,
+            queued,
+            opened: Default::default(),
+            consumers: Default::default(),
+            queued_work: Default::default(),
+        }
     }
 
     /// Run `id` of `agent`, restored for its queued work allowing `allow` (A2-A3 §2.7.7): every transaction of it is the
     /// work's, and what that run left waiting is its to move.
     pub fn restored(id: Uuid, agent: Uuid, allow: BTreeSet<Class>, request: Option<Uuid>) -> AgentRun {
-        AgentRun { id, agent, allow, request, queued: true, opened: Default::default() }
+        AgentRun { id, agent, allow, request, queued: true, opened: Default::default(), consumers: Default::default(), queued_work: Default::default() }
+    }
+
+    /// Notes outside work its call set going (the receipt's `queued`).
+    pub(crate) fn queue(&self, what: String) {
+        let mut q = self.queued_work.lock().unwrap_or_else(|e| e.into_inner());
+        if !q.contains(&what) {
+            q.push(what);
+        }
     }
 
     /// `<run>;<class>,<class>;<request or ->`, as `ferrum.agent_run` holds it: ids and class names only.
@@ -323,7 +346,183 @@ pub(crate) fn on_job(kind: &str) -> Result<()> {
     if classes.contains(&Class::Money) {
         return Err(refused("agent_step", 403, format!("it queues {kind}, which moves money known only when it runs")));
     }
+    if classes.contains(&Class::External) {
+        run.queue(format!("job:{kind}"));
+    }
     Ok(())
+}
+
+/// `on_event` (A2-A3 §2.4 row 8, §2.7.4): inside an agent's call an event of `topic` (about `entity`) is queued only when
+/// what consumes it is within the run's allowance, never one that moves money known only when it runs; one that reaches
+/// outside is named in the receipt's `queued`. Outside a call nothing changes (queued work was checked when it was queued).
+pub(crate) fn on_event(topic: &str, entity: Option<&str>) -> Result<()> {
+    let Some(run) = crate::db::Trace::run().filter(|r| !r.queued) else { return Ok(()) };
+    // Read before the call ran (`step`); a run that never asked (a test's) counts what it cannot know as the worst.
+    let classes = match run.consumers.get() {
+        Some(c) => c.event_classes(topic, entity),
+        None => BTreeSet::from([Class::External, Class::Unclassified]),
+    };
+    if let Some(c) = classes.iter().find(|c| !run.allow.contains(c)) {
+        return Err(refused("agent_step", 403, format!("it queues the event {topic}, which would be {}: this call was not allowed that", c.as_str())));
+    }
+    if classes.contains(&Class::Money) {
+        return Err(refused("agent_step", 403, format!("it queues the event {topic}, which moves money known only when it runs")));
+    }
+    if classes.contains(&Class::External) {
+        run.queue(format!("event:{topic}"));
+    }
+    Ok(())
+}
+
+/// What reacts to a workspace's events, for an agent (A2-A3 §2.3, §2.7.5): the workspace's automations on each entity and
+/// event (their actions as effects), each sink's answer, Processes' answer and its webhooks. Read once, before the call
+/// runs, and kept on its run; the event loop reads it again, for one topic, when it handles an agent's event.
+pub struct KernelConsumers {
+    schema: Arc<ferrum_meta::Schema>,
+    /// Per topic read: what its sinks and the workspace's processes answer.
+    topics: BTreeMap<String, BTreeSet<Class>>,
+    /// The topics of each active webhook.
+    webhooks: Vec<Vec<String>>,
+    /// The workspace's active automations: entity, event, actions.
+    automations: Vec<(String, String, Vec<Value>)>,
+    /// The capabilities an `invoke` effect names, where the workspace has them.
+    capabilities: BTreeMap<String, ferrum_logic::capability::Capability>,
+}
+
+impl std::fmt::Debug for KernelConsumers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KernelConsumers").field("topics", &self.topics.len()).finish()
+    }
+}
+
+const EVENT_KINDS: [&str; 7] = ["created", "updated", "deleted", "submitted", "cancelled", "transitioned", "opened"];
+
+/// The entity a record event's topic (`{Entity}.{kind}`) is about, when it is one of the schema's.
+fn topic_entity<'a>(schema: &'a ferrum_meta::Schema, topic: &str) -> Option<(&'a ferrum_meta::EffEntity, &'static str)> {
+    let (name, kind) = topic.split_once('.')?;
+    let kind = EVENT_KINDS.into_iter().find(|k| *k == kind)?;
+    schema.entity(name).map(|e| (e.as_ref(), kind))
+}
+
+/// Each `invoke` effect's capability in `v`, however deep.
+fn invoked(v: &Value, out: &mut BTreeSet<String>) {
+    match v {
+        Value::Object(o) => {
+            if o.get("type").and_then(Value::as_str) == Some("invoke")
+                && let Some(id) = o.get("capability").and_then(Value::as_str)
+            {
+                out.insert(id.to_string());
+            }
+            o.values().for_each(|x| invoked(x, out));
+        }
+        Value::Array(a) => a.iter().for_each(|x| invoked(x, out)),
+        _ => {}
+    }
+}
+
+impl KernelConsumers {
+    /// Read in `tx` for `topics` (none: every topic the workspace's entities and installed packages raise).
+    // ponytail: every topic's sinks asked per call; cache per (workspace, schema version) when an agent's calls are measured.
+    pub async fn load(k: &Kernel, tx: &mut Tx, schema: &Arc<ferrum_meta::Schema>, tenant: Uuid, topics: Option<Vec<String>>) -> Result<KernelConsumers> {
+        let rows: Vec<(String, String, Value)> =
+            sqlx::query_as("select entity, event, actions from automation where tenant_id = $1 and is_active").bind(tenant).fetch_all(&mut **tx).await?;
+        let automations: Vec<(String, String, Vec<Value>)> = rows.into_iter().map(|(e, ev, a)| (e, ev, a.as_array().cloned().unwrap_or_default())).collect();
+        let webhooks: Vec<Vec<String>> =
+            sqlx::query_scalar("select topics from webhook where tenant_id = $1 and is_active").bind(tenant).fetch_all(&mut **tx).await?;
+        let topics = topics.unwrap_or_else(|| {
+            let mut all: Vec<String> = schema
+                .entities
+                .values()
+                .filter(|e| e.def.kind != ferrum_meta::EntityKind::Child)
+                .flat_map(|e| EVENT_KINDS.iter().map(move |kind| format!("{}.{kind}", e.def.name)))
+                .collect();
+            let catalog = k.registry.catalog();
+            for p in &schema.packages {
+                if let Some(pkg) = catalog.package(p) {
+                    all.extend(pkg.manifest.events.iter().map(|ev| format!("{p}.{}", ev.name)));
+                }
+            }
+            all
+        });
+        let processes = k.processes_classes(tenant, schema).await?;
+        let mut answers = BTreeMap::new();
+        for topic in topics {
+            let entity = topic_entity(schema, &topic);
+            let owner = entity.and_then(|(e, _)| k.hooks.package_owner(&e.package)).map(str::to_string);
+            let mut c = k.hooks.sinks_classes(k, tenant, &schema.packages, &topic, owner.as_deref()).await;
+            let event = match entity {
+                Some((e, kind)) => format!("{}.{}.{kind}", e.package, ferrum_logic::capability::snake(&e.def.name)),
+                None => topic.clone(),
+            };
+            c.extend(processes.get(&event).into_iter().flatten().copied());
+            answers.insert(topic, c);
+        }
+        let mut ids = BTreeSet::new();
+        for (_, _, actions) in &automations {
+            actions.iter().for_each(|a| invoked(a, &mut ids));
+        }
+        for e in schema.entities.values() {
+            e.def.actions.iter().for_each(|a| a.effects.iter().for_each(|x| invoked(x, &mut ids)));
+            e.workflow.iter().flat_map(|w| &w.def.transitions).for_each(|t| t.effects.iter().for_each(|x| invoked(x, &mut ids)));
+        }
+        let sys = Ctx::system(tenant, schema.clone());
+        let capabilities = ids.into_iter().filter_map(|id| k.capability_as(&sys, &id, true).ok().map(|c| (id, c))).collect();
+        Ok(KernelConsumers { schema: schema.clone(), topics: answers, webhooks, automations, capabilities })
+    }
+
+    /// What consumes `topic` but the workspace's automations: the kernel's own topics as §2.3 says, its sinks and
+    /// processes as read, and `external` when an active webhook subscribes (as `handle_event` queues deliveries: the topic,
+    /// `*` but never `audit.*`, `{Entity}.*`). A topic not read counts as the worst.
+    fn topic(&self, topic: &str) -> BTreeSet<Class> {
+        let mut out = match topic {
+            crate::outbox::MAIL_TOPIC => BTreeSet::from([Class::External]),
+            crate::notify::MAIL_TOPIC | crate::webpush::PUSH_TOPIC => BTreeSet::from([Class::Transactional]),
+            t if t.starts_with("ferrum.") || t.starts_with("audit.") => BTreeSet::new(),
+            t => self.topics.get(t).cloned().unwrap_or_else(|| BTreeSet::from([Class::External, Class::Unclassified])),
+        };
+        let wildcard = format!("{}.*", topic.split('.').next().unwrap_or_default());
+        if self.webhooks.iter().any(|w| w.iter().any(|t| t == topic || (t == "*" && !topic.starts_with("audit.")) || *t == wildcard)) {
+            out.insert(Class::External);
+        }
+        out
+    }
+
+    /// What consumes an event of `topic` about `entity` (`on_event`, the event loop's restore): a record event as the gate
+    /// counted it (its automations included), any other as [`KernelConsumers::topic`].
+    pub fn event_classes(&self, topic: &str, entity: Option<&str>) -> BTreeSet<Class> {
+        use ferrum_meta::agents::Consumers;
+        match (entity, topic_entity(&self.schema, topic)) {
+            (Some(name), Some((e, kind))) if e.def.name == name => self.of(&self.schema.clone(), name, kind, 1),
+            _ => self.topic(topic),
+        }
+    }
+}
+
+impl ferrum_meta::agents::Consumers for KernelConsumers {
+    fn of(&self, schema: &ferrum_meta::Schema, entity: &str, event: &str, depth: u8) -> BTreeSet<Class> {
+        let mut out = self.topic(&format!("{entity}.{event}"));
+        if let Some(e) = schema.entity(entity) {
+            for (_, _, actions) in self.automations.iter().filter(|a| a.0 == entity && a.1 == event) {
+                out.extend(ferrum_meta::agents::effects_classes(schema, e, actions, self, depth));
+            }
+        }
+        out
+    }
+
+    fn capability(&self, id: &str) -> Option<ferrum_logic::capability::Capability> {
+        self.capabilities.get(id).cloned()
+    }
+}
+
+impl Kernel {
+    /// The consumers of agent `run`'s call, read once ([`KernelConsumers`]) in `tx` and kept on the run.
+    pub(crate) async fn run_consumers(&self, tx: &mut Tx, ctx: &Ctx, run: &AgentRun) -> Result<Arc<KernelConsumers>> {
+        if let Some(c) = run.consumers.get() {
+            return Ok(c.clone());
+        }
+        let c = Arc::new(KernelConsumers::load(self, tx, &ctx.schema, ctx.tenant, None).await?);
+        Ok(run.consumers.get_or_init(|| c).clone())
+    }
 }
 
 /// What the stop rule says of an agent's queued work (A2-A3 §2.7.7).

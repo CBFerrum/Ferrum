@@ -96,6 +96,7 @@ type Row = (
     Option<String>,
     Vec<u8>,
     Option<String>,
+    Option<uuid::Uuid>,
     String,
 );
 
@@ -202,11 +203,11 @@ impl Kernel {
             return Ok(Turn::Sent(0));
         };
         let high = rows.iter().map(|r| r.1).max().unwrap_or(0).max(cur.high);
-        cur = Cursor { xid: last.11.clone(), id: last.1, floor: cur.floor, high };
+        cur = Cursor { xid: last.12.clone(), id: last.1, floor: cur.floor, high };
         let last = cur.text();
         let mut body = Vec::new();
         for r in &rows {
-            let row: EventRow = (r.0, r.1, r.2, r.3, r.4.clone(), r.5, r.6.clone(), r.7.clone(), r.8.clone(), r.9.clone(), r.10.clone());
+            let row: EventRow = (r.0, r.1, r.2, r.3, r.4.clone(), r.5, r.6.clone(), r.7.clone(), r.8.clone(), r.9.clone(), r.10.clone(), r.11);
             serde_json::to_writer(&mut body, &event_json(&row)).map_err(Error::internal)?;
             body.push(b'\n');
         }

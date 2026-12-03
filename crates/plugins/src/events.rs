@@ -19,6 +19,24 @@ pub struct PluginEvents(pub Arc<PluginHost>);
 
 #[async_trait]
 impl EventSink for PluginEvents {
+    /// What the workspace's enabled plugins subscribed to `topic` may do with it (A2-A3 2.3): each acts as its service
+    /// user (transactional), and one that may call hosts or holds credentials reaches outside (external). The plugins not
+    /// read: the worst.
+    async fn agent_classes(&self, k: &Kernel, tenant: uuid::Uuid, topic: &str) -> Option<ferrum_kernel::SinkUse> {
+        use ferrum_meta::agents::Class;
+        let Ok(plugins) = self.0.plugins(k, tenant).await else { return Some(ferrum_kernel::SinkUse::Classes(vec![Class::External, Class::Unclassified])) };
+        let mut out = Vec::new();
+        for p in plugins.iter().filter(|p| p.user_id.is_some() && p.manifest.subscribes(topic)) {
+            out.push(Class::Transactional);
+            if !p.manifest.http_hosts.is_empty() || !p.manifest.credentials.is_empty() {
+                out.push(Class::External);
+            }
+        }
+        out.sort();
+        out.dedup();
+        Some(if out.is_empty() { ferrum_kernel::SinkUse::Nothing } else { ferrum_kernel::SinkUse::Classes(out) })
+    }
+
     async fn on_event(&self, k: &Kernel, ev: &Event) -> Result<()> {
         let depth = ev.payload.get("depth").and_then(Value::as_u64).unwrap_or(0);
         if depth >= MAX_DEPTH as u64 {

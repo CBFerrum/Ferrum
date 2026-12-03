@@ -76,6 +76,9 @@ struct Listening {
     waits: BTreeSet<String>,
     /// Each active solution's release and the generation of its activation, as this was read.
     generations: BTreeMap<String, (Uuid, i64)>,
+    /// Per event a release starts on or waits for, the capabilities that release is bound to (A2-A3 2.7.7: Processes'
+    /// answer for an agent).
+    capabilities: BTreeMap<String, BTreeSet<String>>,
 }
 
 static LISTENING: LazyLock<DashMap<Uuid, (i64, Arc<Listening>)>> = LazyLock::new(DashMap::new);
@@ -95,6 +98,16 @@ pub(crate) fn keep(tenant: Uuid) {
 #[cfg(test)]
 pub(crate) fn kept(tenant: Uuid) -> bool {
     LISTENING.contains_key(&tenant)
+}
+
+/// The run waits again: an agent that woke it no longer holds it (A2-A3 2.7.7, C:U6).
+async fn woken_cleared(tx: &mut Tx, tenant: Uuid, run: Uuid) -> Result<()> {
+    sqlx::query("update logic_run set woken_agent = null, woken_run = null where tenant_id = $1 and id = $2 and woken_agent is not null")
+        .bind(tenant)
+        .bind(run)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 fn waits_in(nodes: &[Node], out: &mut BTreeSet<String>) {
@@ -151,6 +164,14 @@ async fn build_listening(tx: &mut Tx, tenant: Uuid) -> Result<Listening> {
     let mut l = Listening { generations: generations(tx, tenant).await?, ..Default::default() };
     for (origin, release) in crate::logic::active_releases(tx, tenant, None).await? {
         let id: Uuid = origin.release.parse().map_err(Error::internal)?;
+        let mut events = BTreeSet::new();
+        for p in &release.ir.processes {
+            events.insert(p.trigger.event.clone());
+            waits_in(&p.nodes, &mut events);
+        }
+        for event in events {
+            l.capabilities.entry(event).or_default().extend(release.lock.iter().map(|c| c.id.clone()));
+        }
         for p in &release.ir.processes {
             waits_in(&p.nodes, &mut l.waits);
             let trigger = release.ir.types.get(&p.id).map(|t| t.trigger.clone()).unwrap_or(Ty::Any);
@@ -265,6 +286,11 @@ impl EventSink for Processes {
             return Ok(());
         }
         k.accept_event(ev).await
+    }
+
+    /// Its answer is read with the workspace's releases ([`Kernel::processes_classes`]), not per sink.
+    async fn agent_classes(&self, _: &Kernel, _: Uuid, _: &str) -> Option<crate::hooks::SinkUse> {
+        Some(crate::hooks::SinkUse::Nothing)
     }
 }
 
@@ -416,6 +442,31 @@ pub(crate) async fn erase_run_copies(tx: &mut Tx, tenant: Uuid, entity: &str, re
 }
 
 impl Kernel {
+    /// Processes' answer for an agent (A2-A3 2.7.7): per event the workspace's active releases start on or wait for, the
+    /// classes of the capabilities those releases are bound to (`external` and `unclassified` for one not found).
+    // ponytail: a release's whole lock, not each process's steps: more cautious, never less.
+    pub(crate) async fn processes_classes(
+        &self,
+        tenant: Uuid,
+        schema: &Arc<ferrum_meta::Schema>,
+    ) -> Result<BTreeMap<String, BTreeSet<ferrum_meta::agents::Class>>> {
+        use ferrum_meta::agents::Class;
+        let l = listening(self, tenant).await?;
+        let sys = Ctx::system(tenant, schema.clone());
+        let mut out = BTreeMap::new();
+        for (event, ids) in &l.capabilities {
+            let mut c = BTreeSet::new();
+            for id in ids {
+                match self.capability_as(&sys, id, true) {
+                    Ok(cap) => c.extend(ferrum_meta::agents::classes(schema, &cap, &Value::Null, &ferrum_meta::agents::Alone)),
+                    Err(_) => c.extend([Class::External, Class::Unclassified]),
+                }
+            }
+            out.insert(event.clone(), c);
+        }
+        Ok(out)
+    }
+
     /// Starts the runs an event starts, and hands it to the runs waiting for it.
     pub async fn accept_event(&self, ev: &OutboxEvent) -> Result<()> {
         let tenant = ev.tenant_id;
@@ -492,6 +543,14 @@ impl Kernel {
                     .bind(run)
                     .bind(&activation)
                     .bind(signal)
+                    .execute(&mut *tx)
+                    .await?;
+                // The agent whose event woke it holds its next steps, until it next waits; a person's event clears it (C:U6).
+                sqlx::query("update logic_run set woken_agent = $3, woken_run = $4 where tenant_id = $1 and id = $2")
+                    .bind(tenant)
+                    .bind(run)
+                    .bind(ev.agent_id)
+                    .bind(ev.agent_run.as_deref())
                     .execute(&mut *tx)
                     .await?;
                 deliver(&mut tx, tenant, run, &Event::Signal { activation, payload: payload.clone() }).await?;
@@ -822,7 +881,40 @@ impl Kernel {
         changes: bool,
         approval: Option<&ferrum_logic::process::Approval>,
     ) -> Result<Invoked> {
-        let out = self.invoke_step(tenant, run, activation, capability, version, input, changes, approval).await;
+        // An agent's process runs each step as its queued work (A2-A3 2.4 row 11, 2.7.7): the agent whose event woke the run
+        // until it next waits, else the one whose event started it; the stop rule first.
+        let mut tx = self.db.tenant_tx(tenant).await?;
+        let origin: Option<(Option<Uuid>, Option<String>, Option<Uuid>, Option<String>)> =
+            sqlx::query_as("select woken_agent, woken_run, agent_id, agent_run from logic_run where tenant_id = $1 and id = $2")
+                .bind(tenant)
+                .bind(run)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let origin = origin.and_then(|(wa, wr, a, r)| match (wa, wr) {
+            (Some(wa), Some(wr)) => Some((wa, wr)),
+            _ => a.zip(r),
+        });
+        let mut trace = None;
+        if let Some((agent, frozen)) = origin {
+            let schema = self.registry.schema(tenant).await?;
+            let declared = match self.capability_as(&Ctx::system(tenant, schema.clone()), capability, true) {
+                Ok(cap) => ferrum_meta::agents::classes(&schema, &cap, &input, &ferrum_meta::agents::Alone),
+                Err(_) => BTreeSet::from([ferrum_meta::agents::Class::Unclassified]),
+            };
+            match crate::agent::stop_rule(&mut tx, tenant, agent, &frozen, &declared).await? {
+                crate::agent::Stop::Wait(why) => return Err(Error::Unavailable(why)),
+                crate::agent::Stop::End(why) => return Ok(Invoked::Refused { code: "agent_ended".into(), message: why }),
+                crate::agent::Stop::Go(r) => {
+                    trace = Some(crate::db::Trace { agent: Arc::new(std::sync::OnceLock::from(agent)), run: Some(r), ..Default::default() });
+                }
+            }
+        }
+        tx.commit().await?;
+        let step = self.invoke_step(tenant, run, activation, capability, version, input, changes, approval);
+        let out = match trace {
+            Some(t) => t.scope(step).await,
+            None => step.await,
+        };
         // Each try counted, with how it went, for whoever looks at the run (FLC-OPS-001). The database away is the
         // one try that cannot be counted; counting never fails the step itself.
         let outcome = match &out {
@@ -1034,6 +1126,7 @@ impl Kernel {
         };
         let exclude: Vec<Uuid> = exclude.iter().filter_map(|s| s.parse().ok()).collect();
         let mut tx = self.db.tenant_tx(tenant).await?;
+        woken_cleared(&mut tx, tenant, run).await?;
         let at: Option<Option<DateTime<Utc>>> = sqlx::query_scalar(
             "insert into logic_task (tenant_id, run_id, activation, kind, label, role, material, digest, form, approvals, delegation, exclude, detail, deadline, deadline_basis) \
              values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) on conflict (tenant_id, run_id, activation) do nothing returning deadline",
@@ -1139,6 +1232,7 @@ impl Kernel {
         let mut tx = self.db.tenant_tx(tenant).await?;
         // Serialised with an event being accepted for the same correlation (see `accept_event`).
         signal_lock(&mut tx, tenant, event, &key).await?;
+        woken_cleared(&mut tx, tenant, run).await?;
         let inserted = sqlx::query(
             "insert into logic_wait (tenant_id, run_id, activation, event, correlation, deadline) values ($1, $2, $3, $4, $5, $6) on conflict (tenant_id, run_id, activation) do nothing",
         )

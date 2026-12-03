@@ -740,9 +740,11 @@ impl Kernel {
     /// ([`Kernel::call_tx`]); none for everyone else.
     async fn run_capability(&self, ctx: &Ctx, tx: &mut Tx, cap: Capability, inv: &Invocation, caller: Option<&str>) -> Result<Receipt> {
         // Inside an agent's run every capability run (the call, an effect's invoke, call_tx) is within what the run
-        // allows (A2-A3 §2.4 row 1, §2.7.4 `step`); its consumers are the kernel's to ask once queued work is (part d).
+        // allows (A2-A3 §2.4 row 1, §2.7.4 `step`), what reacts to its events included.
         if let Some(run) = crate::db::Trace::run() {
-            let classes = ferrum_meta::agents::classes(&ctx.schema, &cap, &inv.input, &ferrum_meta::agents::Alone);
+            // What reacts to its events, read once for the call and kept on its run (closes the review's L-2).
+            let consumers = self.run_consumers(tx, ctx, &run).await?;
+            let classes = ferrum_meta::agents::classes(&ctx.schema, &cap, &inv.input, consumers.as_ref());
             if let Some(c) = classes.iter().find(|c| !run.allow.contains(c)) {
                 let message = format!("{} would be {}, which this call was not allowed", cap.label, c.as_str());
                 return Err(Error::Refused { code: "agent_step", status: 403, message, pointer: None });

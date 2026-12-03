@@ -92,6 +92,17 @@ async fn scenario() {
     assert!(admin.schema.entity("XDevice").is_some() && admin.schema.entity("XReading").is_some(), "the plugin's entities exist");
     let gateway = host.plugin(&k, tenant, "device-gateway").await.unwrap();
 
+    // ───────────── a_plugin_sink_answers_for_its_workspace (A2-A3 AG-6 d): for an agent, its enabled plugins subscribed to
+    // a topic, here only (its service user writes: transactional; no host or credential: nothing leaves) ─────────────
+    {
+        use ferrum_kernel::{EventSink, SinkUse};
+        use ferrum_meta::agents::Class;
+        let sink = PluginEvents(host.clone());
+        assert_eq!(sink.agent_classes(&k, tenant, "Customer.created").await, Some(SinkUse::Classes(vec![Class::Transactional])));
+        assert_eq!(sink.agent_classes(&k, tenant, "Customer.deleted").await, Some(SinkUse::Nothing), "a topic it does not subscribe to");
+        assert_eq!(sink.agent_classes(&k, Uuid::now_v7(), "Customer.created").await, Some(SinkUse::Nothing), "another workspace's plugins");
+    }
+
     // ───────────── a hook guards customers, configured by the administrator ─────────────
     let blocked = k.insert(&admin, "Customer", obj(json!({"customer_name": "Blocked Ltd"}))).await;
     assert!(matches!(blocked, Err(Error::Validation(ref f)) if f[0].field == "customer_name"), "{blocked:?}");
