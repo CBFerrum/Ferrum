@@ -148,6 +148,10 @@ pub struct Job {
     /// (crate::api, A11 2.14.1): an outside person's work completes as their customer self, marked as their request was.
     #[sqlx(default)]
     pub audience: Option<String>,
+    /// The publishable key a customer queued it through (review M2), by the column's default: it runs with that key's cut
+    /// as it stands when it runs, and not at all once the key is revoked.
+    #[sqlx(default)]
+    pub api_key: Option<Uuid>,
 }
 
 impl Job {
@@ -183,7 +187,10 @@ impl Job {
         let user = self.created_by.ok_or_else(|| Error::Forbidden("this job has nobody behind it".into()))?;
         // A customer self asked for it: it completes as the customer self, never as the member (A11 2.14.1, R21).
         let rebuilt = match self.audience.as_deref() {
-            Some("customer") => k.customer_ctx(self.tenant_id, user, None, format!("job-{}", self.id), None).await,
+            Some("customer") => match k.queued_mark(self.tenant_id, Some("customer"), self.api_key).await {
+                Ok((_, key)) => k.queued_customer_ctx(self.tenant_id, user, key.as_ref(), format!("job-{}", self.id)).await,
+                Err(e) => Err(e),
+            },
             _ => k.load_ctx_in(self.tenant_id, user, self.zone.as_deref(), format!("job-{}", self.id)).await,
         };
         let ctx = rebuilt.map_err(|e| match e {
@@ -337,7 +344,7 @@ impl Kernel {
                started_at = coalesce(j.started_at, now()) \
              from picked p where j.tenant_id = p.tenant_id and j.id = p.id \
              returning j.tenant_id, j.id, j.kind, j.payload, j.priority, j.attempts, j.max_attempts, j.created_by, j.correlation_id, j.depth, j.lease_token, j.progress as resumed, j.undo_on_cancel, j.zone, j.step_up, \
-             j.agent_id, j.agent_run, j.audience",
+             j.agent_id, j.agent_run, j.audience, j.api_key",
         )
         .bind(Uuid::now_v7())
         .bind(LEASE.as_secs_f64())
@@ -500,7 +507,12 @@ impl Kernel {
             }
         }
         // Marked with the audience its request had (crate::api): what an outside person's work reaches stays theirs.
-        let ended = crate::api::as_call(crate::api::queued(job.audience.as_deref()), trace.scope(self.attempt(handler.as_ref(), &job, &mut stopping))).await;
+        // Through the door: with its key's narrowing as it stands now (review M2); a key revoked meanwhile ends the job.
+        let mark = match self.queued_mark(job.tenant_id, job.audience.as_deref(), job.api_key).await {
+            Ok((mark, _)) => mark,
+            Err(e) => return self.finish_job(&job, handler.title(), Ended::Failed(e)).await,
+        };
+        let ended = crate::api::as_call(mark, trace.scope(self.attempt(handler.as_ref(), &job, &mut stopping))).await;
         self.finish_job(&job, handler.title(), ended).await
     }
 

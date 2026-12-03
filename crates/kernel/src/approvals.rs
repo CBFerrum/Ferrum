@@ -88,6 +88,9 @@ struct Request {
     /// self's request completes as the customer self, marked as their request was.
     #[sqlx(default)]
     requester_audience: Option<String>,
+    /// The publishable key a customer asked through (review M2), by the column's default: it completes with that key's cut.
+    #[sqlx(default)]
+    requester_key: Option<Uuid>,
 }
 
 /// Marks what `tx` queues from here on with zone `zone` (crate::zones, level 2; `None`: none), returning the mark it had.
@@ -98,7 +101,7 @@ async fn in_zone(tx: &mut Tx, zone: Option<&str>) -> Result<Option<String>> {
 }
 
 const COLUMNS: &str = "id, entity, record_id, action, from_state, requester, params, policy, steps, status, created_at, document, failure, on_action, secret_params, zone, \
-     requester_audience";
+     requester_audience, requester_key";
 
 impl Request {
     fn parts(&self) -> Result<(ApprovalPolicy, Vec<Step>)> {
@@ -732,9 +735,13 @@ impl Kernel {
         // In the zone the request was made in, not the decider's (crate::zones, level 2).
         let who = match (req.requester, req.requester_audience.as_deref()) {
             // A customer self asked: it completes as the customer self, never the member (A11 2.14.1, R21).
-            (Some(u), Some("customer")) => {
-                self.customer_ctx(ctx.tenant, u, None, ctx.request_id.clone(), None).await.map(|who| Ctx { made: crate::ctx::Made::Approval, ..who })
-            }
+            (Some(u), Some("customer")) => match self.queued_mark(ctx.tenant, Some("customer"), req.requester_key).await {
+                Ok((_, key)) => self
+                    .queued_customer_ctx(ctx.tenant, u, key.as_ref(), ctx.request_id.clone())
+                    .await
+                    .map(|who| Ctx { made: crate::ctx::Made::Approval, ..who }),
+                Err(e) => Err(e),
+            },
             (Some(u), _) => {
                 self.load_ctx_in(ctx.tenant, u, req.zone.as_deref(), ctx.request_id.clone()).await.map(|who| Ctx { made: crate::ctx::Made::Approval, ..who })
             }
@@ -742,7 +749,11 @@ impl Kernel {
         };
         sqlx::query("savepoint approval_completes").execute(&mut **tx).await?;
         // Marked as the requester's request was (crate::api): what a customer self's approved work reaches stays theirs.
-        let mark = crate::api::queued(req.requester_audience.as_deref());
+        // Through the door: with its key's narrowing as it stands now (review M2); a key revoked meanwhile fails it.
+        let (who, mark) = match self.queued_mark(ctx.tenant, req.requester_audience.as_deref(), req.requester_key).await {
+            Ok((mark, _)) => (who, mark),
+            Err(e) => (Err(e), None),
+        };
         let done = crate::api::as_call(mark, async {
             match who {
                 Ok(mut who) => {

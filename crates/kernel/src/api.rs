@@ -76,6 +76,12 @@ impl ApiCall {
         }
     }
 
+    /// The publishable key an outside caller came through the customer door with (none: a screen, a staff key): written
+    /// into each transaction (`ferrum.api_key`), and so onto the jobs and approval requests it queues (review M2).
+    pub(crate) fn door_key(&self) -> Option<Uuid> {
+        self.key.filter(|_| self.program && self.audience != Audience::Staff)
+    }
+
     /// The word written into each transaction (`ferrum.audience`), and so onto the jobs and approval requests it queues.
     pub(crate) fn word(&self) -> &'static str {
         match self.audience {

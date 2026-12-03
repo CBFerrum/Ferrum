@@ -263,13 +263,15 @@ fn carrying(settings: &str, moves: bool, frozen: bool) -> Query<'static, Postgre
     let agent_tx = if t.run.as_ref().is_some_and(|r| r.queued) { "queued" } else { "" };
     // A fixed word (crate::api::ApiCall::word): what jobs and approval requests queued here are rebuilt with.
     let audience = crate::api::call().map_or("", |c| c.word());
+    // A uuid, written in place as the agent's id is: the door's key a customer's queued work is rebuilt through (review M2).
+    let api_key = crate::api::call().and_then(|c| c.door_key()).map(|k| k.to_string()).unwrap_or_default();
     let idle = IDLE_IN_TRANSACTION.as_secs();
     sqlx::query(AssertSqlSafe(format!(
         "select set_config('ferrum.correlation', $1, true), set_config('ferrum.causation', $2, true), \
          set_config('ferrum.traceparent', $3, true), set_config('ferrum.priority', $4, true), \
          set_config('ferrum.depth', '{}', true), set_config('ferrum.zone', '{zone}', true), set_config('ferrum.step_up', '{step_up}', true), set_config('ferrum.agent', '{agent}', true), \
          set_config('ferrum.agent_run', '{run}', true), set_config('ferrum.agent_tx', '{agent_tx}', true), \
-         set_config('ferrum.audience', '{audience}', true), \
+         set_config('ferrum.audience', '{audience}', true), set_config('ferrum.api_key', '{api_key}', true), \
          set_config('lock_timeout', '{LOCK_TIMEOUT}', true), \
          set_config('idle_in_transaction_session_timeout', '{idle}s', true), {settings}, {} as moving, {} as frozen",
         t.depth,

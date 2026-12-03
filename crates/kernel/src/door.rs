@@ -133,6 +133,11 @@ fn redirect_ok(uri: &str, origins: &[String], live: bool) -> bool {
     !live && (uri.starts_with("http://127.0.0.1") || uri.starts_with("http://localhost") || uri.split_once(":/").is_some_and(|(s, _)| s.contains('.')))
 }
 
+/// Work asked through a publishable key since revoked (review M2).
+fn key_gone() -> Error {
+    Error::Forbidden("the publishable key this was asked through is revoked: it is not done".into())
+}
+
 fn sha(s: &str) -> Vec<u8> {
     Sha256::digest(s.as_bytes()).to_vec()
 }
@@ -468,6 +473,36 @@ impl Kernel {
         perms.own_by_address = ctx.perms.own_by_address;
         let ctx = Ctx { perms: Arc::new(perms), made: Made::Key, proof: crate::controls::Proof::Machine, read_only: ctx.read_only || key.read_only, ..ctx };
         Ok(self.door_marked(ctx, key))
+    }
+
+    /// Work a customer self queued (a job, an approved action), rebuilt with the cut it was asked with (review M2): through
+    /// door key `key` (as [`Self::queued_mark`] read it) as [`Self::customer_api_ctx`] makes it (the floor, what the switch
+    /// leaves `public` now, the key's apps by that mark); at a portal screen (no key) the customer self without the floor,
+    /// as `request_ctx_held` made it.
+    pub(crate) async fn queued_customer_ctx(&self, tenant: Uuid, user: Uuid, key: Option<&PublishableKey>, request_id: String) -> Result<Ctx> {
+        match key {
+            Some(key) => self.customer_api_ctx(key, user, None, request_id).await,
+            None => {
+                let ctx = self.customer_ctx(tenant, user, None, request_id, None).await?;
+                Ok(Ctx { perms: Arc::new(ctx.perms.without_floor(&ctx.schema)), ..ctx })
+            }
+        }
+    }
+
+    /// The mark queued work runs under (`word`: its audience; `key`: the door key it was asked through): the door's, with
+    /// that key's apps and origins as they stand now, so `admits` holds the work to the key and to `public`; with the key.
+    /// A key revoked meanwhile refuses the work: the one place that is decided (review M2).
+    pub(crate) async fn queued_mark(
+        &self,
+        tenant: Uuid,
+        word: Option<&str>,
+        key: Option<Uuid>,
+    ) -> Result<(Option<crate::api::ApiCall>, Option<PublishableKey>)> {
+        let Some(mark) = crate::api::queued(word) else { return Ok((None, None)) };
+        let Some(id) = key else { return Ok((Some(mark), None)) };
+        let Some(key) = self.publishable_key_row(tenant, id).await? else { return Err(key_gone()) };
+        let call = crate::api::ApiCall::of_door(mark.audience, key.id, key.apps.clone(), key.origins.clone());
+        Ok((Some(call), Some(key)))
     }
 
     /// `ctx` within the apps the switch leaves `public`, the request marked as the door's (R1, R18).

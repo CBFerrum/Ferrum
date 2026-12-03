@@ -316,7 +316,7 @@ fn work_a_customer_self_queued_completes_as_the_customer_self() {
         let mut tx = w.k.db.system_tx().await.unwrap();
         let row: Job = sqlx::query_as(
             "select tenant_id, id, kind, payload, priority, attempts, max_attempts, created_by, correlation_id, depth, lease_token, progress as resumed, \
-             undo_on_cancel, zone, step_up, agent_id, agent_run, audience from job where id = $1",
+             undo_on_cancel, zone, step_up, agent_id, agent_run, audience, api_key from job where id = $1",
         )
         .bind(job)
         .fetch_one(&mut *tx)
@@ -328,6 +328,13 @@ fn work_a_customer_self_queued_completes_as_the_customer_self() {
         let ctx = row.creator(&w.k).await.unwrap();
         assert!(ctx.outside && ctx.user == member, "the customer self");
         assert!(!ctx.is_admin);
+        // Review M2: a site session's work names no door key; work asked through a door key is rebuilt through that key as
+        // it stands when it runs, and one revoked since (here: none there) refuses the work.
+        assert_eq!(row.api_key, None, "no door key at a screen");
+        let mut through_door = row;
+        through_door.api_key = Some(Uuid::now_v7());
+        let refused = through_door.creator(&w.k).await.map(|_| ()).unwrap_err().to_string();
+        assert!(refused.contains("revoked"), "a revoked key's work is not done: {refused}");
     });
 }
 
@@ -346,11 +353,26 @@ fn an_approved_action_a_customer_self_asked_completes_as_the_customer_self() {
         assert!(asked.get("_approval").is_some(), "it waits for staff: {asked}");
         ACKED_OUTSIDE.lock().unwrap().clear();
         // Another member decides, at a screen (a requester never decides their own).
-        let boss = w.k.create_user(&w.admin, "boss@shop.test", "Boss", None, &[], true).await.unwrap();
-        let boss = w.k.load_ctx(tenant, boss, None, "it".into()).await.unwrap();
+        let boss_id = w.k.create_user(&w.admin, "boss@shop.test", "Boss", None, &[], true).await.unwrap();
+        let boss = w.k.load_ctx(tenant, boss_id, None, "it".into()).await.unwrap();
         w.k.decide_approval(&Ctx { made: ferrum_kernel::ctx::Made::Screen, ..boss }, "Incident", incident, true, None).await.unwrap();
         // Guard: complete_document's customer branch (approvals.rs).
         assert_eq!(*ACKED_OUTSIDE.lock().unwrap(), vec![true], "completed as the customer self, not the member");
+        // Review M2: asked through a door key revoked before the decision (here: none there): refused, not run.
+        let again = w.named("Incident", "Ask again", member).await;
+        let k = w.k.clone();
+        ferrum_kernel::api::request_scope(None, async move {
+            let me = k.request_ctx_held(tenant, member, None, "it".into(), &entry(Credential::Cookie), Held::SiteScreen).await.unwrap();
+            k.run_action(&me, "Incident", again, "ack", json!({})).await.unwrap()
+        })
+        .await;
+        let mut tx = w.k.db.system_tx().await.unwrap();
+        sqlx::query("update approval_request set requester_key = $2 where record_id = $1").bind(again).bind(Uuid::now_v7()).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        ACKED_OUTSIDE.lock().unwrap().clear();
+        let boss = w.k.load_ctx(tenant, boss_id, None, "it".into()).await.unwrap();
+        w.k.decide_approval(&Ctx { made: ferrum_kernel::ctx::Made::Screen, ..boss }, "Incident", again, true, None).await.unwrap();
+        assert!(ACKED_OUTSIDE.lock().unwrap().is_empty(), "work asked through a revoked key ran");
     });
 }
 
