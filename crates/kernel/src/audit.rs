@@ -342,7 +342,8 @@ impl crate::Kernel {
     ///
     /// Past values follow the reader's rules (R17), and an approver reads the one awaiting them (BD-19). Someone who
     /// reaches the record only through a share sees who and when, never a value; the line reaches no trail until the
-    /// trail is masked per version.
+    /// trail is masked per version. Share events show every grantee only to someone who may share the record (its owner by
+    /// rule, an administrator); anyone else sees the shares they gave and their own (S9 §2.6).
     pub async fn audit_trail(&self, ctx: &crate::Ctx, entity: &str, id: Uuid) -> Result<Value> {
         let values = match self.read_record_rules(ctx, entity, id).await {
             Ok(_) => true,
@@ -363,6 +364,16 @@ impl crate::Kernel {
         }
         let ent = self.entity(ctx, entity)?;
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let stored = self.load_marked(&mut tx, ctx, &ent, id, false).await?;
+        let all_shares = match &stored {
+            Some(d) => self.may_share(ctx, &mut tx, &ent, d).await?,
+            None => false,
+        };
+        let mut teams: Vec<Uuid> = Vec::new();
+        if !all_shares && let Ok(mut scope) = crate::ctx::view_scope(ctx, &ent, true) {
+            scope.resolve(&mut tx).await?;
+            teams = scope.person.and_then(|p| p.team_ids).into_iter().flatten().flat_map(|(_, ids)| ids).collect();
+        }
         let rows: Vec<(i64, chrono::DateTime<chrono::Utc>, Option<Uuid>, String, Option<i32>, Option<Value>, Option<String>)> = sqlx::query_as(
             "select e.id, e.at, e.actor, e.action, e.version, e.diff, u.full_name from audit_event e \
              left join app_user u on u.tenant_id = e.tenant_id and u.id = e.actor \
@@ -377,13 +388,32 @@ impl crate::Kernel {
         tx.commit().await?;
         let events: Vec<Value> = rows
             .into_iter()
+            .filter(|(_, _, actor, action, _, diff, _)| {
+                !SHARE_ACTIONS.contains(&action.as_str()) || all_shares || *actor == Some(ctx.user) || own_share(diff.as_ref(), ctx.user, &teams)
+            })
             .map(|(eid, at, actor, action, version, diff, name)| {
-                let diff = if values { diff.map(|d| mask_diff(ctx, &ent, d)) } else { None };
+                let diff = if SHARE_ACTIONS.contains(&action.as_str()) {
+                    diff
+                } else if values {
+                    diff.map(|d| mask_diff(ctx, &ent, d))
+                } else {
+                    None
+                };
                 serde_json::json!({"id": eid, "at": at, "actor": actor, "actor_name": name, "action": action, "version": version, "diff": diff})
             })
             .collect();
         Ok(serde_json::json!({"events": events, "chain_valid": broken_at.is_none(), "broken_at": broken_at}))
     }
+}
+
+/// The trail's events about a record's shares (S9 §2.6).
+const SHARE_ACTIONS: [&str; 3] = ["share", "unshare", "share_ended"];
+
+/// Whether a share event names `user`, or one of `teams`, as its grantee.
+fn own_share(diff: Option<&Value>, user: Uuid, teams: &[Uuid]) -> bool {
+    let Some(s) = diff.and_then(|d| d.get("share")) else { return false };
+    let is = |v: Option<&Value>, id: Uuid| v.and_then(Value::as_str).and_then(|x| x.parse::<Uuid>().ok()) == Some(id);
+    is(s.pointer("/to/user"), user) || is(s.get("user"), user) || teams.iter().any(|t| is(s.pointer("/to/team/id"), *t))
 }
 
 /// Values of fields the caller may not read become `{"hidden": true}`: the trail shows that they

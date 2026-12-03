@@ -536,3 +536,17 @@ fn merging_two_teams_moves_their_shares_only_for_an_administrator_in_person() {
         assert_eq!(theirs["shares"][0]["team"]["id"], json!(keep), "{theirs}");
     });
 }
+
+#[test]
+fn the_trail_shows_a_grantee_only_their_own_share() {
+    go(|| async {
+        let s = setup().await;
+        share(&s.w, &s.own, s.deal, Some(s.rep.user), None, "read", None).await.unwrap();
+        share(&s.w, &s.own, s.deal, Some(s.bea.user), None, "write", Some("2999-01-01")).await.unwrap();
+        let shares_seen = |trail: &Value| trail["events"].as_array().unwrap().iter().filter(|e| e["action"] == json!("share")).cloned().collect::<Vec<_>>();
+        let rep = shares_seen(&s.w.k.audit_trail(&s.rep, "S9Deal", s.deal).await.unwrap());
+        assert_eq!(rep.len(), 1, "{rep:?}");
+        assert_eq!(rep[0]["diff"]["share"]["to"]["user"], json!(s.rep.user), "never bea's grant, access or end");
+        assert_eq!(shares_seen(&s.w.k.audit_trail(&s.own, "S9Deal", s.deal).await.unwrap()).len(), 2, "the owner by rule sees every share");
+    });
+}
