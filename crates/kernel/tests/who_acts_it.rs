@@ -209,7 +209,8 @@ async fn scenario() {
     let admin_screen = request(&kit, &ws.admin, true).await;
     for (who, ctx) in [("a key", admin_key), ("the assistant", admin_screen.for_provider(Egress::default())), ("an automation", admin_auto)] {
         let e = k.decide_approval(&ctx, "Payout", first, true, None).await.unwrap_err();
-        assert!(matches!(e, Error::Forbidden(_)) && e.to_string().contains("at a screen"), "{who}: {e}");
+        // 403 either way: `at_screen` is the agents track's code for a decision only a person at a screen makes.
+        assert!(matches!(e, Error::Forbidden(_) | Error::Refused { status: 403, .. }) && e.to_string().contains("at a screen"), "{who}: {e}");
     }
     k.decide_approval(&admin_screen, "Payout", first, true, None).await.expect("an administrator of a month, at a screen");
     // A week on, Carla counts.
