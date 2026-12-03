@@ -155,5 +155,27 @@ fn an_app_cannot_mint_a_handle_granting_another_packages_actions() {
         assert!(own.is_ok(), "the till's own: {own:?}");
         assert!(k.mint_handle(&kit.vault("till"), &mut tx, &ws.admin, "Tab", id, 7, &["nothing".to_string()]).await.is_err(), "an action it does not have");
         tx.rollback().await.unwrap();
+        // Review L4: an app's own handle reaches nothing through a key narrowed away from that app (the handles' lookup,
+        // and `admits` besides: held twice, so no guard row).
+        for app in ["till", "other"] {
+            confirmed(&ws.admin, |c| {
+                let k = k.clone();
+                async move { k.set_api_level(&c, app, Level::Public).await }
+            })
+            .await;
+        }
+        let narrowed = confirmed(&ws.admin, |c| {
+            let k = k.clone();
+            async move { k.create_publishable_key(&c, &json!({"name": "Other only", "origins": ["https://till.example"], "apps": ["other"]})).await }
+        })
+        .await["key"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut tx = k.db.tenant_tx(ws.tenant).await.unwrap();
+        let (token, _) = k.mint_handle(&kit.vault("till"), &mut tx, &ws.admin, "Tab", id, 7, &["look".to_string()]).await.unwrap();
+        tx.commit().await.unwrap();
+        let r = k.customer_door(door(ws.tenant, &narrowed, "till.tab.look", json!({"id": id, "params": {}}), None, Some(&token), None)).await;
+        assert!(r.is_err(), "an app's handle through a key narrowed away from it: {:?}", r.map(|a| a.result));
     });
 }

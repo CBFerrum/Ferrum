@@ -517,7 +517,8 @@ impl Kernel {
     // ── Handles (A11 2.14.3, 2.14.6) ──
 
     /// The live handles of `tokens` given through `key` (or minted by an app's code); an unknown one is dropped silently.
-    async fn handles(&self, tenant: Uuid, key: Uuid, tokens: &[String]) -> Result<Vec<Held>> {
+    async fn handles(&self, key: &PublishableKey, tokens: &[String]) -> Result<Vec<Held>> {
+        let (tenant, apps) = (key.tenant_id, key.apps.as_deref());
         let digests: Vec<Vec<u8>> = tokens.iter().take(MAX_HANDLES).filter(|t| t.len() == 43 && URL_SAFE_NO_PAD.decode(t).is_ok()).map(|t| sha(t)).collect();
         if digests.is_empty() {
             return Ok(vec![]);
@@ -529,11 +530,17 @@ impl Kernel {
         )
         .bind(tenant)
         .bind(&digests)
-        .bind(key)
+        .bind(key.id)
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(rows.into_iter().map(|(entity, record, package, grants, digest)| Held { entity, record, package, grants, digest }).collect())
+        // An app's own handle (no key named) only through a key that reaches that app (review L4).
+        let reaches = |package: &str| apps.is_none_or(|apps| self.hooks.package_owner(package).is_some_and(|o| apps.iter().any(|a| a == o)));
+        Ok(rows
+            .into_iter()
+            .filter(|(_, _, package, _, _)| reaches(package))
+            .map(|(entity, record, package, grants, digest)| Held { entity, record, package, grants, digest })
+            .collect())
     }
 
     /// A handle given by an app's own code (an RFQ sent, a staff link: A11 2.12), with the app's vault handle: `grants`
@@ -667,7 +674,7 @@ impl Kernel {
         })?;
         // Steps 10-11: the handles, joined for this call only (A11 2.14.3), then the capability with the caller's rights or
         // the handle's grant: any refusal of the operation itself is the one 404.
-        let handles = self.handles(key.tenant_id, key.id, &req.handles).await?;
+        let handles = self.handles(&key, &req.handles).await?;
         let (ctx, handle) = for_call(ctx, id, &req.input, &handles);
         let cap = self.capability_as(&ctx, id, false).map_err(|_| gone(id))?;
         // A restricted workspace reads, and answers a change as read-only, not "no operation" (R9).
