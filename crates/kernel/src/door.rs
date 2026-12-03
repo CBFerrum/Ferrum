@@ -591,7 +591,10 @@ impl Kernel {
                 .catalog(&ctx)
                 .into_iter()
                 .filter(|c| !c.id.starts_with("ferrum."))
-                .map(|c| json!({"id": c.id, "label": c.label, "description": c.description, "effect": c.effect, "input": c.input, "output": c.output, "version": c.version}))
+                .map(|c| {
+                    let (input, output) = door_schemas(&ctx, &c);
+                    json!({"id": c.id, "label": c.label, "description": c.description, "effect": c.effect, "input": input, "output": output, "version": c.version})
+                })
                 .collect())
         })
         .await
@@ -798,6 +801,48 @@ impl Kernel {
             return Err(Error::TooManyRequests("too many from here in the last hour: try again later".into()));
         }
         Ok(())
+    }
+}
+
+/// A capability's input and output as the door describes them (review M4): a read's and a list's from the entity's `api`
+/// blocks (the fields shown, a list's declared filters and sorts), never from the caller's permissions; an action's as
+/// declared.
+fn door_schemas(ctx: &Ctx, c: &ferrum_logic::capability::Capability) -> (Value, Value) {
+    let api = c.entity.as_deref().and_then(|e| ctx.schema.entity(e)).and_then(|e| e.def.api.clone());
+    let only = |schema: &Value, fields: &[String], also: &[&str]| -> Value {
+        let mut s = schema.clone();
+        if let Some(props) = s.get_mut("properties").and_then(Value::as_object_mut) {
+            props.retain(|k, _| fields.contains(k) || also.contains(&k.as_str()));
+        }
+        if let Some(req) = s.get_mut("required").and_then(Value::as_array_mut) {
+            req.retain(|k| k.as_str().is_some_and(|k| fields.iter().any(|f| f == k) || also.contains(&k)));
+        }
+        s
+    };
+    match &c.operation {
+        Operation::Read => match api.and_then(|a| a.read) {
+            Some(r) => (c.input.clone(), only(&c.output, &r.fields, &["id", "version"])),
+            None => (json!({}), json!({})),
+        },
+        Operation::List => match api.and_then(|a| a.list) {
+            Some(l) => {
+                let mut props = serde_json::Map::new();
+                props.insert(
+                    "filters".into(),
+                    json!({"type": "array", "description": format!("[[field, op, value], ...] on {}; op =, in, >=, <=", l.filters.join(", "))}),
+                );
+                props.insert("sort".into(), json!({"type": "string", "enum": l.sort}));
+                props.insert("limit".into(), json!({"type": "integer", "minimum": 1, "maximum": l.limit}));
+                props.insert("cursor".into(), json!({"type": "string"}));
+                if l.search {
+                    props.insert("q".into(), json!({"type": "string", "maxLength": 100}));
+                }
+                let items = c.output.get("items").map(|i| only(i, &l.fields, &["id"])).unwrap_or_else(|| json!({}));
+                (json!({"type": "object", "additionalProperties": false, "properties": props}), json!({"type": "array", "items": items}))
+            }
+            None => (json!({}), json!({})),
+        },
+        _ => (c.input.clone(), c.output.clone()),
     }
 }
 

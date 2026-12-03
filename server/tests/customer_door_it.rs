@@ -530,3 +530,20 @@ fn a_list_filters_sorts_and_selects_only_on_declared_fields() {
         assert_eq!(answer(json!({"filters": [["title", "=", "Mug"]]})).await.0, StatusCode::OK);
     });
 }
+
+/// Review M4: the door's catalog describes a read and a list from the `api` blocks, never from what the caller may read.
+#[test]
+#[serial]
+fn the_doors_catalog_shows_only_the_api_fields() {
+    run(|| async {
+        let w = World::new().await;
+        let pk = w.storefront().await;
+        let (status, _, body) = w.door(Method::GET, &pk, "/capabilities", &[], None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let text = body.to_string();
+        // Guard: `door_schemas` in `door_catalog`.
+        assert!(!text.contains("secret_note"), "a field no api block shows is described: {body}");
+        let list = body["capabilities"].as_array().unwrap().iter().find(|c| c["id"] == "shop.item.list").cloned().expect("the list");
+        assert!(list["output"]["items"]["properties"].get("title").is_some(), "{list}");
+    });
+}
