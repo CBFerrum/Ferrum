@@ -2360,7 +2360,8 @@ mod tests {
     #[test]
     fn an_unreadable_setting_lets_nothing_in() {
         assert!(!Settings::of(Some(&json!({"enabled": true, "surprise": 1}))).enabled);
-        assert!(Settings::of(None).enabled);
+        // A workspace whose setting says nothing has agents off (AG-9): an administrator turns them on.
+        assert!(!Settings::of(None).enabled);
     }
 
     #[test]

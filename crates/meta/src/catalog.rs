@@ -1332,17 +1332,28 @@ fn validate_field(e: &EntityDef, f: &FieldDef, all: &HashMap<&str, &EntityDef>, 
     match f.ftype {
         FieldType::Link => {
             let to = f.to.as_deref().ok_or_else(|| format!("link field '{fname}' needs 'to'"))?;
-            let target = all.get(to).ok_or_else(|| format!("link field '{fname}' targets unknown entity {to}"))?;
-            if matches!(target.kind, EntityKind::Child) {
-                return Err(format!("link field '{fname}' cannot target a child entity"));
-            }
-            if let Some(filters) = &f.link_filters {
-                for (k, v) in filters {
-                    let Some(tf) = target.fields.iter().find(|tf| &tf.name == k) else {
-                        return Err(format!("link field '{fname}': filter on unknown field {to}.{k}"));
-                    };
-                    if v.as_object().is_some_and(|o| o.contains_key("from")) {
-                        validate_link_from(e, fname, to, tf, v, all)?;
+            // An identity field names a person by their id (A11 2.3.1 rule 12, APIQ-2): `User` is the platform's people,
+            // no package's entity; only an identity field links there (crate::api checks the rest of it).
+            if to == "User" && !all.contains_key(to) {
+                if f.identity.is_none() {
+                    return Err(format!("link field '{fname}': a link to User is an identity field (identity: {{verified: true, address: ...}})"));
+                }
+                if f.link_filters.is_some() {
+                    return Err(format!("link field '{fname}': a link to User takes no filters"));
+                }
+            } else {
+                let target = all.get(to).ok_or_else(|| format!("link field '{fname}' targets unknown entity {to}"))?;
+                if matches!(target.kind, EntityKind::Child) {
+                    return Err(format!("link field '{fname}' cannot target a child entity"));
+                }
+                if let Some(filters) = &f.link_filters {
+                    for (k, v) in filters {
+                        let Some(tf) = target.fields.iter().find(|tf| &tf.name == k) else {
+                            return Err(format!("link field '{fname}': filter on unknown field {to}.{k}"));
+                        };
+                        if v.as_object().is_some_and(|o| o.contains_key("from")) {
+                            validate_link_from(e, fname, to, tf, v, all)?;
+                        }
                     }
                 }
             }

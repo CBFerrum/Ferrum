@@ -164,6 +164,7 @@ agent:
   money: false
   decides: false
   sends: {field: status, waiting: [Queued], sending: [Sending], done: [Sent], ended: [Dropped]}
+  external: [create, update]
 "#;
 
 /// A payment settling invoices it references in its child rows (C:T4).

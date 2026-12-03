@@ -64,8 +64,7 @@ create table agent_spend (
   foreign key (tenant_id, agent_id) references agent(tenant_id, id) on delete cascade
 );
 
--- When approvers were last told of an agent's requests: once in ten minutes.
-alter table agent add column last_notice_at timestamptz;
+-- `agent.last_notice_at` (approvers told once in ten minutes) is the agents migration's own (20261201001007).
 
 do $$
 declare t text;

@@ -39,7 +39,6 @@ const TAB: &str = r#"
   kind: child
   fields:
     - {name: item, label: Item, type: data}
-    - {name: code, label: Code, type: secret}
 "#;
 /// Another app's overlay on Tab: an action with a secret parameter and a secret field (review N2).
 const TIPS: &str = "package: tips\nversion: 0.1.0\ndepends: [till]\nfield_prefix: tips_\noverlays:\n  - entity: Tab\n    ops:\n      - {op: add_action, action: {name: tip, label: Tip, permission: write, params: [{name: pin, label: PIN, type: data, secret: true}, {name: amount, label: Amount, type: int}]}}\n      - {op: add_field, field: {name: tips_code, label: Code, type: secret}}\n";
@@ -288,7 +287,8 @@ fn recording_redacts_by_the_declaration_overlays_rows_and_platform_operations() 
         // Guard: `redact_values` walks a table's rows by their entity.
         let input = json!({"values": {"qty": 1, "tips_code": "9", "lines": [{"item": "tea", "code": "77"}]}});
         let kept = redact_input(s, "till.tab.create", &input).unwrap();
-        assert_eq!(kept["values"]["lines"][0]["code"], json!(REDACTED), "a secret field in a table's row kept: {kept}");
+        // A line cannot declare a secret (secrets are top-level fields): a name its row does not declare is redacted whole.
+        assert_eq!(kept["values"]["lines"][0]["code"], json!(REDACTED), "an undeclared name in a table's row kept: {kept}");
         assert_eq!(kept["values"]["lines"][0]["item"], json!("tea"));
         assert_eq!(kept["values"]["tips_code"], json!(REDACTED), "an overlay's secret field kept: {kept}");
         assert_eq!(kept["values"]["qty"], json!(1));
