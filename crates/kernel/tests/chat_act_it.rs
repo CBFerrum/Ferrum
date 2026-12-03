@@ -237,7 +237,8 @@ async fn scenario() {
     let mut hooks = HookRegistry::default();
     hooks.add_callback("chatpkg", "phone", phone.clone());
     hooks.register("Task", counter.clone());
-    let settings = KernelSettings { connection_hosts: vec!["127.0.0.1".into()], ..Default::default() };
+    // A sign-in returns to the server's public address.
+    let settings = KernelSettings { connection_hosts: vec!["127.0.0.1".into()], public_url: Some("https://ferrum.example.test".into()), ..Default::default() };
     let k = Kernel::boot(db, catalog, hooks, settings.clone(), None).await.expect("boot");
     // Answers from chat are built and off (S14-2b turns them on): this kernel, and only it, has them on.
     k.allow_chat_answers();
