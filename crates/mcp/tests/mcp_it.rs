@@ -202,8 +202,8 @@ async fn scenario() {
     assert!(res["result"]["resources"].as_array().unwrap().iter().any(|r| r["uri"] == "ferrum://entity/SalesInvoice"));
     let read = a.rpc("resources/read", json!({"uri": format!("ferrum://record/SalesInvoice/{invoice_id}")})).await;
     assert!(read["result"]["contents"][0]["text"].as_str().unwrap().contains("Initech"));
-    let prompt = a.rpc("prompts/get", json!({"name": "record-sale", "arguments": {"customer": "Initech", "items": "2 staplers"}})).await;
-    assert!(prompt["result"]["messages"][0]["content"]["text"].as_str().unwrap().contains("Initech"));
+    let prompt = a.rpc("prompts/get", json!({"name": "explain-record", "arguments": {"entity": "SalesInvoice", "id": invoice_id.to_string()}})).await;
+    assert!(prompt["result"]["messages"][0]["content"]["text"].as_str().unwrap().contains(&invoice_id.to_string()));
 
     // ───────────── OAuth for hosted agents ─────────────
     let refused = k.oauth_register(Some("Evil".into()), vec!["http://evil.example/cb".into()]).await;

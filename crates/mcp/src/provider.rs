@@ -12,6 +12,22 @@ pub trait ToolProvider: Send + Sync {
     fn tools(&self, ctx: &Ctx) -> Vec<Value>;
     /// Runs `name` if it is one of this provider's tools (`None` otherwise).
     async fn call(&self, k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Option<Result<Value, Error>>;
+    /// This caller's resources (`resources/list` entries) from this provider.
+    async fn resources(&self, _k: &Kernel, _ctx: &Ctx) -> Vec<Value> {
+        vec![]
+    }
+    /// Reads `uri` if it is one of this provider's resources (`None` otherwise): a `resources/read` result.
+    async fn read(&self, _k: &Kernel, _ctx: &Ctx, _uri: &str) -> Option<Result<Value, Error>> {
+        None
+    }
+    /// This caller's prompts (`prompts/list` entries) from this provider.
+    async fn prompts(&self, _k: &Kernel, _ctx: &Ctx) -> Vec<Value> {
+        vec![]
+    }
+    /// Prompt `name` with `args` if it is one of this provider's (`None` otherwise): a `prompts/get` result.
+    async fn prompt(&self, _k: &Kernel, _ctx: &Ctx, _name: &str, _args: &Value) -> Option<Result<Value, Error>> {
+        None
+    }
 }
 
 /// A tool definition with its JSON Schema input and behaviour hints (for [`ToolProvider`]s).

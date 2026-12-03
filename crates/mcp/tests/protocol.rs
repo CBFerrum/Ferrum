@@ -293,3 +293,45 @@ fn list_results_carry_ttl_and_cache_scope() {
         assert_eq!(tool_names(&modern("tools/list", json!({}), None).await), tool_names(&modern("tools/list", json!({}), None).await));
     });
 }
+
+fn prompt_text(r: &Reply) -> String {
+    body(r)["result"]["messages"][0]["content"]["text"].as_str().unwrap_or_default().to_string()
+}
+
+#[test]
+fn erp_prompts_are_gone_and_explain_record_stays() {
+    run(async {
+        // ERP's own prompts are its `shell.assistant` suggestions now (A5.10); the platform keeps one generic prompt.
+        let r = legacy("2025-11-25", "prompts/list", json!({})).await;
+        let names: Vec<String> = body(&r)["result"]["prompts"].as_array().expect("prompts").iter().map(|p| p["name"].as_str().unwrap().to_string()).collect();
+        assert!(names.iter().any(|n| n == "explain-record"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "record-sale" || n == "month-end-review"), "{names:?}");
+        let r = legacy("2025-11-25", "prompts/get", json!({"name": "record-sale", "arguments": {"customer": "Initech", "items": "2 staplers"}})).await;
+        assert_eq!(code(&r), Some(-32602), "an unknown prompt: {:?}", r.body);
+        let r = legacy("2025-11-25", "prompts/get", json!({"name": "explain-record", "arguments": {"entity": "Company"}})).await;
+        assert_eq!(code(&r), Some(-32602), "a required argument is asked: {:?}", r.body);
+    });
+}
+
+#[test]
+fn optional_prompt_args_are_not_filled_with_company() {
+    run(async {
+        let r = legacy("2025-11-25", "prompts/get", json!({"name": "explain-record", "arguments": {"entity": "Company", "id": "c-1"}})).await;
+        let text = prompt_text(&r);
+        assert!(text.contains("Explain Company c-1"), "{text}");
+        // Every prompt, its optional arguments left out: nothing is guessed in their place.
+        let r = legacy("2025-11-25", "prompts/list", json!({})).await;
+        for p in body(&r)["result"]["prompts"].as_array().expect("prompts") {
+            let given: serde_json::Map<String, Value> = p["arguments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|a| a["required"] == json!(true))
+                .map(|a| (a["name"].as_str().unwrap().to_string(), json!("given")))
+                .collect();
+            let got = legacy("2025-11-25", "prompts/get", json!({"name": p["name"], "arguments": given})).await;
+            let text = prompt_text(&got);
+            assert!(!text.is_empty() && !text.contains("company"), "{}: {text}", p["name"]);
+        }
+    });
+}

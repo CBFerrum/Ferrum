@@ -36,6 +36,87 @@ impl ToolProvider for AppTools {
         let _ = k;
         self.call_app(ctx, name, args).await
     }
+
+    async fn resources(&self, _: &Kernel, ctx: &Ctx) -> Vec<Value> {
+        self.guides(ctx)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|g| {
+                json!({"uri": format!("{GUIDE}{}", g.app), "name": format!("{} guide", g.title), "mimeType": "text/markdown",
+                       "description": format!("How to work in {}", g.title)})
+            })
+            .collect()
+    }
+
+    async fn read(&self, _: &Kernel, ctx: &Ctx, uri: &str) -> Option<Result<Value>> {
+        let app = uri.strip_prefix(GUIDE)?;
+        Some(self.guide(ctx, app).await.map(|g| {
+            let mut text = format!("# {}\n\n{}", g.title, g.instructions);
+            if !g.questions.is_empty() {
+                text.push_str("\n\n## Questions people ask\n");
+                text.push_str(&g.questions.iter().map(|q| format!("- {q}")).collect::<Vec<_>>().join("\n"));
+            }
+            json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]})
+        }))
+    }
+
+    async fn prompts(&self, _: &Kernel, ctx: &Ctx) -> Vec<Value> {
+        self.guides(ctx)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|g| json!({"name": format!("{}-guide", g.app), "description": format!("Work in {} as its guide says", g.title), "arguments": []}))
+            .collect()
+    }
+
+    async fn prompt(&self, _: &Kernel, ctx: &Ctx, name: &str, _: &Value) -> Option<Result<Value>> {
+        let app = name.strip_suffix("-guide")?;
+        // Not an app's guide here: the platform's own prompts answer (or say it is unknown).
+        let g = self.guide(ctx, app).await.ok()?;
+        let text = format!("You are working in {} in Ferrum. {}", g.title, g.instructions);
+        Some(Ok(json!({"description": format!("Work in {}", g.title), "messages": [{"role": "user", "content": {"type": "text", "text": text}}]})))
+    }
+}
+
+/// Where an app's guide is read.
+const GUIDE: &str = "ferrum://guide/";
+
+/// An enabled app's guide (A5.10): its name, its `shell.assistant` instructions and suggested questions.
+struct Guide {
+    app: String,
+    title: String,
+    instructions: String,
+    questions: Vec<String>,
+}
+
+impl AppTools {
+    /// The guides of the apps enabled in `ctx`'s workspace whose packages its zone sees.
+    async fn guides(&self, ctx: &Ctx) -> Result<Vec<Guide>> {
+        let text = |i: &Value, key: &str| i.get(key).and_then(Value::as_str).unwrap_or_default().trim().to_string();
+        Ok(self
+            .0
+            .assistant_guides(ctx.tenant)
+            .await?
+            .into_iter()
+            .filter(|(_, _, packages, _)| packages.iter().all(|p| ctx.sees_package(p)))
+            .map(|(app, title, _, items)| Guide {
+                app,
+                title,
+                instructions: items.iter().map(|i| text(i, "instructions")).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n"),
+                questions: items
+                    .iter()
+                    .flat_map(|i| i.get("suggestions").and_then(Value::as_array).cloned().unwrap_or_default())
+                    .filter_map(|q| q.as_str().map(str::to_string))
+                    .collect(),
+            })
+            .collect())
+    }
+
+    /// App `app`'s guide, as [`AppTools::guides`] gives it to `ctx`: not found when it has none here.
+    async fn guide(&self, ctx: &Ctx, app: &str) -> Result<Guide> {
+        self.guides(ctx).await?.into_iter().find(|g| g.app == app).ok_or_else(|| Error::NotFound(format!("guide {app}")))
+    }
 }
 
 fn app_tools(ctx: &Ctx) -> Vec<Value> {

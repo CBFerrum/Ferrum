@@ -217,16 +217,18 @@ async fn dispatch(k: &Kernel, ctx: &Ctx, msg: Value, providers: &[&dyn ToolProvi
         }
         "tools/list" => Ok(json!({"tools": tools::tools(ctx).into_iter().chain(providers.iter().flat_map(|p| p.tools(ctx))).collect::<Vec<_>>()})),
         "tools/call" => tools::call_tool(k, ctx, &params, providers).await,
-        "resources/list" => Ok(resources::resources(ctx)),
+        "resources/list" => Ok(resources::resources(k, ctx, providers).await),
         "resources/templates/list" => Ok(json!({"resourceTemplates": [
             {"uriTemplate": "ferrum://entity/{name}", "name": "Entity schema", "mimeType": "application/json",
              "description": "Fields, JSON Schema, child tables, actions and workflow of an entity"},
             {"uriTemplate": "ferrum://record/{entity}/{id}", "name": "Record", "mimeType": "application/json",
              "description": "One record with link titles"},
+            {"uriTemplate": "ferrum://guide/{app}", "name": "App guide", "mimeType": "text/markdown",
+             "description": "How to work in an enabled app: what it is for and the questions people ask"},
         ]})),
-        "resources/read" => resources::read_resource(k, ctx, &params).await,
-        "prompts/list" => Ok(resources::prompts()),
-        "prompts/get" => resources::get_prompt(&params),
+        "resources/read" => resources::read_resource(k, ctx, &params, providers).await,
+        "prompts/list" => Ok(resources::prompts(k, ctx, providers).await),
+        "prompts/get" => resources::get_prompt(k, ctx, &params, providers).await,
         // No logging and no completions are declared, so `logging/setLevel` and `completion/complete` are not served.
         other => Err(Fail::Rpc(-32601, format!("method not found: {other}"))),
     };
