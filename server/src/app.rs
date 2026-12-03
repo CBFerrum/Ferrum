@@ -675,6 +675,9 @@ impl Hooks for App {
             .add_route(controllers::shell::routes())
             .add_route(controllers::operator::routes())
             .add_route(controllers::secrets::routes())
+            .add_route(controllers::webhooks::routes())
+            .add_route(controllers::capabilities::routes())
+            .add_route(controllers::callbacks::routes())
     }
 
     async fn connect_workers(_ctx: &AppContext, _queue: &Queue) -> Result<()> {

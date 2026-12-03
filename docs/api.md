@@ -1361,6 +1361,52 @@ and the apps' `shell.search` providers together; a provider answers `GET {endpoi
 `{results: [{title, subtitle?, url, icon?, updated_at?}]}`, each `url` a page of this site the caller
 may open.
 
+## Webhooks a person owns — `/api/webhooks` (S14-1)
+
+What Zapier, Make and n8n subscribe through with a member's key or token ("REST hooks"); the Developers app's Webhooks
+page uses the same routes. Not for an agent's credential, an app's screen, a portal person or a guest.
+
+| Route | In → out | Rules |
+|---|---|---|
+| `GET /api/webhooks/topics` | → `{topics: [{topic, entity, label, subscribable}]}` | each entity the caller reads: `{Entity}.created`, `.updated`, `.deleted`, `.opened` (and `.submitted`, `.cancelled`, `.transitioned` where they apply) and `{Entity}.*`, subscribable; the events packages declare, listed with `subscribable: false` |
+| `POST /api/webhooks` | `{name, url, topics[1..20]}` → `201 {id, secret}` | `https` (plain `http` only where the operator allows private addresses); only subscribable topics (never `*`, `audit.*` or a package's event); 25 active a person, 200 a workspace; the secret is kept in the vault and shown this once |
+| `GET /api/webhooks?all=1` | → `{webhooks: [{id, name, url, topics, is_active, owner, app, created_at, pending, dead}]}` | the caller's own; `all` (administrators) every webhook of the workspace |
+| `DELETE /api/webhooks/{id}` | → `204` | its owner's, or an administrator's; its deliveries and secret go with it |
+| `GET /api/webhooks/{id}/deliveries?status=&limit=` | → `{deliveries: [{id, topic, status, attempts, response_code, last_error, created_at, updated_at}]}` | `status` one of `pending`, `delivered`, `dead`, `skipped`; `limit` at most 200; never a payload |
+| `POST /api/webhooks/{id}/deliveries/{delivery}/replay` | → `204` | a delivered, dead or skipped one, from the first attempt, under the same `X-Ferrum-Delivery`; `409` when its record was erased since or the webhook is off |
+| `GET /api/webhooks/sample?topic=&limit=` | → `{samples: [delivery body]}` | up to 3 of the newest records of the topic's entity the caller reads, each shaped as a delivery; `[]` when none |
+
+**A delivery** is `{entity, id, event, actor, request_id, at, doc}` with the headers every webhook has (`X-Ferrum-Event`,
+`X-Ferrum-Delivery`, `X-Ferrum-Signature`). `doc` is the record **read as the owner when the delivery is sent**, with
+their row scope and field groups; a `deleted` event carries none, and `was` is never sent. The delivery's row keeps
+which record and what happened, never the record. An owner who may not read the record then: the delivery is
+`skipped`, nothing is sent. A deletion is queued only for an owner who could read the record as it was deleted (decided
+in the deleter's transaction) and goes only if they may still read its entity. An owner who can no longer sign in:
+`dead`. A receiver answering `410` turns the webhook off
+and every delivery waiting for it gives up. `/api/openapi.json` describes each topic under `webhooks`.
+
+## Capabilities — `/api/capabilities` (S14-1)
+
+The gate's catalog over REST in every workspace, Studio or not (docs/logic/capabilities.md), as MCP's
+`list_capabilities`, `describe_capability` and `invoke_capability`. An agent's credential reaches these too.
+
+* `GET /api/capabilities?q=&app=&entity=&effect=&limit=&cursor=` → `{capabilities, next_cursor}`: what the caller may
+  use, sorted by id, at most 100 a page.
+* `GET /api/capabilities/{id}` → the capability with its `input` and `output` JSON Schemas.
+* `POST /api/capabilities/{id}/invoke` `{input, version?}`, with `Idempotency-Key` (required when it changes
+  something) → its receipt; the same key and input again answers `repeated: true`; the gate's refusals otherwise.
+
+## Installation-wide callbacks — `POST /api/callbacks/{package}/{name}` (S14-3)
+
+For a service that calls one address whichever workspace it is about (a phone provider's events, a media server's
+webhooks). No session. An app registers what answers it with `HookRegistry::add_callback(package, name,
+Arc<dyn Callback>)` (`crates/kernel/src/hooks.rs`); the `Callback` verifies the call itself (a signature, a token from the
+vault) and acts only in a workspace the call names that has its package (`Kernel::has_package`). Limited per network as
+the connections' inbound address is; a body past the callback's `max_body` (64 KB unless it says, at most 1 MB) is
+`413` before it is read; anything else refused, an unknown package or name and every error of the handler alike, is
+`401 this call was not accepted`, counted (`hooks::callbacks_refused`), its reason logged by kind only. Accepted:
+`{accepted: true}`. Served on every host, the hooks host (`FERRUM_HOOKS_HOST`) among them.
+
 ## Connections
 
 (An older framework, connectors written as code or as plugins, has its own routes under `/api/admin/connectors` and
@@ -1498,6 +1544,47 @@ delivery id named, the same body is taken again once that many seconds have pass
 `sha256(body):{now / repeats_after_secs}`). Operations' templates read `connection.inbound_url`: the inbound address
 (the public address + `/api/connections/inbound/{id}`), with `?{param}={secret}` for a `query` connection, masked as
 every secret value is in the call log and captures.
+
+**Answers from chat** (S14-2, [BD-95](builder/decisions.md#bd-95-answers-from-chat-action-tokens)) are **built and
+off**: saving a connection that takes answers, making a token and taking an answer are each refused ("answers from chat
+are not available in this build") unless the kernel turns them on, which only the test kit does. Why: the automation's
+author still picks the operation and destination of the call that carries a token, so the token can go where an
+administrator who knows the signing secret reads it, and editing `operations` resets nothing. S14-2b (a declared send,
+`act.send`, its destination the platform's; `operations` in the reset list; an identity-only sign-in for members' links)
+turns them on. What follows is what is built. A signature may
+say what is signed, `base` (a template of `{timestamp}` and `{body}`, the body exactly once; Slack's
+`"v0:{timestamp}:{body}"`; default `{timestamp}.{body}` with a timestamp, `{body}` without). `inbound.json_in` names a
+form field whose value is the JSON payload (Slack's `payload`), read once the call is verified; one that is not JSON is
+refused as an unsigned call is. `inbound.act` (in place of `map` and `handler`) runs one operation as the person who
+answered: `{token_at, who_at, accounts, params?}`, pointers to the **action token** the answer carries and to the
+provider's id of who answered, the name of a connection each person signs in to with their own account (`auth.owner:
+person`, whose sign-ins say whose an account is), and `{input: pointer}` for what the answer gives. The job that
+processes the call takes the token's one use first; maps who answered through their own sign-in; refuses anyone but
+the token's person; then runs the token's capability as them, with their rights then, through the gate under the key
+`chat:{token}`. Any refusal (used, expired, unknown, another account, another connection, not connected, no right) marks
+the call `failed` with why and gives the use back. The token is never kept: the call is stored with its SHA-256 in its place.
+
+**Action tokens** (`crates/kernel/src/action_token.rs`): `fat_` and 43 characters, made only by the platform as it sends
+a message to one person: an automation's `call` to a connection that takes answers (`inbound.act`) with `"token":
+{"capability": ID, "input": {name: CEL}, "params"?: [names], "for": CEL, "days"?: 1-30}`. The person (`for`: an id or
+address of the workspace) must have linked their own account to that same connection themselves (a connection that
+takes answers has `auth: {type: oauth, owner: workspace}`, connected by an administrator, and `act.accounts` naming itself;
+another connection is refused when it is saved, when a token is made and when an answer comes; a member's link keeps
+their account's id and never a token of theirs); the message goes with the workspace's own sign-in, addressed to that
+account; the token is bound to that connection and that account, and the call is given `token` and `account` (where to send it) as inputs. No other way
+makes one: not on request, not for someone else. A queued call's job keeps only what to ask for and makes the token as
+the call goes. The capability is one of the workspace's that changes something; `input.id` names the one record;
+`params` are the inputs the answer may give (`values.x` in an update's input, `params.x` in an action's), none fixed and
+none an id. Used once, at most 30 days (7 unless said); kept as a digest, deleted once expired; masked by its shape in
+connections' logs, captures and what a call gives back; a call sent again (a queued call's retry) makes a new token and
+the one before it is dead, so one call has one live token. An answer is taken only on the connection the token went out
+on, signed with a timestamp, from the account it was sent to, which must still be that one person's own sign-in to that
+connection, made by them; it runs in
+the workspace's own transaction as that person, its audit line's request id `chat:{connection}:{delivery}` and its
+events' `origin` `chat:{connection}`. Changing such a connection's hosts or address, how answers are verified, its secrets
+or its provider uses up every live token and removes every member's link in the same transaction: members link again.
+What remains trusted: an administrator who changes the connection and then gets a member to link their account again can
+answer as that member; the change is on the administration trail and every answer names the connection on its audit line.
 
 **Pulling**: `"pulls": [{"name": "orders", "operation": "list_orders", "every_minutes": 15, "items_at": "/data",
 "cursor": "token", "next_at": "/next", "cursor_input": "cursor", "max_pages": 5, "map": {…}}]` (`cursor: "time"` gives
