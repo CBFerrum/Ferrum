@@ -254,7 +254,8 @@ fn collection_actions_take_no_docstatus_condition_or_effects_and_their_rules_no_
     );
     refused(
         "      collection: true\n      permission: create\n      params: [{name: currency",
-        "      collection: true\n      permission: write\n      params: [{name: currency",
+        // N5a admits `write` (a changing collection action needs the entity-wide right): `delete` stays refused.
+        "      collection: true\n      permission: delete\n      params: [{name: currency",
         "permission",
     );
     refused_role("{entity: Cart, actions: [start, peek]}", "{entity: Cart, actions: [start], where: {currency: EUR}}", "start");
@@ -391,14 +392,14 @@ fn audience_on_an_operation_a3_classes_decides_is_refused() {
     };
     let block = (
         "  kind: document\n  fields:\n    - {name: currency, label: Currency, type: data}\n",
-        "  kind: document\n  agent: {money: false, decides: [currency], sends: false}\n  fields:\n    - {name: currency, label: Currency, type: data}\n    - {name: workflow_state, label: State, type: data}\n",
+        "  kind: document\n  agent: {money: false, decides: [currency], sends: false}\n  fields:\n    - {name: currency, label: Currency, type: data}\n    - {name: status, label: Status, type: data}\n",
     );
     let adds = "      params: [{name: qty, label: Qty, type: int}]\n";
     // Its effects set a field the entity's block says decides (the contract says it decides nothing).
     let sets = |field: &str| format!("{adds}      effects: [{{type: set_fields, values: {{{field}: \"'EUR'\"}}}}]\n");
     let e = with(&[block, (adds, &sets("currency"))], "").map(|_| ()).unwrap_err();
     assert!(e.contains("decides") && e.contains("add_item"), "{e}");
-    with(&[block, (adds, &sets("workflow_state"))], "").expect("an effect setting a field that decides nothing faces customers");
+    with(&[block, (adds, &sets("status"))], "").expect("an effect setting a field that decides nothing faces customers");
     // Its effects take a transition that names roles.
     let flow = |roles: &str| {
         format!(

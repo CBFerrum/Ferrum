@@ -387,6 +387,8 @@ fn an_approved_action_a_customer_self_asked_completes_as_the_customer_self() {
         let k = w.k.clone();
         let (tenant, member) = (w.admin.tenant, w.admin.user);
         let incident = w.named("Incident", "Ask first", member).await;
+        // The policy's approver exists before anything is asked (an approval no one can decide is refused).
+        let boss_id = w.k.create_user(&w.admin, "boss@shop.test", "Boss", None, &[], true).await.unwrap();
         let asked = ferrum_kernel::api::request_scope(None, async move {
             let me = k.request_ctx_held(tenant, member, None, "it".into(), &entry(Credential::Cookie), Held::SiteScreen).await.unwrap();
             k.run_action(&me, "Incident", incident, "ack", json!({})).await.unwrap()
@@ -395,7 +397,6 @@ fn an_approved_action_a_customer_self_asked_completes_as_the_customer_self() {
         assert!(asked.get("_approval").is_some(), "it waits for staff: {asked}");
         ACKED_OUTSIDE.lock().unwrap().clear();
         // Another member decides, at a screen (a requester never decides their own).
-        let boss_id = w.k.create_user(&w.admin, "boss@shop.test", "Boss", None, &[], true).await.unwrap();
         let boss = w.k.load_ctx(tenant, boss_id, None, "it".into()).await.unwrap();
         w.k.decide_approval(&Ctx { made: ferrum_kernel::ctx::Made::Screen, ..boss }, "Incident", incident, true, None).await.unwrap();
         // Guard: complete_document's customer branch (approvals.rs).

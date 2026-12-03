@@ -295,7 +295,7 @@ async fn scenario() {
             "Change",
             json!({"op": "add_action", "action": {"name": "x_note", "label": "Note", "roles": ["Changer"],
             "params": [{"name": "why", "label": "Why", "required": true}],
-            "effects": [{"type": "set_fields", "values": {"state": "params.why"}}]}}),
+            "effects": [{"type": "set_fields", "values": {"title": "params.why"}}]}}),
         ),
         op(
             "Change",
@@ -327,5 +327,6 @@ async fn scenario() {
     assert_eq!(asked["_approval"]["params"], json!({"why": "Audit"}), "{asked}");
     assert_eq!(parked(c9).await, 1);
     decide(b1.clone(), c9, true).await.unwrap();
-    assert_eq!(k.get(&admin, "Change", c9, false).await.unwrap()["state"], json!("Audit"), "ran with the parameters asked");
+    // The title (the app's approval hook writes `state` after the action, in the deciding transaction).
+    assert_eq!(k.get(&admin, "Change", c9, false).await.unwrap()["title"], json!("Audit"), "ran with the parameters asked");
 }

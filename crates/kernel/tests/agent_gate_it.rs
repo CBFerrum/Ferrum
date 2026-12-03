@@ -1153,7 +1153,14 @@ fn maintenance_skips_held_and_moving_workspaces() {
             .await
             .unwrap();
         tx.commit().await.unwrap();
-        free.k().maintenance().await.expect("maintenance");
+        // The suite's tests share one database: another's maintenance may hold the round's lock (then this one skips).
+        for _ in 0..50 {
+            free.k().maintenance().await.expect("maintenance");
+            if free.status(reqs[0]).await != "pending" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
         assert_eq!((free.status(reqs[0]).await, held.status(reqs[1]).await), ("expired".to_string(), "pending".to_string()));
         let mut tx = held.k().db.system_tx().await.unwrap();
         sqlx::query("delete from workspace_move where workspace = $1").bind(held.ws.tenant).execute(&mut *tx).await.unwrap();
@@ -1422,11 +1429,13 @@ fn an_approved_reactions_money_moves_and_is_counted() {
         assert_eq!(g.status(req).await, "pending");
         let revision = g.k().agent(&g.admin, g.agent).await.unwrap()["revision"].clone();
         g.k().update_agent(&g.admin, g.agent, &json!({"revision": revision, "limits": eur("1000", "1000")})).await.expect("a ceiling");
-        // The agent changed: its next request is approved.
+        // The agent changed: its next request is approved. Asked in a request of now (the owner's context above predates
+        // the workspace's time zone, so its day would not be the approver's).
+        let owner_now = at_screen(g.k(), &g.owner).await;
         let req = pending(
             &agent_call(
                 g.k(),
-                &g.k().agent_ctx(&g.owner, g.agent).await.unwrap(),
+                &g.k().agent_ctx(&owner_now, g.agent).await.unwrap(),
                 "gatetest.gate_note.create",
                 json!({"values": {"body": invoice.to_string()}}),
                 "approved-react2",

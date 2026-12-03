@@ -110,6 +110,8 @@ fn two_concurrent_batches_one_key_run_once() {
 fn batch_with_a_step_waiting_for_approval_is_refused() {
     run(async {
         let (kit, ws, admin) = workspace("batch-approval").await;
+        // Someone who may decide it, so the policy itself stands (an approval no one can decide is refused when asked).
+        ws.user("boss@batch-approval.test", &["Boss"]).await;
         let id = uid(&kit.k.invoke(&admin, ferrum_kernel::capability::Invocation::new(note("x").0, note("x").1).key("approval-0000")).await.unwrap().result);
         let stamp = ("batchtest.batch_note.stamp".to_string(), json!({"id": id, "params": {}}));
         refused(kit.k.invoke_batch(&admin, "approval-0001", &[note("first"), stamp], false).await, "conflict", "waits for an approval");

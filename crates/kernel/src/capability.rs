@@ -169,6 +169,14 @@ fn allowed_as(ctx: &Ctx, cap: &Capability, granted: bool) -> bool {
         (Operation::Action(name), Some(entity)) => ctx.perms.action_grants(entity, name).is_some(),
         _ => false,
     };
+    // Narrowed (a records key, an app's screen, an agent): a role-gated transition needs leave to change the record, as
+    // `ctx::transition_gate` asks when it runs (A2-A3 decision 12), so it is refused here, before anyone is asked.
+    if let (Operation::Transition(_), Some(entity)) = (&cap.operation, cap.entity.as_deref())
+        && ctx.perms.narrowed
+        && ctx.perms.access(entity, Action::Write) == Access::None
+    {
+        return false;
+    }
     cap.permissions.iter().all(|p| match p.split_once(':') {
         // A transition's role is a record's role (BD-89, second read): one every portal person holds counts there only.
         Some(("role", role)) if matches!(cap.operation, Operation::Transition(_)) => ctx.has_record_role(role),

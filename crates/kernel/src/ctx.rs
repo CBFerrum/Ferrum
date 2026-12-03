@@ -575,7 +575,13 @@ impl PermSet {
                 } else {
                     Access::None
                 };
-                let user = self.access(name, action);
+                // "*" is no entity a limit sees: the person's wildcard as it stands (the limit, kept on `out`, still
+                // holds each entity asked of it).
+                let user = match name {
+                    "*" if self.admin => Access::All,
+                    "*" => self.entities.get("*").map(|e| e.get(action)).unwrap_or_default(),
+                    _ => self.access(name, action),
+                };
                 let level = user.min(plugin);
                 // Partial access keeps every limit: the user's grants, each narrowed to their own
                 // records when the app is limited to those.

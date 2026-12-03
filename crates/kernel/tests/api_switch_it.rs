@@ -89,6 +89,14 @@ impl World {
             .execute(&db.pool)
             .await
             .expect("reset");
+        // The vault, open as a server opens it (a webhook's signing secret is kept there), as webhooks_it opens it.
+        let opener = ferrum_kernel::vault::Opener {
+            database_url: url.clone(),
+            file: "/nonexistent/root.key".into(),
+            kdf: ferrum_kernel::vault::Kdf { m_kib: 64, t: 1, p: 1 },
+            ..Default::default()
+        };
+        ferrum_kernel::vault::open(&db, opener, false).await.expect("the vault");
         // Webhooks to this machine (the off app's delivery test), as webhooks_it allows them.
         let settings = KernelSettings { webhooks_allow_private: true, ..Default::default() };
         let k = Kernel::boot(db, catalog(), hooks(), settings, None).await.expect("boot");
