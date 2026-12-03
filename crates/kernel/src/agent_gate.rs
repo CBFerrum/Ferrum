@@ -445,7 +445,7 @@ async fn approvers(tx: &mut Tx, tenant: Uuid, owner: Uuid, role: Option<&str>) -
         Some(role) => {
             sqlx::query_scalar(
                 "select r.user_id from user_role r join app_user u on u.tenant_id = r.tenant_id and u.id = r.user_id \
-             where r.tenant_id = $1 and r.role = $2 and r.user_id <> $3 and u.is_active order by r.user_id",
+             where r.tenant_id = $1 and r.role = $2 and r.user_id <> $3 and u.is_active and u.kind = 'member' order by r.user_id",
             )
             .bind(tenant)
             .bind(role)

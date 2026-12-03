@@ -511,8 +511,8 @@ fn a_deciding_request_runs_as_its_approver_at_the_screen() {
         let out = g.approve(req).await;
         assert_eq!(out["status"], json!("done"), "{out}");
         assert!(AT_SCREEN.load(Ordering::SeqCst), "the app's at-screen guard passed: the approver decided, not the agent");
-        let asked: Option<Uuid> = g.scalar("select asked_by from logic_effect where tenant_id = $1 and effect_key like '~agent:%decides-0001'").await;
-        assert_eq!(asked, Some(g.agent), "the receipt names the agent that asked");
+        // The request (not a receipt column: none holds who asked) names the agent that asked and that its approver ran it.
+        assert_eq!((out["agent"]["id"].clone(), out["runs_as"].clone()), (json!(g.agent), json!("approver")), "{out}");
     });
 }
 

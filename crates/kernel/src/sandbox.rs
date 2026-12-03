@@ -72,8 +72,11 @@ const NOT_COPIED: &[&str] = &[
     // A companion's client and the sign-ins through it (crate::oidc): a sandbox signs nobody in to a program outside.
     "oauth_companion",
     "oidc_sign_in",
-    // An agent's days are the live workspace's history (A2-A3 F10).
+    // An agent's days are the live workspace's history (A2-A3 F10); its requests and spend too, with what they hold of
+    // people (review L8).
     "agent_day",
+    "agent_request",
+    "agent_spend",
 ];
 
 /// Tables whose rows the outside world calls by their id alone (a provider's callback, a channel's inbound messages,
