@@ -97,6 +97,9 @@ pub struct PublishableKey {
     pub log_until: Option<chrono::DateTime<chrono::Utc>>,
     /// The workspace is restricted or closed: it answers no change (503).
     pub read_only: bool,
+    /// The workspace's schema version when the key was read: any change of a key bumps it, so a replica's copy read at an
+    /// older version is read again (review L2).
+    pub meta_version: i64,
 }
 
 /// A handle the request holds.
@@ -888,7 +891,7 @@ const PK_JSON: &str = "jsonb_build_object('id', k.id, 'name', k.name, 'value', k
 
 /// How the door reads a `publishable_key` row.
 const PK_SELECT: &str = "select k.tenant_id, k.id, k.key, k.name, k.origins, k.redirect_uris, k.apps, k.per_minute, k.api_version, k.renderer_hash, \
-     k.renderer_old_hash, k.renderer_old_until, k.trusted_networks, k.log_until, t.account_state in ('restricted', 'closed') as read_only \
+     k.renderer_old_hash, k.renderer_old_until, k.trusted_networks, k.log_until, t.account_state in ('restricted', 'closed') as read_only, t.meta_version \
      from publishable_key k join tenant t on t.id = k.tenant_id";
 
 /// `ctx` for this call with the handle that grants it (A11 2.14.3), from the capability id alone: the action

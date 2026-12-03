@@ -195,6 +195,10 @@ fn a_revoked_publishable_key_is_refused_at_the_next_request() {
             })
             .await;
         assert!(matches!(r, Err(ferrum_kernel::Error::Refused { status: 404, .. })), "{r:?}");
+        // Guard: the replica's copy of the key is kept only at the schema version it was read at (`key_of`, review L2):
+        // every route, not only invoke, refuses it at the next request.
+        let (status, _, _) = w.door(Method::GET, &pk, "/capabilities", &[], None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "a revoked key's catalog from the replica's cache");
         // Guard: `t.status = 'active'` in `publishable_key` (review M9): a suspended workspace's keys are no keys.
         let live = w.storefront().await;
         assert!(w.k.publishable_key(&live).await.unwrap().is_some(), "a live key");

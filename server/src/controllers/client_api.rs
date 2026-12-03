@@ -213,7 +213,13 @@ async fn key_of(st: &AppState, door: &Door, value: &str, net: &str) -> ApiResult
     if let Some((at, kept)) = door.keys.lock().unwrap_or_else(|e| e.into_inner()).get(value).cloned()
         && at.elapsed() < KEY_TTL
     {
-        return kept.ok_or_else(not_found);
+        match kept {
+            None => return Err(not_found()),
+            // Kept only while the workspace's schema version is the one it was read at (review L2): revoking or changing a
+            // key bumps it, so every route sees that at its next request, not only `invoke`.
+            Some(k) if st.kernel.registry.schema(k.tenant_id).await?.version == k.meta_version => return Ok(k),
+            Some(_) => {}
+        }
     }
     if door.unknown.check_local(net, &format!("{net}|unknown")).is_err() {
         door.shed("unknown_keys");
