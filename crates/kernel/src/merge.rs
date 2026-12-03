@@ -219,8 +219,25 @@ impl Kernel {
                 let c = q(&column);
                 format!("update {t} set {c} = $1::uuid where tenant_id = $2 and {c} = $3::uuid and $4 = $4")
             };
-            let moved =
-                sqlx::query(AssertSqlSafe(sql)).bind(&keep_text).bind(ctx.tenant).bind(&dup_text).bind(&column).execute(&mut *tx).await?.rows_affected();
+            // A `history` entity's own rows that moved are each a `derived` event on their trail (S9 R20).
+            let history = schema.entity(&reach.0).filter(|e| e.def.history && e.table == table).cloned();
+            let moved = if let Some(e) = history {
+                let rows: Vec<(Uuid, i32)> = sqlx::query_as(AssertSqlSafe(format!("{sql} returning id, version")))
+                    .bind(&keep_text)
+                    .bind(ctx.tenant)
+                    .bind(&dup_text)
+                    .bind(&column)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                for (row, version) in &rows {
+                    let now = if own && *row == keep { Value::Null } else { json!(keep_text) };
+                    let diff = serde_json::Map::from_iter([(column.clone(), json!([&dup_text, now]))]);
+                    audit::record(&mut tx, ctx, &e.def.name, *row, "derived", Some(*version), Value::Object(diff)).await?;
+                }
+                rows.len() as u64
+            } else {
+                sqlx::query(AssertSqlSafe(sql)).bind(&keep_text).bind(ctx.tenant).bind(&dup_text).bind(&column).execute(&mut *tx).await?.rows_affected()
+            };
             links += moved;
             if decides {
                 reach_moved += moved;

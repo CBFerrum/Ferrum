@@ -4,7 +4,8 @@
 //! `S9Deal`: deals owned by their creator or `assigned_to`, a grouped `margin`, a `territory` a rule reads (a reach
 //! field), and a hook: a title `move:X` sets the territory to X (a hook moving reach); a `region` of `n` makes the
 //! territory `north` on every save (an app's own rule, as CRM's `follow_team`). `S9Person` declares the reporting line
-//! (`user_email`, `reports_to`). Roles: `Lead` (own deals, `below: [read, write, export]`, the margin group), `Rep` (own
+//! (`user_email`, `reports_to`) and links a `deal` (a merge moves it). A backfill adds 100 to the amount of deals in
+//! region `bf`. Roles: `Lead` (own deals, `below: [read, write, export]`, the margin group), `Rep` (own
 //! deals, `below: [read]`), `Plain` (own deals, no `below`), `North` (deals in the north), `Open` (open deals, no
 //! hide), `Hider` (own deals, `amount` hidden), `People` (S9Person), `HR Manager` (S9Person; the workspace's keepers).
 #![allow(dead_code)]
@@ -25,6 +26,8 @@ const PACKAGE: &str = r#"package: s9
 version: 0.1.0
 label: S9
 depends: [core]
+backfills:
+  - {name: s9_amount, entity: S9Deal, needs: "t.region = 'bf'", set: "amount = coalesce(t.amount, 0) + 100, region = 'bf-done'"}
 roles:
   - name: Lead
     permissions:
@@ -99,6 +102,7 @@ const ENTITIES: &str = r#"
     - {name: user_email, type: email}
     - {name: department, type: data}
     - {name: reports_to, type: link, to: S9Person}
+    - {name: deal, type: link, to: S9Deal}
 "#;
 
 /// `S9Deal`'s app code: a title `move:X` moves the territory (reach), a region `n` keeps it `north` (its own rule).

@@ -11,6 +11,11 @@ or `delete from` of an `e_*` table, known by its app, file, what it writes and t
 One the review does not list fails the check until a person reads it and gives it a kind; one the
 review lists that the code no longer has fails it too, until it is taken out. `--write` keeps each
 listed statement's kind, and writes `unclassified` for a new one, which still fails the check.
+
+A `history: true` entity's trail is complete from when its history was turned on (S9 R20), so a direct write to its
+table fails whatever the review says: it leaves no event, and "as of" would show today's value as the past. Such an app
+writes through the kernel (`set_values_tx`, which records the change). Backfills are listed with the entity they
+change; the runner records a `derived` event per row it changes on a history entity.
 """
 
 import json
@@ -69,6 +74,57 @@ def statements(app: str, root: Path) -> list:
     return found
 
 
+def snake(name: str) -> str:
+    """`SalesInvoice` -> `sales_invoice`, as crates/meta/src/lib.rs names tables."""
+    out = []
+    for i, c in enumerate(name):
+        if c.isupper():
+            prev_lower = i > 0 and (name[i - 1].islower() or name[i - 1].isdigit())
+            next_lower = i + 1 < len(name) and name[i + 1].islower()
+            if i > 0 and (prev_lower or (next_lower and name[i - 1].isupper())):
+                out.append("_")
+            out.append(c.lower())
+        else:
+            out.append(c)
+    return "".join(out)
+
+
+ENTITY = re.compile(r"^- (?:\{\s*)?name:\s*([A-Za-z0-9]+)", re.M)
+
+
+def history_tables(root: Path) -> set:
+    """The tables of the entities an app declares with `history: true` (packages/*/entities/*.yaml)."""
+    out = set()
+    for path in sorted(root.glob("packages/*/entities/*.yaml")):
+        text = path.read_text(errors="replace")
+        starts = [(m.start(), m.group(1)) for m in ENTITY.finditer(text)] + [(len(text), None)]
+        for (a, name), (b, _) in zip(starts, starts[1:]):
+            if re.search(r"(^\s+|[{,]\s*)history:\s*true\b", text[a:b], re.M):
+                out.add(f"e_{snake(name)}")
+    return out
+
+
+BACKFILL = re.compile(r"^\s*-\s*\{\s*name:\s*([a-z0-9_]+)\s*,\s*entity:\s*([A-Za-z0-9]+)", re.M)
+
+
+def backfills(app: str, root: Path) -> list:
+    """(app, package, backfill, entity) for each backfill an app's packages declare by entity."""
+    out = []
+    for path in sorted(root.glob("packages/*/package.yaml")):
+        text = path.read_text(errors="replace")
+        if "backfills:" not in text:
+            continue
+        part = text.split("backfills:", 1)[1]
+        for m in BACKFILL.finditer(part):
+            out.append((app, path.parent.name, m.group(1), m.group(2)))
+    return out
+
+
+def history_writes(code: list, tables: set) -> list:
+    """The direct writes of `code` to a history entity's table: each fails the check."""
+    return [c for c in code if c[2].split(" ")[-1] in tables]
+
+
 def reviewed() -> list:
     """(app, file, writes, function, line, kind) as the review lists them."""
     out = []
@@ -120,7 +176,15 @@ def write(code: list, review: list) -> None:
 
 
 def main() -> int:
-    code = [s for app, root in sorted(repositories().items()) for s in statements(app, root)]
+    repos = sorted(repositories().items())
+    code = [s for app, root in repos for s in statements(app, root)]
+    tables = set().union(*(history_tables(root) for _, root in repos)) if repos else set()
+    kept = history_writes(code, tables)
+    for c in kept:
+        print(f"writes a history entity's table directly (S9 R20): {c[0]} {c[1]}:{c[4]} `{c[2]}` in `{c[3]}`: write it through the kernel")
+    for b in (b for app, root in repos for b in backfills(app, root)):
+        if f"e_{snake(b[3])}" in tables:
+            print(f"backfill {b[0]}/{b[1]}/{b[2]} changes {b[3]}, a history entity: the runner records each row it changes")
     review = reviewed()
     if "--write" in sys.argv:
         write(code, review)
@@ -136,7 +200,7 @@ def main() -> int:
         print(f"no kind yet: {r[0]} {r[1]}:{r[4]} `{r[2]}` in `{r[3]}`")
     apps = len({c[0] for c in code})
     print(f"{len(code)} statements in {apps} apps write entity tables directly; {len(review)} reviewed")
-    return 1 if new or gone or unclassified else 0
+    return 1 if new or gone or unclassified or kept else 0
 
 
 if __name__ == "__main__":

@@ -235,6 +235,32 @@ impl Kernel {
         Ok(self.mask(&ctx, ent, then))
     }
 
+    /// [`Kernel::record_derived`] for an engine write of `kept` over `old` (only the keys that changed), at `version`, or
+    /// the record's version when the write made none. `follow_targets` records through this; N4's versioned engine write
+    /// (`set_values_versioned_tx`, merged from its branch) calls it after its `bump_version` with `stored`, `kept` and the
+    /// new version, so its writes are on the trail too.
+    pub(crate) async fn record_derived_kept(
+        &self,
+        ctx: &Ctx,
+        tx: &mut Tx,
+        ent: &EffEntity,
+        id: Uuid,
+        old: &Doc,
+        kept: &Doc,
+        version: Option<i64>,
+    ) -> Result<()> {
+        if !ent.def.history {
+            return Ok(());
+        }
+        let diff: Map<String, Value> =
+            kept.iter().filter(|(k, v)| old.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), json!([old.get(k).cloned().unwrap_or(Value::Null), v]))).collect();
+        if diff.is_empty() {
+            return Ok(());
+        }
+        let version = version.or_else(|| old.get("version").and_then(Value::as_i64)).map(|v| v as i32);
+        crate::audit::record(tx, ctx, &ent.def.name, id, "derived", version, Value::Object(diff)).await
+    }
+
     /// Record `id` of `entity` as it was at `at` (`GET /api/v1/{entity}/{id}?as_of=`, `ferrum.record.as_of`): 422 for an
     /// entity without history, a moment before its history is complete or inside what a restore undid, or a record made
     /// after; 403 for outside people; 404 when the caller cannot see it now, or their rules and line (never a share) did

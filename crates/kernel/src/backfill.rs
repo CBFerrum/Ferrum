@@ -233,29 +233,59 @@ impl JobHandler for BackfillJob {
         let ctx = Ctx::system(job.tenant_id, k.registry.schema(job.tenant_id).await?);
         let b = declared(k, &ctx).into_iter().find(|(p, b)| p == package && b.name == name).map(|d| d.1);
         let b = b.ok_or_else(|| Error::NotFound(format!("backfill {package}/{name} is not declared by an installed package")))?;
-        let table = q(&table_of(&ctx, &b)?);
+        let raw = table_of(&ctx, &b)?;
+        let table = q(&raw);
         let batch = i64::from(b.batch.unwrap_or(BATCH));
+        // A `history` entity's rows are picked first and read before and after the set, so each change it makes is a
+        // `derived` event on the record's trail (S9 R20).
+        let history = ctx.schema.entities.values().find(|e| e.def.history && e.table == raw).cloned();
         // Rows in the order of their ids, from past the last one reached: a row is visited once,
         // whether or not its set left it needing the backfill still.
-        let step = format!(
-            "with picked as (select t.id from {table} t where t.tenant_id = $1 and ({needs}) \
+        let pick = format!(
+            "select t.id from {table} t where t.tenant_id = $1 and ({needs}) \
                and t.id > coalesce((select reached from backfill_run where tenant_id = $1 and package = $2 and name = $3), '00000000-0000-0000-0000-000000000000'::uuid) \
-               order by t.id limit $4 for update), \
+               order by t.id limit $4 for update",
+            needs = b.needs,
+        );
+        let step = format!(
+            "with picked as ({picked}), \
              moved as (update {table} t set {set} from picked where t.tenant_id = $1 and t.id = picked.id returning t.id) \
              update backfill_run r set reached = coalesce((select id from moved order by id desc limit 1), r.reached), changed = r.changed + (select count(*) from moved) \
              where r.tenant_id = $1 and r.package = $2 and r.name = $3 returning (select count(*) from moved)",
-            needs = b.needs,
+            picked = if history.is_some() { "select unnest($5::uuid[]) as id" } else { pick.as_str() },
             set = b.set,
         );
         loop {
             let mut tx = k.db.system_tenant_tx(job.tenant_id).await?;
-            let moved: Option<i64> =
-                sqlx::query_scalar(sqlx::AssertSqlSafe(step.clone())).bind(job.tenant_id).bind(package).bind(name).bind(batch).fetch_optional(&mut *tx).await?;
+            let mut before = Vec::new();
+            let mut ids: Vec<Uuid> = Vec::new();
+            if let Some(ent) = &history {
+                ids =
+                    sqlx::query_scalar(sqlx::AssertSqlSafe(pick.clone())).bind(job.tenant_id).bind(package).bind(name).bind(batch).fetch_all(&mut *tx).await?;
+                for id in &ids {
+                    before.push(k.load_marked(&mut tx, &ctx, ent, *id, false).await?);
+                }
+            }
+            let moved: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(step.clone()))
+                .bind(job.tenant_id)
+                .bind(package)
+                .bind(name)
+                .bind(batch)
+                .bind(&ids)
+                .fetch_optional(&mut *tx)
+                .await?;
             // No run to record the batch in (taken back meanwhile): nothing of it stays.
             let Some(moved) = moved else {
                 tx.rollback().await?;
                 return Err(Error::Conflict("this backfill's run was taken back meanwhile".into()));
             };
+            if let Some(ent) = &history {
+                for (id, old) in ids.iter().zip(&before) {
+                    if let (Some(old), Some(new)) = (old, k.load_marked(&mut tx, &ctx, ent, *id, false).await?) {
+                        k.record_derived(&ctx, &mut tx, ent, *id, old, &new).await?;
+                    }
+                }
+            }
             tx.commit().await?;
             if moved < batch {
                 break;

@@ -254,3 +254,26 @@ fn as_of_hides_a_field_hidden_today_though_the_old_version_s_rule_showed_it() {
         assert_eq!(a["territory"], json!("open"));
     });
 }
+
+#[test]
+fn as_of_follows_backfills_and_merge_moves() {
+    go(|| async {
+        let w = world().await;
+        on(&w).await;
+        let (_, own) = w.person("own@s9.test", &["Plain"]).await;
+        let d = w.deal(&own, "d", json!({"amount": 1, "region": "bf"})).await;
+        let keep = w.deal(&w.admin, "keep", json!({})).await;
+        let dup = w.deal(&w.admin, "dup", json!({})).await;
+        let p = s9w::id_of(&w.k.insert(&w.admin, "S9Person", obj(json!({"full_name": "P", "deal": dup}))).await.unwrap());
+        let t = tick().await;
+        // A backfill changes the deal; a merge moves the person's link from the duplicate to the deal that stays.
+        w.k.maintenance().await.unwrap();
+        w.k.run_jobs_once(4).await.unwrap();
+        w.k.merge_records(&w.admin, "S9Deal", keep, dup, "same deal").await.unwrap();
+        assert_eq!(w.k.view(&own, "S9Deal", d, false).await.unwrap()["amount"], json!(101), "the backfill ran");
+        let a = w.k.get_as_of(&own, "S9Deal", d, t).await.unwrap();
+        assert_eq!(a["amount"], json!(1), "a backfill's change is on the trail: {a:?}");
+        let b = w.k.get_as_of(&w.admin, "S9Person", p, t).await.unwrap();
+        assert_eq!(b["deal"], json!(dup.to_string()), "a merge's link move is on the trail: {b:?}");
+    });
+}

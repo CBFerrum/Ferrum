@@ -1463,8 +1463,9 @@ impl Kernel {
     }
 
     /// A record's service targets after an engine's write that is not a save (BD-45): worked out on the record as it
-    /// now stands, their due and state fields written as the write was, with no new version and no event. Every write
-    /// path keeps targets: a save in the pipeline, a breach, and these.
+    /// now stands, their due and state fields written as the write was, with no new version and no `updated` event (a
+    /// `history` entity's trail gets its `derived` event, S9 R20). Every write path keeps targets: a save in the
+    /// pipeline, a breach, and these.
     async fn follow_targets(&self, ctx: &Ctx, tx: &mut Tx, ent: &EffEntity, id: Uuid) -> Result<()> {
         if ent.def.targets.is_empty() {
             return Ok(());
@@ -1485,7 +1486,8 @@ impl Kernel {
         if kept.is_empty() {
             return Ok(());
         }
-        store::set_values(tx, ent, ctx.tenant, id, &kept).await
+        store::set_values(tx, ent, ctx.tenant, id, &kept).await?;
+        self.record_derived_kept(ctx, tx, ent, id, &old, &kept, None).await
     }
 
     /// Derived-field update on one child row (e.g. delivered/billed quantities on order lines).
