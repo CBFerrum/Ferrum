@@ -1,7 +1,8 @@
 //! The world the S9 suites share (reporting lines, `below`, sharing, history), against a real PostgreSQL
 //! (`FERRUM_TEST_DATABASE_URL`; the database is reset by each test, which take their turn).
 //!
-//! `S9Deal`: deals owned by their creator or `assigned_to`, a grouped `margin`, a `territory` a rule reads (a reach
+//! `S9Case`: a `history` entity with one service target (closed within four hours), for engine writes that follow
+//! targets. `S9Deal`: deals owned by their creator or `assigned_to`, a grouped `margin`, a `territory` a rule reads (a reach
 //! field), and a hook: a title `move:X` sets the territory to X (a hook moving reach); a `region` of `n` makes the
 //! territory `north` on every save (an app's own rule, as CRM's `follow_team`). `S9Person` declares the reporting line
 //! (`user_email`, `reports_to`) and links a `deal` (a merge moves it); `held_deal` holds a deal's id as a package's
@@ -100,6 +101,18 @@ const ENTITIES: &str = r#"
   kind: child
   fields:
     - {name: person, type: email}
+- name: S9Case
+  label: Case
+  kind: master
+  title_field: subject
+  history: true
+  targets:
+    - {name: close, label: Close, within: "'PT4H'", met_when: "doc.status == 'Closed'", due_field: close_by, state_field: close_state}
+  fields:
+    - {name: subject, type: data, required: true}
+    - {name: status, type: data}
+    - {name: close_by, type: datetime}
+    - {name: close_state, type: data}
 - name: S9Person
   label: Person
   label_plural: People

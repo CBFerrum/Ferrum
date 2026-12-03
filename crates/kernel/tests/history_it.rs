@@ -320,3 +320,22 @@ fn as_of_leaves_out_a_published_list_s_counters() {
         assert_eq!(w.k.get_as_of(&own, "S9Deal", d, t).await.unwrap()["amount"], json!(1), "an ordinary field is");
     });
 }
+
+#[test]
+fn as_of_follows_the_targets_an_engine_write_moves() {
+    go(|| async {
+        let w = world().await;
+        on(&w).await;
+        let c = s9w::id_of(&w.k.insert(&w.admin, "S9Case", obj(json!({"subject": "c", "status": "Open"}))).await.unwrap());
+        let open = w.k.get(&w.admin, "S9Case", c, false).await.unwrap()["close_state"].clone();
+        let t = tick().await;
+        // An engine's write closes it; follow_targets then marks the target met, with no new version.
+        let mut tx = w.k.db.system_tenant_tx(w.tenant).await.unwrap();
+        w.k.set_values_tx(&w.admin, &mut tx, "S9Case", c, obj(json!({"status": "Closed"}))).await.unwrap();
+        tx.commit().await.unwrap();
+        let now = w.k.get(&w.admin, "S9Case", c, false).await.unwrap()["close_state"].clone();
+        assert_ne!(now, open, "the target moved: {open} to {now}");
+        let a = w.k.get_as_of(&w.admin, "S9Case", c, t).await.unwrap();
+        assert_eq!(a["close_state"], open, "follow_targets' write is on the trail: {a:?}");
+    });
+}
