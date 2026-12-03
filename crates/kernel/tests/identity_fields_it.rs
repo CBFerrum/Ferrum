@@ -402,3 +402,27 @@ fn an_engines_derived_write_cannot_name_a_person_in_an_identity_field() {
         tx.commit().await.unwrap();
     });
 }
+
+/// Review M7: a wrong code's try counts even when the app's transaction is rolled back: after five, the right code is
+/// no longer taken.
+#[test]
+fn wrong_code_tries_count_whatever_the_apps_transaction_does() {
+    run(async {
+        let w = World::new().await;
+        let ann = w.customer("ann@x.test").await;
+        let cart = id_of(&w.k.insert(&w.admin, "Cart", obj(json!({"title": "A", "email": "ann@x.test"}))).await.unwrap());
+        let code = w.invite("Cart", cart, "shopper", None, "ann@x.test").await;
+        let purpose = identity_purpose("Cart", cart, "shopper", None);
+        let to = Recipient { email: Some("ann@x.test".into()), ..Default::default() };
+        let wrong = if code == "000000" { "111111" } else { "000000" };
+        for _ in 0..5 {
+            let mut tx = w.k.db.tenant_tx(ann.tenant).await.unwrap();
+            assert!(!w.k.verify_code(&mut tx, &ann, &purpose, &to, wrong).await.unwrap());
+            // The app answers the wrong code with an error: its transaction is rolled back.
+            drop(tx);
+        }
+        // Guard: the try is counted in `verify_code`'s own transaction.
+        let mut tx = w.k.db.tenant_tx(ann.tenant).await.unwrap();
+        assert!(!w.k.verify_code(&mut tx, &ann, &purpose, &to, &code).await.unwrap(), "five wrong tries spent the code");
+    });
+}

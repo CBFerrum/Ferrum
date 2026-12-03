@@ -2807,27 +2807,33 @@ impl Kernel {
     pub async fn verify_code(&self, tx: &mut Tx, ctx: &Ctx, purpose: &str, to: &Recipient, code: &str) -> Result<bool> {
         let (cfg, _) = workspace(tx, ctx.tenant).await?;
         let key = code_recipient(to, &cfg)?;
-        let found: Option<(Uuid, String, i32)> = sqlx::query_as(
-            "select id, digest, attempts from message_code where tenant_id = $1 and purpose = $2 and recipient = $3 and used_at is null and expires_at > now() \
-             order by created_at desc limit 1 for update",
+        // The try is counted in a transaction of its own, committed whatever the caller's transaction then does (review
+        // M7): an app that answers a wrong code with an error cannot roll the count back.
+        let mut own = self.db.tenant_tx(ctx.tenant).await?;
+        let found: Option<(Uuid, String)> = sqlx::query_as(
+            "update message_code set attempts = attempts + 1 where id = (select id from message_code where tenant_id = $1 and purpose = $2 \
+               and recipient = $3 and used_at is null and expires_at > now() order by created_at desc limit 1 for update) and attempts < $4 \
+             returning id, digest",
         )
         .bind(ctx.tenant)
         .bind(purpose)
         .bind(&key)
-        .fetch_optional(&mut **tx)
+        .bind(CODE_TRIES)
+        .fetch_optional(&mut *own)
         .await?;
-        let Some((id, digest, attempts)) = found else { return Ok(false) };
-        if attempts >= CODE_TRIES {
+        own.commit().await?;
+        let Some((id, digest)) = found else { return Ok(false) };
+        if !subtle_eq(code_digest(id, code.trim()).as_bytes(), digest.as_bytes()) {
             return Ok(false);
         }
-        let right = subtle_eq(code_digest(id, code.trim()).as_bytes(), digest.as_bytes());
-        sqlx::query("update message_code set attempts = attempts + 1, used_at = case when $3 then now() end where tenant_id = $1 and id = $2")
+        // Used once, in the caller's transaction (with what the code confirms).
+        let used = sqlx::query("update message_code set used_at = now() where tenant_id = $1 and id = $2 and used_at is null")
             .bind(ctx.tenant)
             .bind(id)
-            .bind(right)
             .execute(&mut **tx)
-            .await?;
-        Ok(right)
+            .await?
+            .rows_affected();
+        Ok(used == 1)
     }
 
     /// [`Kernel::verify_code`], answering with the proof that `to`'s address answered (APIQ-2): none for a wrong, used
