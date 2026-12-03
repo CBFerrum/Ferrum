@@ -168,6 +168,11 @@ fn guest(ctx_schema: Arc<ferrum_meta::Schema>, tenant: Uuid, entity: &str, recor
     ctx
 }
 
+/// Whether a link's visitor can give a value of `p`: records are never picked, and lists, rows and JSON never typed.
+fn visitor_cannot_give(p: &ActionParam) -> bool {
+    matches!(p.ptype.as_str(), "link" | "list" | "row" | "json")
+}
+
 /// A visitor's parameters, checked against the action's declared ones: only those, the required ones given, each of
 /// its type; then the issuer's fixed ones over them.
 fn checked_params(declared: &[ActionParam], given: &Map<String, Value>, fixed: &Map<String, Value>) -> Result<Value> {
@@ -200,6 +205,7 @@ fn checked_params(declared: &[ActionParam], given: &Map<String, Value>, fixed: &
             }
             "select" if !p.options.contains(&text) => return Err(Error::field(name, format!("{} is one of {}", p.label, p.options.join(", ")))),
             "link" => return Err(Error::field(name, "a link's visitor does not pick records")),
+            "list" | "row" | "json" => return Err(Error::field(name, "a link's visitor gives single values only")),
             _ => json!(text),
         };
         out.insert(name.clone(), value);
@@ -307,6 +313,12 @@ impl Kernel {
             }
             if let Some(c) = cols.iter().find(|c| !child.field(c).is_some_and(public)) {
                 return Err(Error::field("columns", format!("{table}.{c} is not shown on a public page")));
+            }
+        }
+        // A visitor gives single values only: a required list, row or JSON the issuer does not fix could never be given.
+        for d in spec.actions.iter().filter_map(|a| ent.def.actions.iter().find(|d| &d.name == a)) {
+            if let Some(p) = d.params.iter().find(|p| p.required && matches!(p.ptype.as_str(), "list" | "row" | "json") && !spec.params.contains_key(&p.name)) {
+                return Err(Error::field("params", format!("{} must be fixed by whoever makes the link", p.name)));
             }
         }
         for name in spec.params.keys() {
@@ -482,7 +494,11 @@ impl Kernel {
             .iter()
             .filter_map(|a| ent.def.actions.iter().find(|d| &d.name == a))
             .map(|d| {
-                (d.name.clone(), d.label.clone(), d.params.iter().filter(|p| p.ask && !fixed.contains_key(&p.name) && p.ptype != "link").cloned().collect())
+                (
+                    d.name.clone(),
+                    d.label.clone(),
+                    d.params.iter().filter(|p| p.ask && !fixed.contains_key(&p.name) && !visitor_cannot_give(p)).cloned().collect(),
+                )
             })
             .collect();
         let brand = self.public_brand(tenant, None, None).await?;

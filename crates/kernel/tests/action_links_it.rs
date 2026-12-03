@@ -79,7 +79,8 @@ fn quotation() -> Vec<NewCustomization> {
         "actions": [
             {"name": "accept", "label": "Accept the quotation", "permission": "write", "condition": "doc.status == 'Open'",
              "params": [{"name": "signed_by", "label": "Your full name", "type": "data", "required": true},
-                        {"name": "batch", "label": "Batch", "type": "data", "ask": false}],
+                        {"name": "batch", "label": "Batch", "type": "data", "ask": false},
+                        {"name": "extras", "label": "Extras", "type": "list", "of": "data"}],
              "effects": [{"type": "set_fields", "values": {"status": "'Accepted'", "accepted_by": "params.signed_by"}}]},
             {"name": "rate", "label": "Rate us", "permission": "write",
              "params": [{"name": "rating", "label": "Rating", "type": "int", "required": true}, {"name": "note", "label": "Comment", "type": "text"}],
@@ -95,6 +96,9 @@ fn quotation() -> Vec<NewCustomization> {
              "params": [{"name": "photos", "label": "Photos", "type": "files", "required": true, "max_files": 2, "max_bytes": 1000, "accept": ["image/*"]},
                         {"name": "note", "label": "Note", "type": "data"}],
              "effects": [{"type": "set_fields", "values": {"feedback": "has(params.note) ? params.note : 'photo'"}}]},
+            {"name": "tag", "label": "Tag it", "permission": "write",
+             "params": [{"name": "labels", "label": "Labels", "type": "list", "of": "data", "required": true}],
+             "effects": [{"type": "set_fields", "values": {"feedback": "'tagged'"}}]},
             {"name": "offer", "label": "Offer until it is valid", "permission": "write",
              "effects": [{"type": "link", "actions": ["accept"], "show": ["title", "lines"], "columns": {"lines": ["item", "qty"]}, "until": "doc.valid_until"}]}
         ]
@@ -166,6 +170,14 @@ async fn scenario() {
         assert!(matches!(k.issue_link_now(&admin, "XQuote", q1, &spec(bad.clone())).await, Err(Error::Validation(_))), "{why}: {bad}");
     }
 
+    // link-page-lists: a_required_list_must_be_fixed_when_the_link_is_made.
+    let unfixed = k.issue_link_now(&admin, "XQuote", q1, &spec(json!({"actions": ["tag"]}))).await;
+    assert!(
+        matches!(&unfixed, Err(Error::Validation(f)) if f.iter().any(|x| x.message.contains("labels must be fixed by whoever makes the link"))),
+        "{unfixed:?}"
+    );
+    k.issue_link_now(&admin, "XQuote", q1, &spec(json!({"actions": ["tag"], "params": {"labels": ["vip"]}}))).await.expect("fixed by the issuer");
+
     // ───────────── a quotation accepted by link, with a typed name ─────────────
     let accept =
         k.issue_link_now(&admin, "XQuote", q1, &spec(json!({"actions": ["accept"], "show": ["title", "total"], "recipient": "Ann Buyer"}))).await.unwrap();
@@ -176,6 +188,8 @@ async fn scenario() {
     assert_eq!(labels, ["Title", "Total"], "the allow-list, never the margin");
     assert_eq!(page.actions.len(), 1);
     assert_eq!((page.actions[0].0.as_str(), page.actions[0].2.len()), ("accept", 1), "accept asks for the name");
+    // link-page-lists: a_link_page_leaves_out_lists_rows_and_json (guard: the page filter).
+    assert!(page.actions[0].2.iter().all(|p| p.name != "extras"), "a list is never asked on a visitor's page");
     // A missing name, and an action the link does not name, use nothing.
     assert!(k.use_link("acme", &t, "accept", &Map::new(), None).await.is_err(), "the name is required");
     let other = k.use_link("acme", &t, "rate", &given(json!({"rating": "5"})), None).await;
@@ -186,6 +200,12 @@ async fn scenario() {
     );
     // param-not-asked: a parameter no dialog asks for is neither on the page (above: one) nor taken from a visitor.
     assert!(k.use_link("acme", &t, "accept", &given(json!({"signed_by": "Ann", "batch": "B-7"})), None).await.is_err(), "a value the page does not ask for");
+    // link-page-lists: a_visitor_cannot_give_a_list (guard: the refusal).
+    let list = k.use_link("acme", &t, "accept", &given(json!({"signed_by": "Ann", "extras": "[\"a\"]"})), None).await;
+    assert!(
+        matches!(&list, Err(Error::Validation(f)) if f.iter().any(|x| x.field == "extras" && x.message.contains("single values only"))),
+        "a visitor gives single values only: {list:?}"
+    );
     assert_eq!(get(q1).await["status"], json!("Open"), "nothing changed yet");
     k.use_link("acme", &t, "accept", &given(json!({"signed_by": "Ann Buyer"})), None).await.unwrap().expect("accepted");
     let q = get(q1).await;
