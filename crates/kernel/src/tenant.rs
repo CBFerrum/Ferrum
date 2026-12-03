@@ -99,7 +99,10 @@ impl Kernel {
 
     /// At boot, once the catalog is loaded and the migrations ran (BD-81): a package that gained a dependency installs it
     /// into the workspaces that already have the package, as a fresh install would (roles, rules, seed data; role edits
-    /// kept, nothing uninstalled), audited `Package:install` with `{"by": "dependency of <package>"}`. One replica does
+    /// kept, nothing uninstalled), audited `Package:install` with `{"by": "dependency of <package>"}`. Only what is
+    /// missing is installed, never again what the workspace has. A package of another app than the one asking is not
+    /// installed here (the app manager asks consent and a sold app's licence): audited `Package:needs` and the
+    /// administrators told, once. One replica does
     /// it (an advisory try-lock; another returns at once). Active workspaces only, not held by a move; one whose
     /// packages name one this build does not have is skipped with a warning naming both, never an error at boot. How
     /// many workspaces gained a package.
@@ -136,15 +139,56 @@ impl Kernel {
             if added.is_empty() {
                 continue;
             }
-            if let Err(e) = self.install_packages(tenant, &installed).await {
+            // The installed package whose new version asks for `p`.
+            let by =
+                |p: &String| installed.iter().find(|i| catalog.closure(std::slice::from_ref(*i)).is_ok_and(|c| c.contains(p))).cloned().unwrap_or_default();
+            // A package of the platform, or of the app that asks for it, comes with that app's consent. Another app's
+            // needs the app manager's own (its consent, a sold app's licence): left out, and the administrators told once.
+            let (mine, others): (Vec<&String>, Vec<&String>) = added.into_iter().partition(|p| {
+                let owner = self.hooks.package_owner(p);
+                owner.is_none() || owner == self.hooks.package_owner(&by(p))
+            });
+            // One that would bring another app's package in with it waits for that app too.
+            let mine: Vec<&String> =
+                mine.into_iter().filter(|p| catalog.closure(std::slice::from_ref(*p)).is_ok_and(|c| !c.iter().any(|d| others.contains(&d)))).collect();
+            let mut tx = self.db.system_tenant_tx(tenant).await?;
+            for p in &others {
+                let told: bool = sqlx::query_scalar(
+                    "select exists (select 1 from audit_event where tenant_id = $1 and entity = 'Package' and action = 'needs' and diff->>'package' = $2)",
+                )
+                .bind(tenant)
+                .bind(p.as_str())
+                .fetch_one(&mut *tx)
+                .await?;
+                if told {
+                    continue;
+                }
+                let (app, asks) = (self.hooks.package_owner(p).unwrap_or_default().to_string(), by(p));
+                tracing::warn!(workspace = %slug, package = %p, %app, "{asks} now needs it: left for an administrator to install from Apps");
+                let diff = serde_json::json!({"package": p, "app": app, "by": format!("dependency of {asks}")});
+                crate::audit::record_as(&mut tx, tenant, None, "boot", crate::audit::ADMIN, "Package", Uuid::now_v7(), "needs", None, diff).await?;
+                self.tell_admins(
+                    &mut tx,
+                    tenant,
+                    &format!("{asks} now needs the app {app}"),
+                    &format!("Install {app} from Apps: {asks} uses its package {p}."),
+                )
+                .await?;
+            }
+            tx.commit().await?;
+            if mine.is_empty() {
+                continue;
+            }
+            // Only what is missing: the packages already there are not installed again (their deleted seed records,
+            // default automations and rules would come back).
+            let names: Vec<String> = mine.iter().map(|p| p.to_string()).collect();
+            if let Err(e) = self.install_new_packages(tenant, &names).await {
                 tracing::warn!(workspace = %slug, "the packages its packages now depend on did not install: {e}");
                 continue;
             }
             let mut tx = self.db.system_tenant_tx(tenant).await?;
-            for p in &added {
-                // The installed package whose new version asks for it.
-                let by = installed.iter().find(|i| catalog.closure(std::slice::from_ref(*i)).is_ok_and(|c| c.contains(p))).cloned().unwrap_or_default();
-                let diff = serde_json::json!({"package": p, "by": format!("dependency of {by}")});
+            for p in &mine {
+                let diff = serde_json::json!({"package": p, "by": format!("dependency of {}", by(p))});
                 crate::audit::record_as(&mut tx, tenant, None, "boot", crate::audit::ADMIN, "Package", Uuid::now_v7(), "install", None, diff).await?;
             }
             tx.commit().await?;
@@ -169,11 +213,22 @@ impl Kernel {
     /// is built from the catalog, not from the stored version), so going on is no less safe than the
     /// workspace already is on this build; `ferrum task doctor` reports it as `packages.newer`.
     pub async fn install_packages_reporting(&self, tenant: Uuid, names: &[String]) -> Result<Installed> {
+        self.install_closure(tenant, names, false).await
+    }
+
+    /// `names` and what they need that the workspace does not have yet, and nothing it has: the boot step's install
+    /// (S1-P0b), which must not install again what an administrator has changed since.
+    async fn install_new_packages(&self, tenant: Uuid, names: &[String]) -> Result<Installed> {
+        self.install_closure(tenant, names, true).await
+    }
+
+    async fn install_closure(&self, tenant: Uuid, names: &[String], only_missing: bool) -> Result<Installed> {
         let catalog = self.registry.catalog();
         let closure = catalog.closure(names).map_err(|e| Error::invalid(e.to_string()))?;
         let mut tx = self.db.system_tenant_tx(tenant).await?;
         let have: std::collections::HashMap<String, String> =
             sqlx::query_as("select name, version from installed_package where tenant_id = $1").bind(tenant).fetch_all(&mut *tx).await?.into_iter().collect();
+        let closure: Vec<String> = closure.into_iter().filter(|p| !(only_missing && have.contains_key(p))).collect();
         // What it would install beside what is there: a hook must not run without one it waits for.
         let unmet = self.hooks.unmet(&have.keys().cloned().chain(closure.iter().cloned()).collect::<Vec<_>>());
         if !unmet.is_empty() {
@@ -224,6 +279,54 @@ impl Kernel {
                         let diff = serde_json::json!({"role": role.name, "member_default": false, "by": format!("package {name}")});
                         crate::audit::record_as(&mut tx, tenant, None, "package", crate::audit::ADMIN, "Role", Uuid::nil(), "member_default", None, diff)
                             .await?;
+                    }
+                }
+                // A version that turns the mark on (N1): every member would hold at once whatever the role carries, so the
+                // rules another package or an administrator gave it must read and name actions only, as the catalog asks
+                // of the package's own, and no conflict rule may name it. Refused, the workspace keeps what it has.
+                if role.member_default {
+                    let was: Option<bool> = sqlx::query_scalar("select member_default from role where tenant_id = $1 and name = $2 and package = $3")
+                        .bind(tenant)
+                        .bind(&role.name)
+                        .bind(name)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                    if was != Some(true) {
+                        let wider: Option<String> = sqlx::query_scalar(
+                            "select entity from role_permission where tenant_id = $1 and role = $2 and not (packaged and package = $3) \
+                             and (entity = '*' or can_write or can_create or can_delete or can_submit or can_cancel or can_export or can_import or if_owner \
+                             or cardinality(read_groups) > 0 or cardinality(write_groups) > 0 or cardinality(hide) > 0 or match_rule is not null \
+                             or via is not null or shared is not null) order by entity limit 1",
+                        )
+                        .bind(tenant)
+                        .bind(&role.name)
+                        .bind(name)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                        if let Some(entity) = wider {
+                            return Err(Error::invalid(format!(
+                                "{name}: role {} on {entity}: a role every member holds grants read and named actions only (member_default)",
+                                role.name
+                            )));
+                        }
+                        let in_conflict: bool =
+                            sqlx::query_scalar("select exists (select 1 from role_conflict where tenant_id = $1 and $2 in (role_a, role_b))")
+                                .bind(tenant)
+                                .bind(&role.name)
+                                .fetch_one(&mut *tx)
+                                .await?;
+                        if in_conflict {
+                            return Err(Error::invalid(format!(
+                                "{name}: role {}: a conflict rule names this role, and no conflict rule names one every member holds",
+                                role.name
+                            )));
+                        }
+                        // A role the workspace had unmarked: the trail says the package marked it (a new one is the install's).
+                        if was == Some(false) {
+                            let diff = serde_json::json!({"role": role.name, "member_default": true, "by": format!("package {name}")});
+                            crate::audit::record_as(&mut tx, tenant, None, "package", crate::audit::ADMIN, "Role", Uuid::nil(), "member_default", None, diff)
+                                .await?;
+                        }
                     }
                 }
                 // A package's portal mark follows its version (BD-02); its roles stay its own. Whether every portal person

@@ -191,3 +191,16 @@ fn a_held_records_file_is_not_dropped() {
         assert!(row(&w, w.file).await.is_some(), "kept");
     });
 }
+
+#[test]
+fn a_person_who_cannot_read_the_source_copies_nothing() {
+    serial(async {
+        let w = world().await;
+        let k = &w.kit.k;
+        // Review M9: the copy reads its source as the caller reads it.
+        let stranger = w.ws.user("no@acme.test", &[]).await;
+        let mut tx = k.db.tenant_tx(w.ws.tenant).await.unwrap();
+        let refused = k.copy_file_tx(&stranger, &mut tx, w.file, None).await;
+        assert!(matches!(&refused, Err(Error::NotFound(_)) | Err(Error::Forbidden(_))), "a_person_who_cannot_read_the_source_copies_nothing: {refused:?}");
+    });
+}

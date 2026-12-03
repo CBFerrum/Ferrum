@@ -426,7 +426,7 @@ impl Kernel {
     /// a start that cannot finish. Batches would let a replica that dies part way leave restored events to go out on release.
     async fn set_aside(&self, tx: &mut crate::Tx, tenant: Option<Uuid>) -> Result<()> {
         sqlx::query("set local statement_timeout = 0").execute(&mut **tx).await?;
-        sqlx::query("update outbox set dead = true, last_error = $1 where processed_at is null and not dead and ($2::uuid is null or tenant_id = $2)")
+        sqlx::query("update outbox set dead = true, last_error = $1, available_at = least(available_at, now()) where processed_at is null and not dead and ($2::uuid is null or tenant_id = $2)")
             .bind(NOTE)
             .bind(tenant)
             .execute(&mut **tx)

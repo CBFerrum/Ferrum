@@ -670,6 +670,20 @@ impl Kernel {
         self.answered_outside(ctx, &cap.operation, cap.entity.as_deref(), out).await
     }
 
+    /// A screen's run (a record action, a collection action, a bulk row) of an action declared `outside` (N3): through
+    /// the gate, so the caller gets the outside answer and never the hook's prepared read, on every route alike. It only
+    /// reads, so no receipt is kept. `None`: the action is not an outside one, and the screen runs it its own way.
+    pub(crate) async fn outside_from_screen(&self, ctx: &Ctx, entity: &str, id: Option<Uuid>, action: &str, params: &Value) -> Result<Option<Value>> {
+        let Some(def) = crate::receipt::action_def(ctx, entity, action).filter(|a| a.outside) else { return Ok(None) };
+        let ent = self.entity(ctx, entity)?;
+        let capability = format!("{}.{}.{action}", def.origin.as_deref().unwrap_or(&ent.package), snake(&ent.def.name));
+        let mut input = json!({"params": params});
+        if let Some(id) = id {
+            input["id"] = json!(id);
+        }
+        Ok(Some(self.invoke(ctx, Invocation::new(capability, input)).await?.result))
+    }
+
     /// Runs a capability in the caller's transaction, with its receipt.
     pub async fn invoke_tx(&self, ctx: &Ctx, tx: &mut Tx, inv: &Invocation) -> Result<Receipt> {
         self.invoke_tx_as(ctx, tx, inv, false).await

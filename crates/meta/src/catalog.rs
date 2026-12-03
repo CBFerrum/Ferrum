@@ -377,24 +377,9 @@ impl Catalog {
                     return invalid(format!("{name}: role {}: a role every member holds is no portal or visitor role (member_default)", role.name));
                 }
                 if role.member_default
-                    && let Some(perm) = role.permissions.iter().find(|p| {
-                        p.write
-                            || p.create
-                            || p.delete
-                            || p.submit
-                            || p.cancel
-                            || p.export
-                            || p.import
-                            || !p.read_groups.is_empty()
-                            || !p.write_groups.is_empty()
-                            || !p.hide.is_empty()
-                            || p.if_owner
-                            || p.via.is_some()
-                            || p.shared.is_some()
-                            || !p.condition.is_empty()
-                    })
+                    && let Some((perm, why)) = role.permissions.iter().find_map(|p| p.member_default_problem().map(|why| (p, why)))
                 {
-                    return invalid(format!("{name}: role {} on {}: a role every member holds grants read and named actions only", role.name, perm.entity));
+                    return invalid(format!("{name}: role {} on {}: {why}", role.name, perm.entity));
                 }
                 for perm in &role.permissions {
                     if perm.entity != "*" && !self.entities.contains_key(&perm.entity) {
@@ -497,7 +482,10 @@ impl Catalog {
                 }
                 for f in &pd.erase {
                     if field(f).is_none_or(|x| !crate::types::ERASABLE_TYPES.contains(&x.ftype)) {
-                        return invalid(format!("{name}: personal data of {}: {f} is not a text, contact, date, number, JSON, table or secret field", pd.entity));
+                        return invalid(format!(
+                            "{name}: personal data of {}: {f} is not a text, contact, date, number, JSON, table or secret field",
+                            pd.entity
+                        ));
                     }
                 }
                 if pd.phone.as_deref().is_some_and(|f| field(f).is_none_or(|x| !matches!(x.ftype, FieldType::Phone | FieldType::Data))) {
@@ -2042,13 +2030,20 @@ mod tests {
             "if_owner: true",
             "read_groups: [x]",
             "hide: [name]",
-            "condition: {name: x}",
+            "submit: true",
+            "cancel: true",
+            "write_groups: [x]",
+            "via: owner.email",
+            "shared: read",
+            "where: {name: x}",
         ] {
             let e = with_role(&format!("{{name: Board Viewer, member_default: true, permissions: [{{entity: Board, read: true, {rule}}}]}}"))
                 .unwrap_err()
                 .to_string();
             assert!(e.contains("boards: role Board Viewer on Board: a role every member holds grants read and named actions only"), "{rule}: {e}");
         }
+        let e = with_role("{name: Board Viewer, member_default: true, permissions: [{entity: \"*\", read: true}]}").unwrap_err().to_string();
+        assert!(e.contains("boards: role Board Viewer on *: a role every member holds names each entity it reaches, never every entity"), "{e}");
     }
 
     #[test]

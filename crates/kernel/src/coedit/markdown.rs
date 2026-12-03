@@ -634,9 +634,10 @@ pub(super) fn append(txn: &mut TransactionMut, fragment: &yrs::XmlFragmentRef, m
 // ───────────────────────────── the document as Markdown ─────────────────────────────
 
 /// An equation's source as Markdown carries it between `$` delimiters: `<` and `>` as TeX's own `\\lt` and `\\gt`, so
-/// no tag a Markdown reader would pass through as HTML is ever written.
+/// no tag a Markdown reader would pass through as HTML is ever written, and `|` as `\\vert`, so an equation in a table
+/// cell does not end the cell.
 fn md_tex(tex: &str) -> String {
-    tex.replace('<', "\\lt ").replace('>', "\\gt ")
+    tex.replace('<', "\\lt ").replace('>', "\\gt ").replace('|', "\\vert ")
 }
 
 fn escape(text: &str, out: &mut String) {

@@ -715,7 +715,8 @@ impl Kernel {
                     .bind(attempts)
                     .bind(e.to_string())
                     .bind(attempts >= MAX_ATTEMPTS)
-                    .bind(delay)
+                    // A dead row keeps no future lease (N11 review L14).
+                    .bind(if attempts >= MAX_ATTEMPTS { 0.0 } else { delay })
                     .bind(lease)
                     .execute(&mut *tx)
                     .await?;

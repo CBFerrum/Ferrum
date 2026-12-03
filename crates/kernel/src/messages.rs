@@ -2827,8 +2827,10 @@ impl Kernel {
             .bind(right)
             .execute(&mut **tx)
             .await?;
-        // An e-mail address that answered its code proved itself (N9); a number never counts as one.
-        if right && to.phone.is_none() {
+        // An e-mail address that answered its code proved itself (N9); a number never counts as one. A code to a person
+        // (`user`) may have gone in the app or by push, never reaching the address typed beside it: only a code to the
+        // address alone, which only e-mail reaches, proves it.
+        if right && to.phone.is_none() && to.user.is_none() {
             self.prove_address(tx, ctx.tenant, &key, "message_code").await?;
         }
         Ok(right)

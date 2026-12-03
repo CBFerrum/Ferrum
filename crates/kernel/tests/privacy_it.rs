@@ -263,6 +263,19 @@ fn a_receipt_of_the_erased_person_keeps_no_result() {
         let again = k.invoke(&ws.admin, approve(till, "approve-1")).await.expect("a repeat");
         assert!(again.repeated, "{again:?}");
         assert_eq!(again.result, json!({"erased": true}));
+        // A restore from before the erasure brings the receipt back; the journal's replay blanks it again (review M8).
+        let mut tx = k.db.system_tx().await.unwrap();
+        sqlx::query("update logic_effect set result = '{\"approved_by\": \"ann@acme.test\"}' where tenant_id = $1 and effect_key = 'approve-1'")
+            .bind(ws.tenant)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let key = format!("{JOURNAL_PREFIX}{}/replay.json", ws.tenant);
+        let entry = json!({"tenant": ws.tenant, "erasure": {"account": approver.user, "records": [], "reason": "Article 17 request"}});
+        kit.files.put(&key, &serde_json::to_vec(&entry).unwrap()).await.unwrap();
+        k.reapply_erasure(&key).await.expect("replayed");
+        assert_eq!(receipt(k, ws.tenant, "approve-1").await, json!({"erased": true}), "a_replayed_erasure_blanks_the_receipt_again");
     });
 }
 

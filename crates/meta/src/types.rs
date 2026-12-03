@@ -1848,6 +1848,30 @@ impl PermissionDef {
         self.actions.iter().find(|a| !runs(a)).map(|a| format!("a visitor rule names only collection or read-only actions: {a} of {} is neither", self.entity))
     }
 
+    /// Why a role every member holds (`member_default`) may not carry this rule: such a role reads named entities and
+    /// runs named actions, nothing else (N1). Asked by the catalog, by an administrator's rule and by an upgrade.
+    pub fn member_default_problem(&self) -> Option<&'static str> {
+        let more = self.write
+            || self.create
+            || self.delete
+            || self.submit
+            || self.cancel
+            || self.export
+            || self.import
+            || !self.read_groups.is_empty()
+            || !self.write_groups.is_empty()
+            || !self.hide.is_empty()
+            || self.if_owner
+            || self.via.is_some()
+            || self.shared.is_some()
+            || !self.condition.is_empty();
+        if self.entity == "*" {
+            Some("a role every member holds names each entity it reaches, never every entity")
+        } else {
+            more.then_some("a role every member holds grants read and named actions only")
+        }
+    }
+
     pub fn portal_problem(&self, personal: bool) -> Option<String> {
         if self.entity == "*" {
             return Some("a portal role names each entity it reaches, never every entity".into());

@@ -505,14 +505,49 @@ impl Kernel {
         saml: Option<&Value>,
         proof: &[&str],
     ) -> Result<Uuid> {
-        self.open_session_on(s, ttl, user_agent, ip, actor, zone, saml, proof, None).await
+        self.open_session_on(s, ttl, user_agent, ip, actor, zone, saml, proof, None, None).await
+    }
+
+    /// The native shell's session (S13-P2) from OAuth access token `token` of first-party client `client_id`: only while
+    /// that client's grant to the person stands (a refresh token not revoked or expired), and once per token: a token
+    /// used before opens nothing (`Forbidden`). Revoking the grant ends it ([`Kernel::oauth_revoke`]).
+    pub async fn open_native_session(
+        &self,
+        s: &Session,
+        ttl: Duration,
+        user_agent: &str,
+        ip: &str,
+        zone: Option<&str>,
+        client_id: &str,
+        token: &str,
+    ) -> Result<Uuid> {
+        let mut tx = self.db.system_tx().await?;
+        let stands: bool = sqlx::query_scalar(
+            "select exists (select 1 from oauth_refresh where client_id = $1 and tenant_id = $2 and user_id = $3 and revoked_at is null and expires_at > now())",
+        )
+        .bind(client_id)
+        .bind(s.tenant)
+        .bind(s.user)
+        .fetch_one(&mut *tx)
+        .await?;
+        let digest = crate::oauth::hash(token);
+        let used: bool = sqlx::query_scalar("select exists (select 1 from user_session where native_token = $1)").bind(&digest).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        if !stands {
+            return Err(Error::Unauthorized("this app's access was revoked; please sign in again".into()));
+        }
+        if used {
+            return Err(Error::Forbidden("this sign-in opened a session already".into()));
+        }
+        // Two at once: the unique index keeps the second out.
+        self.open_session_on(s, ttl, user_agent, ip, None, zone, None, &["oauth"], None, Some(&digest)).await
     }
 
     /// A session on the site host `host` (docs/builder/decisions.md BD-89): it works there alone, as its person's
     /// customer self, and nowhere else.
     pub async fn open_site_session(&self, s: &Session, ttl: Duration, user_agent: &str, ip: &str, host: &str) -> Result<Uuid> {
         let host = normalize_host(host).ok_or_else(|| Error::invalid("not a host name"))?;
-        self.open_session_on(s, ttl, user_agent, ip, None, None, None, &["accounts"], Some(&host)).await
+        self.open_session_on(s, ttl, user_agent, ip, None, None, None, &["accounts"], Some(&host), None).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -527,14 +562,15 @@ impl Kernel {
         saml: Option<&Value>,
         proof: &[&str],
         host: Option<&str>,
+        native_token: Option<&str>,
     ) -> Result<Uuid> {
         let id = Uuid::now_v7();
         let ua: String = user_agent.chars().filter(|c| !c.is_control()).take(300).collect();
         let ip: String = ip.chars().take(64).collect();
         let mut tx = self.db.tenant_tx(s.tenant).await?;
         sqlx::query(
-            "insert into user_session (tenant_id, id, user_id, actor, step_up_at, expires_at, user_agent, ip, zone, saml, proof, host) \
-             values ($1, $2, $3, $4, now(), now() + make_interval(secs => $5), $6, $7, $8, $9, $10, $11)",
+            "insert into user_session (tenant_id, id, user_id, actor, step_up_at, expires_at, user_agent, ip, zone, saml, proof, host, native_token) \
+             values ($1, $2, $3, $4, now(), now() + make_interval(secs => $5), $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(s.tenant)
         .bind(id)
@@ -547,6 +583,7 @@ impl Kernel {
         .bind(saml)
         .bind((!proof.is_empty()).then_some(proof))
         .bind(host)
+        .bind(native_token)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

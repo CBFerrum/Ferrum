@@ -510,6 +510,9 @@ async fn scenario() {
     assert_eq!(got.result, json!({"forecast": safes + 1}), "an_outside_answer_holds_no_connection: the outside answer is the result");
     let seen = outside.in_use.lock().unwrap().clone();
     assert!(!seen.is_empty() && seen.iter().all(|n| *n == 0), "an_outside_answer_holds_no_connection: no connection held while it waits, {seen:?}");
+    // A screen's run without a key is answered the same way, never with the hook's prepared read (N3, review 5).
+    let (screen, _) = k.run_collection(&clerk, "Safe", "forecast", json!({}), None).await.expect("a_screen_run_gets_the_outside_answer");
+    assert_eq!(screen, json!({"forecast": safes + 1}), "a_screen_run_gets_the_outside_answer");
     let mut tx = k.db.tenant_tx(clerk.tenant).await.unwrap();
     let in_place = k.invoke_tx(&clerk, &mut tx, &Invocation::new("stockcap.safe.forecast", json!({"params": {}}))).await;
     tx.commit().await.unwrap();

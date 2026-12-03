@@ -462,7 +462,9 @@ async fn ui_current(st: &crate::state::AppState, ctx: &Ctx, headers: &HeaderMap)
         return Ok(());
     }
     let Some(installed) = st.apps.shell_apps(ctx.tenant).await?.into_iter().find(|a| a.id == app) else { return Ok(()) };
-    if st.shell.dev_ui(ctx.tenant, app).is_some() || installed.version == have {
+    // Only an OLDER page is refused: one newer than this replica's (a rolling deploy) or not a version number passes.
+    let older = matches!((semver::Version::parse(have), semver::Version::parse(&installed.version)), (Ok(h), Ok(n)) if h < n);
+    if st.shell.dev_ui(ctx.tenant, app).is_some() || !older {
         return Ok(());
     }
     Err(ApiError(Error::Refused {

@@ -721,18 +721,6 @@ async fn logout_all(Auth(ctx): Auth, State(app): State<AppContext>) -> ApiResult
     Ok(res)
 }
 
-/// Signs this browser out: its session ends (with every token bound to it) and the cookie goes.
-/// Without a browser session there is nothing to end; the cookie is cleared all the same.
-/// A session that began with a SAML provider whose single logout is on gets `200 {"next": address}`:
-/// the page sends the browser there, which signs the person out at the provider too and comes back
-/// to this host's sign-in page. Not where the zone admits no staff, where its addresses are not
-/// served.
-/// Whether an OAuth client is a first-party client the operator registered (`app:{name}`, the native shell's), not an
-/// app's own page (`app:{app}:{workspace}`, shape D) nor anyone's third-party client.
-fn first_party_client(client_id: &str) -> bool {
-    client_id.strip_prefix("app:").is_some_and(|name| !name.is_empty() && !name.contains(':'))
-}
-
 /// `POST /api/auth/native/session` (S13 P2): the native shell's OAuth access token of the first-party client becomes a
 /// browser session on the workspace's host: the session cookie is set (`{"home": "/", "session"}`), recorded as a
 /// sign-in `native`, listed with the person's sessions and revocable there. Refused (403): a cookie, an API key (a
@@ -749,7 +737,8 @@ async fn native_session(State(app): State<AppContext>, headers: HeaderMap) -> Ap
     let bad = || ApiError(Error::Unauthorized("session expired or invalid; please sign in again".into()));
     let data = st.sessions.validate(&token).await.ok_or_else(bad)?;
     let claims = &data.claims;
-    let first_party = claims.get("client_id").and_then(Value::as_str).is_some_and(first_party_client);
+    let client = claims.get("client_id").and_then(Value::as_str).unwrap_or_default().to_string();
+    let first_party = ferrum_kernel::oauth::first_party(&client);
     let narrowed = ["agent", "app", "sid", "bsid", "mfa", "records"].iter().any(|k| claims.contains_key(*k));
     if !first_party || narrowed || claims.get("setup_2fa").and_then(Value::as_bool).unwrap_or(false) {
         return Err(refused());
@@ -767,8 +756,9 @@ async fn native_session(State(app): State<AppContext>, headers: HeaderMap) -> Ap
     let s = Session { tenant, user, token_version };
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
     let ttl = st.shell.session_ttl();
+    // Once per token, and only while the client's grant stands (review M5).
+    let sid = st.kernel.open_native_session(&s, ttl, ua, &client_ip(&headers), entry.name(), &client, &token).await?;
     st.kernel.record_sign_in(tenant, user, "signed_in", "native", &crate::zone::arrival(&st, &headers).await).await?;
-    let sid = st.kernel.open_session_proved(&s, ttl, ua, &client_ip(&headers), None, entry.name(), None, &["oauth"]).await?;
     let mut res = Json(json!({"home": "/", "session": sid})).into_response();
     let h = res.headers_mut();
     h.append(header::SET_COOKIE, crate::shell::set_cookie(st.shell.secure, &device_token(&st, &s, ttl.as_secs(), "sid", sid)?, ttl));
@@ -776,8 +766,16 @@ async fn native_session(State(app): State<AppContext>, headers: HeaderMap) -> Ap
     Ok(res)
 }
 
-async fn logout(State(app): State<AppContext>, method: axum::http::Method, headers: HeaderMap) -> ApiResult<Response> {
+/// Signs this browser out: its session ends (with every token bound to it) and the cookie goes.
+/// Without a browser session there is nothing to end; the cookie is cleared all the same.
+/// A session that began with a SAML provider whose single logout is on gets `200 {"next": address}`:
+/// the page sends the browser there, which signs the person out at the provider too and comes back
+/// to this host's sign-in page. Not where the zone admits no staff, where its addresses are not
+/// served.
+async fn logout(State(app): State<AppContext>, method: axum::http::Method, mut headers: HeaderMap) -> ApiResult<Response> {
     let st = app_state(&app)?;
+    // Signing out is never a stale page's write (S13-P1 review L10): a page of an older release still ends its session.
+    headers.remove("x-ferrum-ui");
     let mut next = None;
     if let Ok((ctx, Some(device))) = crate::extract::caller_on(&st, &method, &headers).await {
         match crate::shell::request_host(&headers) {

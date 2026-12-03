@@ -1004,6 +1004,9 @@ impl Kernel {
 
     /// Runs a custom action declared in metadata: implemented by a hook, or set up by configuration (actions.rs).
     pub async fn run_action(&self, ctx: &Ctx, entity: &str, id: Uuid, action: &str, params: Value) -> Result<Value> {
+        if let Some(answer) = self.outside_from_screen(ctx, entity, Some(id), action, &params).await? {
+            return Ok(answer);
+        }
         let read_only = self.entity(ctx, entity).is_ok_and(|e| e.def.actions.iter().any(|a| a.name == action && a.read_only));
         with_retry(|| async {
             let mut tx = self.db.tenant_tx(ctx.tenant).await?;
@@ -2380,7 +2383,6 @@ fn check_state_needs(ent: &EffEntity, doc: &Doc, to: Option<(&ferrum_meta::Workf
     if errors.is_empty() { Ok(()) } else { Err(Error::Validation(errors)) }
 }
 
-/// A copy of a document suitable for creating a new record (amend/duplicate).
 /// The table fields a list counts rows of ([`ListQuery::with_child_counts`]), each with its table: at most
 /// [`query::MAX_CHILD_COUNTS`], each a table field of `ent` the caller reads whole: not hidden by a field group or a rule,
 /// and no rule hiding anything of its lines (a count of rows the caller may not see whole tells of them).
@@ -2408,6 +2410,7 @@ fn child_counts_asked(ctx: &Ctx, ent: &EffEntity, names: &[String]) -> Result<Ve
     Ok(out)
 }
 
+/// A copy of a document suitable for creating a new record (amend/duplicate).
 pub fn copy_for_new(ent: &EffEntity, schema: &ferrum_meta::Schema, src: &Doc) -> Doc {
     let mut out = Doc::new();
     for f in &ent.def.fields {

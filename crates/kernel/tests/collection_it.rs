@@ -29,6 +29,9 @@ roles:
   - name: Tally Writer
     permissions:
       - {entity: Tally, read: true, write: true}
+  - name: Tally Own Writer
+    permissions:
+      - {entity: Tally, read: true, write: true, if_owner: true}
 "#;
 
 const ENTITY: &str = r#"name: Tally
@@ -224,5 +227,20 @@ fn entity_wide_write_runs_it_too() {
         let writer = ws.user("writer@stampw.test", &["Tally Writer"]).await;
         kit.k.invoke(&writer, Invocation::new("colltest.tally.stamp", json!({"params": {}})).key("stampw-1")).await.expect("entity_wide_write_runs_it_too");
         assert_eq!(tallies(&ws).await, 1);
+    });
+}
+
+#[test]
+fn a_writer_of_their_own_records_only_is_refused() {
+    run(async {
+        let (kit, ws) = workspace("stampo").await;
+        // N5a: no rule names it, and write on one's own records reaches no record of a collection action.
+        let own = ws.user("own@stampo.test", &["Tally Own Writer"]).await;
+        let refused = kit.k.invoke(&own, Invocation::new("colltest.tally.stamp", json!({"params": {}})).key("stampo-1")).await;
+        assert!(
+            matches!(&refused, Err(Error::Forbidden(m)) if m.contains("needs write on every Tally")),
+            "a_writer_of_their_own_records_only_is_refused: {refused:?}"
+        );
+        assert_eq!(tallies(&ws).await, 0);
     });
 }
