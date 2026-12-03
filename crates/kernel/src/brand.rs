@@ -304,7 +304,7 @@ impl Kernel {
             return Ok(None);
         };
         let key: Option<String> = sqlx::query_scalar(
-            "select storage_key from file_object where tenant_id = $1 and id = $2 and entity = 'Brand' and record_id = $3 and size_bytes <= $4",
+            "select storage_key from file_object where tenant_id = $1 and id = $2 and entity = 'Brand' and record_id = $3 and size_bytes <= $4 and scan_status <> 'infected'",
         )
         .bind(tenant)
         .bind(file)

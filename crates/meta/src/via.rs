@@ -16,8 +16,9 @@ pub enum ViaStep {
     Link { field: String, to: String },
     /// A child table and the entity of its rows; only ever just before the email.
     Table { field: String, of: String },
-    /// The field holding the email, on the entity (or child row) reached.
-    Email { field: String },
+    /// The field naming the person, on the entity (or child row) reached: one holding their email, or an identity field
+    /// (`identity: true`, a link to `User` holding their id, A11 2.3.1 rule 12).
+    Email { field: String, identity: bool },
 }
 
 /// Resolves `path` from entity `from`, with `def` looking entities up by name.
@@ -33,10 +34,11 @@ pub fn resolve<'a>(from: &str, path: &str, def: impl Fn(&str) -> Option<&'a Enti
         let last = i + 1 == parts.len();
         let field = at.fields.iter().find(|f| f.name == *name).ok_or_else(|| format!("{} has no field {name}", at.name))?;
         if last {
-            if !matches!(field.ftype, FieldType::Email | FieldType::Data) {
-                return Err(format!("{}.{name} holds no email: a path ends at an email field", at.name));
+            let identity = field.ftype == FieldType::Link && field.identity.is_some();
+            if !identity && !matches!(field.ftype, FieldType::Email | FieldType::Data) {
+                return Err(format!("{}.{name} holds no email: a path ends at an email field or an identity field", at.name));
             }
-            steps.push(ViaStep::Email { field: field.name.clone() });
+            steps.push(ViaStep::Email { field: field.name.clone(), identity });
             break;
         }
         if in_table {
@@ -110,13 +112,13 @@ mod tests {
 
     #[test]
     fn paths_reach_an_email_through_links_and_one_table() {
-        assert_eq!(resolve_in("Student", "email").unwrap(), vec![ViaStep::Email { field: "email".into() }]);
+        assert_eq!(resolve_in("Student", "email").unwrap(), vec![ViaStep::Email { identity: false, field: "email".into() }]);
         assert_eq!(
             resolve_in("ReportCard", "student.guardians.email").unwrap(),
             vec![
                 ViaStep::Link { field: "student".into(), to: "Student".into() },
                 ViaStep::Table { field: "guardians".into(), of: "StudentGuardian".into() },
-                ViaStep::Email { field: "email".into() },
+                ViaStep::Email { identity: false, field: "email".into() },
             ]
         );
         assert_eq!(resolve_in("ReportCard", "student.school.head_email").unwrap().len(), 3);

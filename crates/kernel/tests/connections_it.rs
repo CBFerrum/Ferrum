@@ -1298,9 +1298,22 @@ async fn sessions(k: &Kernel, admin: &Ctx, base: &str, seen: &Seen) -> Vec<Strin
     // Moved elsewhere with a secret given: the client registered for the old hosts is not carried there.
     let moved = json!({"base": base, "allowed_hosts": ["elsewhere.example.test"], "auth": {"type": "oauth", "provider": provider},
         "operations": {"me": {"path": "/dpop/me"}}});
-    k.save_connection_def(admin, Some(bound), &input("bound", moved, Some(json!({"note": "given"})))).await.unwrap();
+    k.save_connection_def(admin, Some(bound), &input("bound", moved.clone(), Some(json!({"note": "given"})))).await.unwrap();
     k.connect_start(admin, bound, Uuid::now_v7()).await.unwrap();
     assert_eq!(BOUND.lock().unwrap().0, 2, "registered again for the new hosts");
+    // ── a_secret_follows_no_token_address_to_another_host (conn-secrets-provider-hosts) ──
+    // Only the token address moves, no secret given: the client registered for the old one is not sent there; it
+    // registers again.
+    let mut away = moved.clone();
+    away["auth"]["provider"]["token_url"] = json!("https://tokens.elsewhere.example.test/token");
+    k.save_connection_def(admin, Some(bound), &input("bound", away.clone(), None)).await.unwrap();
+    k.connect_start(admin, bound, Uuid::now_v7()).await.unwrap();
+    assert_eq!(BOUND.lock().unwrap().0, 3, "the registered client stayed with the host it was given for");
+    // The same for a revocation address.
+    away["auth"]["provider"]["revoke_url"] = json!("https://revoke.elsewhere.example.test/revoke");
+    k.save_connection_def(admin, Some(bound), &input("bound", away, None)).await.unwrap();
+    k.connect_start(admin, bound, Uuid::now_v7()).await.unwrap();
+    assert_eq!(BOUND.lock().unwrap().0, 4, "nor followed the revocation address");
     vec![APP_PASSWORD.into(), SESSION_REFRESH.into(), "Ww3-access".into(), REGISTERED.into(), "DP-AT-Ww9".into()]
 }
 

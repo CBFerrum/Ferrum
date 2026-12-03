@@ -907,6 +907,8 @@ pub struct RowScope {
     pub owner: Option<Uuid>,
     /// ... or, by email, against the entity's `owner_fields`.
     pub owner_email: Option<String>,
+    /// An outside person's id as text (APIQ-2): what identity fields and paths ending at one are matched against.
+    pub identity: Option<String>,
     pub owner_fields: Vec<OwnerField>,
     /// Partial access: a record qualifies through any one of these (none: every record).
     pub grants: Vec<ScopeGrant>,
@@ -932,6 +934,8 @@ pub struct ViaScope {
     prefix: String,
     suffix: String,
     first: ViaFirst,
+    /// The path ends at an identity field (APIQ-2): it names the person by their id, never by an address.
+    by_id: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -944,25 +948,35 @@ enum ViaFirst {
     Link { field: String, table: String, pred: String, prefix: String, suffix: String },
 }
 
-/// SQL testing an owner path from alias `alias`: a prefix and a suffix the email is bound between.
-/// `None` when the schema no longer holds the path: the rule then reaches nothing.
+/// How a field naming the person is compared with the value bound after it: an identity field by the person's id as
+/// text, an address lower-cased and trimmed.
+fn named_by(expr: &str, identity: bool) -> String {
+    match identity {
+        true => format!("({expr})::text = "),
+        false => format!("lower(trim({expr})) = "),
+    }
+}
+
+/// SQL testing an owner path from alias `alias`: a prefix and a suffix the email (or, ending at an identity field, the
+/// person's id) is bound between. `None` when the schema no longer holds the path: the rule then reaches nothing.
 fn via_sql(schema: &Schema, from: &EffEntity, steps: &[ViaStep], alias: &str, depth: usize) -> Option<(String, String)> {
     match steps.first()? {
-        ViaStep::Email { field } => {
+        ViaStep::Email { field, identity } => {
             let expr = crate::store::field_expr(from, field, alias)?;
-            Some((format!("lower(trim({expr})) = "), String::new()))
+            Some((named_by(&expr, *identity), String::new()))
         }
         ViaStep::Table { field, .. } => {
             let info = from.children.get(field)?;
             let cent = schema.entity(&info.entity)?;
-            let Some(ViaStep::Email { field: email }) = steps.get(1) else { return None };
+            let Some(ViaStep::Email { field: email, identity }) = steps.get(1) else { return None };
             let c = format!("vc{depth}");
             let expr = crate::store::field_expr(cent, email, &c)?;
             Some((
                 format!(
-                    "exists (select 1 from {} {c} where {c}.tenant_id = {alias}.tenant_id and {c}.parent_id = {alias}.id{} and lower(trim({expr})) = ",
+                    "exists (select 1 from {} {c} where {c}.tenant_id = {alias}.tenant_id and {c}.parent_id = {alias}.id{} and {}",
                     crate::ddl::q(&info.table),
-                    info.predicate(&c)
+                    info.predicate(&c),
+                    named_by(&expr, *identity)
                 ),
                 ")".into(),
             ))
@@ -991,9 +1005,10 @@ fn via_sql(schema: &Schema, from: &EffEntity, steps: &[ViaStep], alias: &str, de
 fn compile_via(schema: &Schema, ent: &EffEntity, path: &str) -> Option<ViaScope> {
     let steps = ferrum_meta::via::resolve(&ent.def.name, path, |n| schema.entity(n).map(|e| &e.def)).ok()?;
     let (prefix, suffix) = via_sql(schema, ent, &steps, "{a}", 0)?;
+    let by_id = matches!(steps.last(), Some(ViaStep::Email { identity: true, .. }));
     let first = match &steps[..] {
-        [ViaStep::Email { field }] => ViaFirst::Field(field.clone()),
-        [ViaStep::Table { field, .. }, ViaStep::Email { field: email }] => ViaFirst::Table(field.clone(), email.clone()),
+        [ViaStep::Email { field, .. }] => ViaFirst::Field(field.clone()),
+        [ViaStep::Table { field, .. }, ViaStep::Email { field: email, .. }] => ViaFirst::Table(field.clone(), email.clone()),
         [ViaStep::Link { field, to }, rest @ ..] => {
             let target = schema.entity(to)?;
             let (prefix, suffix) = via_sql(schema, target, rest, "vt", 1)?;
@@ -1001,7 +1016,7 @@ fn compile_via(schema: &Schema, ent: &EffEntity, path: &str) -> Option<ViaScope>
         }
         _ => return None,
     };
-    Some(ViaScope { path: path.to_string(), prefix, suffix, first })
+    Some(ViaScope { path: path.to_string(), prefix, suffix, first, by_id })
 }
 
 /// A field of a grant's condition: its accepted values as text, and its SQL (`{a}`: the alias).
@@ -1074,16 +1089,52 @@ pub struct OwnerField {
     pub child: Option<String>,
     prefix: String,
     suffix: String,
+    /// An identity field (APIQ-2): matched against the person's id, never an address.
+    by_id: bool,
 }
 
+/// The fields besides `created_by` that make a record someone's own. For an outside person (A11 2.3.1 rule 12, APIQ-2)
+/// the identity fields of the record and of its rows, naming them by id: an owner field holding an address someone
+/// typed no longer counts. For a member, the entity's `owner_fields`, by address, as before.
 fn owner_fields(ctx: &Ctx, ent: &EffEntity) -> Vec<OwnerField> {
+    if ctx.outside {
+        let mut out: Vec<OwnerField> = ent
+            .def
+            .fields
+            .iter()
+            .filter(|f| f.identity.is_some())
+            .filter_map(|f| {
+                let expr = crate::store::field_expr(ent, &f.name, "{a}")?;
+                Some(OwnerField { field: f.name.clone(), child: None, prefix: named_by(&expr, true), suffix: String::new(), by_id: true })
+            })
+            .collect();
+        for (table, info) in &ent.children {
+            let Some(cent) = ctx.schema.entity(&info.entity) else { continue };
+            for f in cent.def.fields.iter().filter(|f| f.identity.is_some()) {
+                let Some(expr) = crate::store::field_expr(cent, &f.name, "oc") else { continue };
+                out.push(OwnerField {
+                    field: f.name.clone(),
+                    child: Some(table.clone()),
+                    prefix: format!(
+                        "exists (select 1 from {} oc where oc.tenant_id = {{a}}.tenant_id and oc.parent_id = {{a}}.id{} and {}",
+                        crate::ddl::q(&info.table),
+                        info.predicate("oc"),
+                        named_by(&expr, true)
+                    ),
+                    suffix: ")".into(),
+                    by_id: true,
+                });
+            }
+        }
+        return out;
+    }
     ent.def
         .owner_fields
         .iter()
         .filter_map(|o| match o.split_once('.') {
             None => {
                 let expr = crate::store::field_expr(ent, o, "{a}")?;
-                Some(OwnerField { field: o.clone(), child: None, prefix: format!("lower({expr}) = "), suffix: String::new() })
+                Some(OwnerField { field: o.clone(), child: None, prefix: format!("lower({expr}) = "), suffix: String::new(), by_id: false })
             }
             Some((table, cf)) => {
                 let info = ent.children.get(table)?;
@@ -1098,6 +1149,7 @@ fn owner_fields(ctx: &Ctx, ent: &EffEntity) -> Vec<OwnerField> {
                         info.predicate("oc")
                     ),
                     suffix: ")".into(),
+                    by_id: false,
                 })
             }
         })
@@ -1238,6 +1290,7 @@ fn scope_of(ctx: &Ctx, ent: &EffEntity, grants: Option<Vec<Grant>>) -> Result<Ro
         if grants.iter().any(|g| g.owner) {
             scope.owner = (!ctx.perms.own_by_address).then_some(ctx.user);
             scope.owner_email = (!ctx.email.is_empty()).then(|| ctx.email.to_lowercase());
+            scope.identity = ctx.outside.then(|| ctx.user.to_string());
             scope.owner_fields = owner_fields(ctx, ent);
         }
         for g in grants {
@@ -1291,12 +1344,23 @@ impl RowScope {
 
     /// Whether the user is named on the record in one of its owner fields.
     fn named_owner(&self, doc: &Doc) -> bool {
-        let Some(email) = &self.owner_email else { return false };
-        let is_me = |v: Option<&Value>| v.and_then(Value::as_str).is_some_and(|s| s.trim().eq_ignore_ascii_case(email));
-        self.owner_fields.iter().any(|o| match &o.child {
-            None => is_me(doc.get(&o.field)),
-            Some(t) => doc.get(t).and_then(Value::as_array).is_some_and(|rows| rows.iter().any(|r| is_me(r.get(&o.field)))),
+        self.owner_fields.iter().any(|o| {
+            let Some(me) = self.who(o.by_id) else { return false };
+            let is_me = |v: Option<&Value>| v.and_then(Value::as_str).is_some_and(|s| s.trim().eq_ignore_ascii_case(me));
+            match &o.child {
+                None => is_me(doc.get(&o.field)),
+                Some(t) => doc.get(t).and_then(Value::as_array).is_some_and(|rows| rows.iter().any(|r| is_me(r.get(&o.field)))),
+            }
         })
+    }
+
+    /// What a field naming the person is matched against: their id for an identity field (an outside person only), else
+    /// their address.
+    fn who(&self, by_id: bool) -> Option<&String> {
+        match by_id {
+            true => self.identity.as_ref(),
+            false => self.owner_email.as_ref(),
+        }
     }
 
     /// Whether the user owns the record: created it, or is named in an owner field. A record
@@ -1310,7 +1374,7 @@ impl RowScope {
     /// path goes past a link, which only [`RowScope::admits`] can look up), else as [`RowScope::owns`].
     fn owns_by(&self, g: &ScopeGrant, doc: &Doc) -> Option<bool> {
         let Some(via) = &g.via else { return Some(self.owns(doc)) };
-        let Some(email) = &self.owner_email else { return Some(false) };
+        let Some(email) = self.who(via.by_id) else { return Some(false) };
         let is_me = |v: Option<&Value>| v.and_then(Value::as_str).is_some_and(|s| s.trim().eq_ignore_ascii_case(email));
         match &via.first {
             ViaFirst::Field(f) => Some(is_me(doc.get(f))),
@@ -1378,7 +1442,9 @@ impl RowScope {
     /// Grant `g`'s owner path past a link, for one record: whether the linked record leads to the
     /// person's email.
     async fn owns_past_link(&self, tx: &mut Tx, tenant: Uuid, g: &ScopeGrant, doc: &Doc) -> Result<bool> {
-        let (Some(ViaScope { first: ViaFirst::Link { field, table, pred, prefix, suffix }, .. }), Some(email)) = (&g.via, &self.owner_email) else {
+        let (Some(ViaScope { first: ViaFirst::Link { field, table, pred, prefix, suffix }, .. }), Some(email)) =
+            (&g.via, g.via.as_ref().and_then(|v| self.who(v.by_id)))
+        else {
             return Ok(false);
         };
         let Some(id) = doc.get(field).and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok()) else { return Ok(false) };
@@ -1400,7 +1466,7 @@ impl RowScope {
     /// Grant `g`'s ownership for table alias `alias`: its path to the person's email, or else
     /// [`RowScope::push_owner`]. Someone with no email owns nothing by a path.
     fn push_ownership(&self, qb: &mut QueryBuilder<Postgres>, g: &ScopeGrant, alias: &str) {
-        match (&g.via, &self.owner_email) {
+        match (&g.via, g.via.as_ref().and_then(|v| self.who(v.by_id))) {
             (None, _) => self.push_owner(qb, alias),
             (Some(_), None) => {
                 qb.push("false");
@@ -1414,9 +1480,9 @@ impl RowScope {
     /// `(created_by = user or <owner fields name them>)` for table alias `a`.
     fn push_owner(&self, qb: &mut QueryBuilder<Postgres>, alias: &str) {
         qb.push(format!("({alias}.created_by = ")).push_bind(self.owner.unwrap_or_else(Uuid::nil));
-        if let Some(email) = &self.owner_email {
-            for o in &self.owner_fields {
-                qb.push(format!(" or {}", o.prefix.replace("{a}", alias))).push_bind(email.clone()).push(o.suffix.clone());
+        for o in &self.owner_fields {
+            if let Some(me) = self.who(o.by_id) {
+                qb.push(format!(" or {}", o.prefix.replace("{a}", alias))).push_bind(me.clone()).push(o.suffix.clone());
             }
         }
         qb.push(")");
@@ -1600,14 +1666,20 @@ mod tests {
     fn owners_are_creators_or_named_assignees() {
         let me = Uuid::now_v7();
         let someone = Uuid::now_v7();
-        let field =
-            |f: &str, child: Option<&str>| OwnerField { field: f.into(), child: child.map(str::to_string), prefix: String::new(), suffix: String::new() };
+        let field = |f: &str, child: Option<&str>| OwnerField {
+            field: f.into(),
+            child: child.map(str::to_string),
+            prefix: String::new(),
+            suffix: String::new(),
+            by_id: false,
+        };
         let scope = RowScope {
             owner: Some(me),
             owner_email: Some("me@x.test".into()),
             owner_fields: vec![field("assigned_to", None), field("user", Some("assignees"))],
             grants: vec![ScopeGrant::own()],
             conds: vec![],
+            ..Default::default()
         };
         let doc = |v: Value| v.as_object().cloned().unwrap();
         assert!(scope.matches(&doc(json!({"created_by": me.to_string()}))));

@@ -21,6 +21,10 @@ static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder().connect_timeout(Duration::from_secs(5)).timeout(crate::db::IDLE_IN_TRANSACTION / 2).build().unwrap_or_default()
 });
 
+/// The renderer's office route (S7-P2): never inside a transaction, so it gets its minute.
+static OFFICE: LazyLock<reqwest::Client> =
+    LazyLock::new(|| reqwest::Client::builder().connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(60)).build().unwrap_or_default());
+
 /// A `multipart/form-data` body: the page as `index.html` (with `header.html` and `footer.html` when there are some),
 /// then form fields.
 fn form(boundary: &str, files: &[(&str, &str)], fields: &[(&str, &str)]) -> Vec<u8> {
@@ -128,7 +132,27 @@ impl Kernel {
             &[Some(("index.html", html)), header.map(|h| ("header.html", h)), footer.map(|f| ("footer.html", f))].into_iter().flatten().collect::<Vec<_>>(),
             &fields,
         );
-        convert(url, boundary, body).await
+        convert(&CLIENT, url, boundary, body).await
+    }
+
+    /// An office file (a document, sheet or deck) as a PDF, through the renderer's LibreOffice route
+    /// (`{FERRUM_PDF_URL}/forms/libreoffice/convert`). `Invalid` for a file it cannot convert; `Unavailable` without a
+    /// renderer. Never inside a transaction: it may take up to a minute.
+    pub async fn convert_to_pdf(&self, file_name: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+        let live = self.live();
+        let base = live.pdf_url.as_deref().ok_or_else(|| Error::Unavailable("no document converter: FERRUM_PDF_URL is not set".into()))?;
+        // The name only says its type to the converter: nothing that could end the part's header.
+        let name: String = file_name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')).take(100).collect();
+        let name = if name.contains('.') { name } else { format!("file.{name}") };
+        let boundary = format!("ferrum-office-{}", Uuid::now_v7().simple());
+        let mut body = Vec::with_capacity(bytes.len() + 512);
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+                .as_bytes(),
+        );
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        convert(&OFFICE, format!("{}/forms/libreoffice/convert", base.trim_end_matches('/')), boundary, body).await
     }
 }
 
@@ -136,15 +160,18 @@ impl Kernel {
 /// response types nest some fifty deep, and every future that awaits this one must be proved `Send` through them. Since
 /// the `generate` effect (BD-21) put this call inside automations run under the capability gate, reached from MCP and
 /// Studio, that proof passed the compiler's recursion limit (E0275); behind the box it stops here, for every caller.
-fn convert(url: String, boundary: String, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<Vec<u8>>> {
+fn convert(client: &'static reqwest::Client, url: String, boundary: String, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<Vec<u8>>> {
     Box::pin(async move {
-        let mut res = CLIENT
+        let mut res = client
             .post(url)
             .header("content-type", format!("multipart/form-data; boundary={boundary}"))
             .body(body)
             .send()
             .await
             .map_err(|e| Error::Unavailable(format!("PDF renderer unreachable: {e}")))?;
+        if matches!(res.status().as_u16(), 400 | 415 | 422) {
+            return Err(Error::invalid(format!("this file cannot be made into a PDF (the converter answered {})", res.status())));
+        }
         if !res.status().is_success() {
             return Err(Error::Unavailable(format!("PDF renderer answered {}", res.status())));
         }

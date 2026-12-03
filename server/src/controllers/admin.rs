@@ -608,6 +608,22 @@ async fn release_legal_hold(Auth(ctx): Auth, State(app): State<AppContext>, Path
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+// ── quarantined files (S7-P1) ──
+
+async fn quarantined_files(Auth(ctx): Auth, State(app): State<AppContext>) -> ApiResult<Response> {
+    Ok(Json(json!({"files": app_state(&app)?.kernel.quarantined_files(&ctx).await?})).into_response())
+}
+
+#[derive(serde::Deserialize)]
+struct Release {
+    reason: String,
+}
+
+async fn release_file(Auth(ctx): Auth, State(app): State<AppContext>, Path(id): Path<Uuid>, Json(r): Json<Release>) -> ApiResult<Response> {
+    app_state(&app)?.kernel.release_file(&ctx, id, &r.reason).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 // ── segregation of duties ──
 
 async fn list_role_conflicts(Auth(ctx): Auth, State(app): State<AppContext>) -> ApiResult<Response> {
@@ -1022,6 +1038,8 @@ pub fn routes() -> Routes {
         .add("/admin/packages", get(list_packages).post(install))
         .add("/admin/legal-holds", get(legal_holds).post(place_legal_hold))
         .add("/admin/legal-holds/{id}/release", post(release_legal_hold))
+        .add("/admin/files/quarantined", get(quarantined_files))
+        .add("/admin/files/{id}/release", post(release_file))
         .add("/admin/access/explain", get(explain_access))
         .add("/admin/role-conflicts", get(list_role_conflicts).put(set_role_conflict).delete(delete_role_conflict))
         .add("/admin/backfills", get(list_backfills))

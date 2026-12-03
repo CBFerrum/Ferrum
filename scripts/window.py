@@ -110,6 +110,19 @@ def sql_hazards(sql: str) -> list[str]:
         m = re.search(r"\bcreate\s+(?:unique\s+)?index\b(.*?)\bon\s+(?:only\s+)?" + NAME, s)
         if m and m.group(2) not in created and not (no_transaction and re.search(r"\bconcurrently\b", m.group(1))):
             hazard(f"builds an index that {HOLDS} on a table that is not new (`create index concurrently`, in a file that starts with `-- no-transaction`)")
+    # `validate constraint` alone holds nothing, but in one transaction with another change to the same table it scans
+    # under that change's lock (ACCESS EXCLUSIVE for a drop or add constraint) until commit. Flagged whatever a
+    # `window: safe` marker on the other statement says (S7 review L4).
+    if not no_transaction:
+        parts = {}
+        for raw in statements(sql):
+            s = " ".join(re.sub(r"--[^\n]*", " ", raw).split())
+            m = re.match(r"alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?" + NAME + r"\s+(.*)", s)
+            if m:
+                parts.setdefault(m.group(1), []).append(m.group(2))
+        for table, said in parts.items():
+            if table not in created and any(p.startswith("validate constraint") for p in said) and not all(p.startswith("validate constraint") for p in said):
+                found.append(f"validates a constraint that {HOLDS} under the lock another change to {table} takes in the same transaction (validate in a migration of its own)")
     return found
 
 

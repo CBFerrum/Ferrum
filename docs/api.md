@@ -368,11 +368,23 @@ condition or a refusal), the request ends `failed` with `failure` in the action'
 rejection or a recall runs nothing; a transition or a submit of the record does not end the request. Customize lists it
 as `approvals: {"action:implement": …}`.
 
+## The public guard
+
+What a write from someone outside must pass (`crates/kernel/src/guard.rs`, BD-94): `GET /api/auth/guard?tenant=<workspace>&scope=portal.sign_up|portal.code`
+gives `{token, bits}`; the page solves it with `/_shell/v1/guard.js` (`ferrumGuard.solve(token, bits) -> nonce`, in a
+Worker) and sends `guard: {token, nonce, website}` with its write (`website`, the honeypot, stays empty). A challenge
+passes once, from 3 seconds to 2 hours after it was given, only for its workspace and scope; then at most
+`per_network_hour` writes from a network (an IPv6 /64 counts as one) and `per_address_hour` to one address, per scope
+(the workspace setting `public_guard: {bits: 8..24, per_network_hour: 1..1000, per_address_hour: 1..100}`, defaults
+16, 30 and 5). A filled honeypot is answered as if done, and nothing is done. Sign-up needs it; the code request needs it
+only after five wrong codes for the address within the hour (else no code is mailed). Apps guard their own public
+writes with `Kernel::guard_challenge(tenant, scope)` and `Kernel::guard_check(tenant, scope, &Submission)`.
+
 ## Public sign-up
 
 Off unless an administrator turns it on for a portal role: `PUT /api/admin/roles/{role}/signup {domains?: [...], passes?:
 [...]}` (`null` turns it off; refused for a role that is not a portal role). Then someone with no account posts `POST
-/api/auth/code/sign-up {tenant, role, name, email, passes?}` and is mailed a code; the code sign-in (`POST
+/api/auth/code/sign-up {tenant, role, name, email, passes?, guard: {token, nonce, website?}}` and is mailed a code; the code sign-in (`POST
 /api/auth/code/sign-in`) confirms it, and only then are they a portal person of the workspace holding the role, signed
 in. The answer is `{"sent": true}` whether or not the address is someone's: a portal person is sent the usual sign-in
 code instead, anyone else nothing. `domains` (when given) are the e-mail domains it is for; `passes` the names of what a
@@ -1269,6 +1281,11 @@ files_deleted, audit_events_redacted, account_erased, not_searched}`. Legal hold
 `/api/admin/legal-holds` (GET → `{holds}`; POST `{email, reason}` or `{entity, record_id, reason}` →
 `{id}`), `POST /api/admin/legal-holds/{id}/release`. Erasure and deletion answer 409 under one.
 
+Files held back by the malware scanner ([operations](operations.md), *Malware scanning*): `GET
+/api/admin/files/quarantined` → `{files: [{id, file_name, entity, record_id, size, scan_finding, scanned_at}]}`; `POST
+/api/admin/files/{id}/release` `{reason}` → 204 (404 unless held back). Reading one answers 403 `quarantined` to whoever
+may read its record, 404 to anyone else; an upload the scanner refuses answers 422 `malware_found`.
+
 Failed events ([events](events.md)): `GET /api/admin/events/dead?limit=` → `{events: [{id, topic,
 entity, record_id, attempts, last_error, created_at, correlation_id}]}`; `POST
 /api/admin/events/{id}/replay`; `GET /api/admin/webhook-deliveries/dead?limit=` → `{deliveries: [{id,
@@ -1831,8 +1848,8 @@ chat-app messages.
 
 **Channel connections** (administrators): `GET|POST /api/admin/messages/channels`, `PUT|DELETE
 /api/admin/messages/channels/{id}` with `{kind: text | chat, name, description, secrets?, enabled?, replace?}`. One
-enabled for each kind: enabling one where another of its kind is enabled is refused (409 naming that channel, also when
-the other was enabled at the same moment) unless `replace` is true, which turns the other off and names it in the audit
+enabled for each kind: enabling one where another of its kind is enabled is refused (409 `conflict` naming that channel
+in its words and as `other: {id, name}`, also when the other was enabled at the same moment) unless `replace` is true, which turns the other off and names it in the audit
 trail; a save with `enabled: false` touches no other channel; `secrets` (`{name: value}`) are kept in the vault and never read back (left out, they stay).
 `description`: `url`, `method` (POST), `headers`, `body` (a JSON template) or `form` (fields), each a template over
 `to` (international form), `text`, `template_name`, `values`, `language`, `from`, `secret.<name>`, `send` (the

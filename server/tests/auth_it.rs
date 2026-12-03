@@ -623,3 +623,34 @@ fn a_narrowed_key_is_refused_by_every_consumer_but_the_capability_door() {
         assert!(w.k.verify_api_key(&w.pat.key).await.is_ok());
     });
 }
+
+#[test]
+#[serial]
+fn sign_up_needs_a_solved_challenge() {
+    run(async {
+        let w = world("guardup", 9).await;
+        w.k.update_tenant_settings(&w.admin_ctx, json!({"public_guard": {"bits": 8}}).as_object().unwrap()).await.unwrap();
+        let ip = "10.9.9.9";
+        let ask = |guard: Option<Value>| {
+            let mut b = json!({"tenant": w.slug, "role": "Nobody", "name": "Ann", "email": "ann@guardup.test"});
+            if let Some(g) = guard {
+                b["guard"] = g;
+            }
+            b
+        };
+        let (status, body, _) = post_page(&w.host, ip, "/api/auth/code/sign-up", None, ask(None)).await;
+        assert!(status.is_client_error() && body.to_string().contains("challenge"), "no challenge: {status} {body}");
+        let c = w.k.guard_challenge(w.tenant, "portal.sign_up").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(3200)).await;
+        let nonce = (0u64..).map(|n| n.to_string()).find(|n| ferrum_kernel::guard::work_done(&c.token, n, c.bits.into())).unwrap();
+        let forged = json!({"token": format!("{}x", c.token), "nonce": nonce});
+        let (status, body, _) = post_page(&w.host, ip, "/api/auth/code/sign-up", None, ask(Some(forged))).await;
+        assert!(status.is_client_error() && body.to_string().contains("reload"), "a forged challenge: {status} {body}");
+        // Solved, it reaches the sign-up itself (this server mails nothing, so that is what it says), once.
+        let solved = json!({"token": c.token, "nonce": nonce, "website": ""});
+        let (status, body, _) = post_page(&w.host, ip, "/api/auth/code/sign-up", None, ask(Some(solved.clone()))).await;
+        assert!(status == StatusCode::SERVICE_UNAVAILABLE && body.to_string().contains("email"), "past the guard: {status} {body}");
+        let (status, _, _) = post_page(&w.host, ip, "/api/auth/code/sign-up", None, ask(Some(solved))).await;
+        assert_eq!(status, StatusCode::CONFLICT, "spent");
+    });
+}

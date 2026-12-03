@@ -227,7 +227,12 @@ form.addEventListener("submit", async (e) => {
       } else {
         const email = form.elements.email.value.trim();
         if (!email) throw new Error(tr("Your email address?"));
-        await post("/api/auth/code", { tenant, email });
+        const body = { tenant, email };
+        // A solved challenge, when one is ready: after five wrong codes for an address in an hour, only a request that
+        // brings one is mailed a code (crates/kernel/src/guard.rs).
+        if (guard?.nonce && guard.tenant === tenant && Date.now() - guard.at > 3500) body.guard = { token: guard.token, nonce: guard.nonce };
+        guard = null;
+        await post("/api/auth/code", body);
         codeFor = email;
         codeAt = tenant;
         draw();
@@ -388,6 +393,28 @@ async function start() {
 }
 
 /** The fields of the way in chosen: a password, or an emailed code (the address, then the code). */
+// The public guard's challenge for the next code request, solved by guard.js's Worker while the person types. Without
+// one (the vault closed, workers refused) the request goes without it, as before.
+let guard = null;
+function prepareGuard(tenant) {
+  if (!tenant || (guard && guard.tenant === tenant)) return;
+  const mine = (guard = { tenant, at: Date.now() });
+  fetch(`/api/auth/guard?tenant=${encodeURIComponent(tenant)}&scope=portal.code`, { credentials: "same-origin" })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((c) => {
+      if (!c || guard !== mine) return;
+      mine.token = c.token;
+      mine.at = Date.now();
+      const w = new Worker("/_shell/v1/guard.js");
+      w.onmessage = (e) => {
+        mine.nonce = e.data;
+        w.terminate();
+      };
+      w.postMessage({ token: c.token, bits: c.bits });
+    })
+    .catch(() => {});
+}
+
 function draw() {
   const kept = form.elements.workspace?.value;
   fields.replaceChildren();
@@ -423,6 +450,7 @@ function draw() {
     singleSignOn(workspace());
   } else {
     submit.textContent = tr("Email me a code");
+    prepareGuard(workspace());
     switcher(tr("Sign in with a password instead"), () => {
       mode = "password";
       draw();

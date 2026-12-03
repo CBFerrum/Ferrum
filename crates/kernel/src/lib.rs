@@ -41,8 +41,11 @@ pub mod env;
 pub mod error;
 pub mod evidence;
 pub mod export;
+pub mod file_stream;
 pub mod files;
 pub mod gate;
+pub mod guard;
+pub mod helper;
 pub mod hooks;
 pub mod identity;
 pub mod jobs;
@@ -252,6 +255,9 @@ pub struct KernelSettings {
     pub domain_proof: shell::DomainProof,
     /// The DNS servers asked for a domain's record (`FERRUM_DNS_RESOLVERS`); none: the system's.
     pub dns_resolvers: Vec<std::net::SocketAddr>,
+    /// The operator's sandbox command every file helper runs inside, as words (the server reads it from
+    /// [`helper::SANDBOX_FILE`]); none: every helper is refused ([`Kernel::run_helper`]).
+    pub helper_sandbox: Option<Vec<String>>,
 }
 
 impl KernelSettings {
@@ -287,6 +293,7 @@ impl Default for KernelSettings {
             clamd: None,
             clamd_max_bytes: 25 << 20,
             pdf_url: None,
+            helper_sandbox: None,
             public_url: None,
             push_services: webpush::PUSH_SERVICES.iter().map(|s| s.to_string()).collect(),
             push_contact: None,
@@ -341,6 +348,8 @@ pub struct Kernel {
     /// Host names looked up recently → where they lead.
     pub(crate) hosts: DashMap<String, (shell::HostRoute, Option<String>, shell::HostShown, Instant, u64)>,
     pub(crate) files: std::sync::OnceLock<Arc<dyn files::FileStore>>,
+    /// This kernel, for what must own it ([`Kernel::shared`]).
+    me: std::sync::Weak<Kernel>,
     /// The directory workspace, once known (identity.rs).
     pub(crate) directory: std::sync::OnceLock<Uuid>,
     /// The server's VAPID key, once read (webpush.rs).
@@ -528,7 +537,8 @@ impl Kernel {
         let registry = Arc::new(Registry::new(&catalog, Arc::new(full), db.clone()));
         let live = std::sync::RwLock::new(Arc::new(settings.clone()));
         let background = tokio::sync::Semaphore::new(db::background_connections(db.config.max_connections) as usize);
-        let kernel = Arc::new(Kernel {
+        let kernel = Arc::new_cyclic(|me| Kernel {
+            me: me.clone(),
             db,
             booted,
             registry,
@@ -553,6 +563,12 @@ impl Kernel {
         });
         kernel.notice_restore().await?;
         Ok(kernel)
+    }
+
+    /// This kernel, owned: for what must hold it for as long as it lives (a WebDAV file system, which must be
+    /// `'static`).
+    pub fn shared(&self) -> Arc<Kernel> {
+        self.me.upgrade().expect("a kernel is only reached through the Arc it was booted into")
     }
 
     /// Cache invalidation (metadata, users) — every replica that serves requests needs these, or it
@@ -633,6 +649,7 @@ impl Kernel {
         step("telling administrators of narrowed field groups", self.tell_of_narrowed_groups().await);
         step("settling message deliveries that stopped mid-call", self.settle_stalled_messages().await);
         step("the vault's upkeep", vault::upkeep(self).await.map(|_| 0));
+        step("queueing rescans of stored files", self.queue_rescans().await);
         let purged = step("purging events", self.purge_old_events(self.settings.event_retention_days).await)
             + step("purging operation receipts", self.purge_receipts().await)
             + step("blanking the assistant's old tool results", self.purge_tool_results().await)

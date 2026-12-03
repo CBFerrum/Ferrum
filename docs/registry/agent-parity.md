@@ -291,6 +291,7 @@ Doors outside the kernel allowed: 310
 | `server/src/controllers/admin.rs` | POST | `/api/admin/backfills/{package}/{name}/rerun` | `rerun_backfill` | administration |
 | `server/src/controllers/admin.rs` | POST | `/api/admin/close` | `close_workspace` | administration |
 | `server/src/controllers/admin.rs` | POST | `/api/admin/events/{id}/replay` | `replay_event` | administration |
+| `server/src/controllers/admin.rs` | POST | `/api/admin/files/{id}/release` | `release_file` | administration |
 | `server/src/controllers/admin.rs` | POST | `/api/admin/legal-holds` | `place_legal_hold` | administration |
 | `server/src/controllers/admin.rs` | POST | `/api/admin/legal-holds/{id}/release` | `release_legal_hold` | administration |
 | `server/src/controllers/admin.rs` | POST | `/api/admin/pack/install` | `post_pack_install` | administration |

@@ -530,7 +530,7 @@ async fn make(k: &Kernel, job: &Job, ctx: &Ctx) -> Result<Value> {
     // entity's name is: crate::files::FileKind), which their apps hand out their own way.
     let files: Vec<(Uuid, String, String, String, Option<String>, Option<Uuid>, i64)> = sqlx::query_as(
         "select id, file_name, content_type, storage_key, entity, record_id, size_bytes from file_object where tenant_id = $1 \
-           and (entity is null or strpos(entity, '.') = 0) order by id",
+           and (entity is null or strpos(entity, '.') = 0) and scan_status <> 'infected' order by id",
     )
     .bind(ctx.tenant)
     .fetch_all(&mut *tx)
@@ -544,6 +544,15 @@ async fn make(k: &Kernel, job: &Job, ctx: &Ctx) -> Result<Value> {
     .bind(EXPORT_ENTITY)
     .fetch_all(&mut *tx)
     .await?;
+    // What a rescan held back goes nowhere, not even in the workspace's own export (S7-P1): named here.
+    let quarantined: Vec<Value> = sqlx::query_scalar(
+        "select jsonb_build_object('file', id, 'file_name', file_name, 'entity', entity, 'record_id', record_id, 'why', 'quarantined') \
+         from file_object where tenant_id = $1 and scan_status = 'infected' order by id",
+    )
+    .bind(ctx.tenant)
+    .fetch_all(&mut *tx)
+    .await?;
+    let kinds_left_out: Vec<Value> = kinds_left_out.into_iter().chain(quarantined).collect();
     let workspace: (String, String) = sqlx::query_as("select slug, name from tenant where id = $1").bind(ctx.tenant).fetch_one(&mut *tx).await?;
     let carried: Vec<&str> = all
         .schema

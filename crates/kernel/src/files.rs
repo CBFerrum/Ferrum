@@ -158,15 +158,19 @@ impl FileKind {
     pub async fn info(&self, k: &Kernel, tenant: Uuid, file: Uuid) -> Result<FileInfo> {
         self.given(k)?;
         let mut tx = k.db.tenant_tx(tenant).await?;
-        let row: Option<(String, String, i64, String)> =
-            sqlx::query_as("select file_name, content_type, size_bytes, storage_key from file_object where tenant_id = $1 and id = $2 and entity = $3")
+        let row: Option<(String, String, i64, String, String, Option<String>)> = sqlx::query_as(
+            "select file_name, content_type, size_bytes, storage_key, scan_status, scan_finding from file_object where tenant_id = $1 and id = $2 and entity = $3",
+        )
                 .bind(tenant)
                 .bind(file)
                 .bind(&*self.kind)
                 .fetch_optional(&mut *tx)
                 .await?;
         tx.commit().await?;
-        let (name, content_type, size, key) = row.ok_or_else(|| Error::NotFound("file".into()))?;
+        let (name, content_type, size, key, status, finding) = row.ok_or_else(|| Error::NotFound("file".into()))?;
+        if status == "infected" {
+            return Err(crate::scan::quarantined(&name, finding.as_deref()));
+        }
         Ok(FileInfo { name, content_type, size, key })
     }
 
@@ -299,8 +303,9 @@ impl Kernel {
         let key = object_key(ctx.tenant, id);
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
         sqlx::query(
-            "insert into file_object (tenant_id, id, entity, record_id, file_name, content_type, size_bytes, storage_key, sha256, created_by, scan_status, shared) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+            "insert into file_object (tenant_id, id, entity, record_id, file_name, content_type, size_bytes, storage_key, sha256, created_by, scan_status, shared, \
+               scanned_at, scan_signatures) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, case when $11 = 'clean' then now() end, case when $11 = 'clean' then $13::int end)",
         )
         .bind(ctx.tenant)
         .bind(id)
@@ -315,6 +320,7 @@ impl Kernel {
         .bind(scanned)
         // What an outside person uploads is shared by nature (BD-22).
         .bind(ctx.outside)
+        .bind(crate::scan::last_signatures())
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -326,16 +332,22 @@ impl Kernel {
     /// without reading it.
     pub async fn file_info(&self, ctx: &Ctx, id: Uuid) -> Result<FileInfo> {
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
-        let row: Option<(String, String, String, Option<String>, Option<Uuid>, i64, Option<Uuid>, bool)> = sqlx::query_as(
-            "select file_name, content_type, storage_key, entity, record_id, size_bytes, created_by, shared from file_object where tenant_id = $1 and id = $2",
+        type Row = (String, String, String, Option<String>, Option<Uuid>, i64, Option<Uuid>, bool, String, Option<String>);
+        let row: Option<Row> = sqlx::query_as(
+            "select file_name, content_type, storage_key, entity, record_id, size_bytes, created_by, shared, scan_status, scan_finding \
+             from file_object where tenant_id = $1 and id = $2",
         )
         .bind(ctx.tenant)
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
-        let (name, content_type, key, entity, record, size, by, shared) = row.ok_or_else(|| Error::NotFound("file".into()))?;
+        let (name, content_type, key, entity, record, size, by, shared, status, finding) = row.ok_or_else(|| Error::NotFound("file".into()))?;
+        // Who may not read it learns nothing; who may, that it is held back (S7-P1).
         self.may_download_file(ctx, id, entity.as_deref(), record, by, shared).await?;
+        if status == "infected" {
+            return Err(crate::scan::quarantined(&name, finding.as_deref()));
+        }
         Ok(FileInfo { name, content_type, size, key })
     }
 

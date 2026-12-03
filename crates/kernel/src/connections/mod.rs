@@ -1320,6 +1320,14 @@ pub(crate) fn reach_hosts(desc: &Description) -> Vec<String> {
 /// a marker per app and one for `exclusive`, names under `.invalid` that no request can ever reach (conn-owned).
 pub(crate) fn kept_for(desc: &Description) -> Vec<String> {
     let mut hosts = reach_hosts(desc);
+    // Where a sign-in sends them outside the reach (conn-secrets-provider-hosts): the token, registration and
+    // revocation addresses' hosts, as markers no request reaches, so a change of any of them asks for them again.
+    if let Auth::Oauth { provider, .. } = &desc.auth {
+        for url in std::iter::once(&provider.token_url).chain(&provider.registration_url).chain(&provider.revoke_url) {
+            let host = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase()));
+            hosts.push(format!("{}.oauth.invalid", host.unwrap_or_default()));
+        }
+    }
     if desc.exclusive {
         hosts.push("exclusive.invalid".into());
         hosts.extend(desc.apps.iter().map(|a| format!("{a}.app.invalid")));

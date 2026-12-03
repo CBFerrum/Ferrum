@@ -1791,9 +1791,16 @@ async fn enabled_other(tx: &mut Tx, tenant: Uuid, kind: &str, id: Uuid) -> Resul
         .await?)
 }
 
-/// Enabling a channel where `other` is enabled, without `replace`.
-fn refused_by(kind: &str, other: &str) -> Error {
-    Error::Conflict(format!("the {kind} channel \"{other}\" is enabled: turn it off first, or save this one with replace to turn it off"))
+/// Enabling a channel where `other` (id, name) is enabled, without `replace`: a 409 `conflict` whose `pointer` carries
+/// `{"id", "name"}` of the other, which the server answers as `other` (channel-conflict-field).
+fn refused_by(kind: &str, other: Option<(Uuid, String)>) -> Error {
+    let name = other.as_ref().map_or("another", |o| o.1.as_str());
+    Error::Refused {
+        code: "conflict",
+        status: 409,
+        message: format!("the {kind} channel \"{name}\" is enabled: turn it off first, or save this one with replace to turn it off"),
+        pointer: other.as_ref().map(|(id, name)| json!({"id": id, "name": name}).to_string()),
+    }
 }
 
 /// Where a channel's secrets are kept: the platform's, in the workspace.
@@ -2183,7 +2190,7 @@ impl Kernel {
             && let Some((other, other_name)) = enabled_other(&mut tx, ctx.tenant, &input.kind, id).await?
         {
             if !input.replace {
-                return Err(refused_by(&input.kind, &other_name));
+                return Err(refused_by(&input.kind, Some((other, other_name))));
             }
             sqlx::query("update message_channel set enabled = false where tenant_id = $1 and id = $2").bind(ctx.tenant).bind(other).execute(&mut *tx).await?;
             replaced = Some(json!({"id": other, "name": other_name}));
@@ -2209,7 +2216,7 @@ impl Kernel {
                 let mut tx = self.db.tenant_tx(ctx.tenant).await?;
                 let other = enabled_other(&mut tx, ctx.tenant, &input.kind, id).await?;
                 tx.commit().await?;
-                return Err(refused_by(&input.kind, other.map(|o| o.1).as_deref().unwrap_or("another")));
+                return Err(refused_by(&input.kind, other));
             }
             return Err(e.into());
         }
@@ -2821,6 +2828,24 @@ impl Kernel {
             .execute(&mut **tx)
             .await?;
         Ok(right)
+    }
+
+    /// [`Kernel::verify_code`], answering with the proof that `to`'s address answered (APIQ-2): none for a wrong, used
+    /// or expired code, and none for a number (a phone proves no address). The only maker of a
+    /// [`crate::identity::CodeProof`].
+    pub async fn verify_code_proof(&self, tx: &mut Tx, ctx: &Ctx, purpose: &str, to: &Recipient, code: &str) -> Result<Option<crate::identity::CodeProof>> {
+        if !self.verify_code(tx, ctx, purpose, to, code).await? {
+            return Ok(None);
+        }
+        let Some(address) = to.email.as_deref().filter(|_| to.phone.is_none()).map(|e| e.trim().to_lowercase()) else { return Ok(None) };
+        let record = crate::identity::parse_identity_purpose(purpose).map(|(e, id, _, _)| (e, id));
+        Ok(Some(crate::identity::CodeProof { tenant: ctx.tenant, address, purpose: purpose.to_string(), record, at: chrono::Utc::now() }))
+    }
+
+    /// N9's `prove_address` from a proof an app's own confirmation obtained ([`Kernel::verify_code_proof`]): the address
+    /// that answered is proven in this workspace (APIQ-2's twin of the kernel's own writers).
+    pub async fn prove_address_with(&self, tx: &mut Tx, proof: &crate::identity::CodeProof) -> Result<()> {
+        self.prove_address(tx, proof.tenant, &proof.address, "identity_code").await
     }
 }
 

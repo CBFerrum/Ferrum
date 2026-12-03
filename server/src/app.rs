@@ -285,6 +285,9 @@ impl Hooks for App {
                 process_runtime: processes,
                 migrate_at_start: migrate_now,
                 domain_proof,
+                // The operator's sandbox for file helpers, a mounted file, never a setting in the database: whoever
+                // writes it runs a program. Without it every helper is refused.
+                helper_sandbox: ferrum_kernel::helper::sandbox_from(ferrum_kernel::helper::SANDBOX_FILE).map_err(Error::Message)?,
                 ..kernel_live.onto(KernelSettings::default())
             },
             mailer,

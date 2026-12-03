@@ -542,6 +542,14 @@ impl Kernel {
         if !errors.is_empty() {
             return Err(Error::Validation(errors));
         }
+        // A record an outside person makes (or the system makes for them) is theirs by its identity fields (APIQ-2).
+        if ctx.outside && !ctx.user.is_nil() {
+            for f in ent.def.fields.iter().filter(|f| f.identity.is_some()) {
+                if doc.get(&f.name).is_none_or(Value::is_null) {
+                    doc.insert(f.name.clone(), Value::String(ctx.user.to_string()));
+                }
+            }
+        }
         let actor = if !ctx.user.is_nil() { Value::String(ctx.user.to_string()) } else { Value::Null };
         doc.insert("id".into(), json!(id.to_string()));
         doc.insert("docstatus".into(), json!(0));
@@ -1460,6 +1468,10 @@ impl Kernel {
             if f.computed.is_some() || f.rollup.is_some() || ent.target_keeping(k).is_some() || counted(ctx, ent, k) {
                 continue;
             }
+            if !trusted && let Some(why) = identity_refusal(ctx, f, v, old.and_then(|o| o.get(k)), old.is_none()) {
+                errors.push(FieldError::new(k, why));
+                continue;
+            }
             if read_only(ent, f, stored.as_ref(), None, &user) && !ctx.is_system && !trusted {
                 if let Some(m) = refusal(f, v, old.and_then(|o| o.get(k))) {
                     errors.push(FieldError::new(k, m));
@@ -1573,6 +1585,7 @@ impl Kernel {
             // A row as stored, for its fields' `read_only_if` and its own rows' (a new row has none stored).
             let stored = (!base.is_empty() && (!cent.exprs.read_only_if.is_empty() || !cent.children.is_empty()))
                 .then(|| cent.cel_view(&Value::Object(base.clone()), &ctx.schema));
+            let new_row = base.is_empty();
             let mut row = base;
             for (k, v) in r {
                 if k == "id" || k == "idx" || k.starts_with('_') {
@@ -1583,6 +1596,10 @@ impl Kernel {
                     continue;
                 };
                 if f.computed.is_some() || f.rollup.is_some() {
+                    continue;
+                }
+                if !trusted && let Some(why) = identity_refusal(ctx, f, v, row.get(k), new_row) {
+                    errors.push(FieldError::new(k, why).at(&path));
                     continue;
                 }
                 if read_only(cent, f, stored.as_ref(), stored_parent, &user) && !ctx.is_system && !trusted {
@@ -1997,6 +2014,26 @@ fn read_only(ent: &EffEntity, f: &FieldDef, stored: Option<&Value>, parent: Opti
 /// What a person is told when `read_only_if` turns their change away: the field's `read_only_message`, when the
 /// field is read-only only by its condition and the value sent differs from the one stored (both normalised, so a
 /// form sending the whole record back unchanged passes). `None`: the input is ignored, as before.
+
+/// Who writes an identity field (A11 2.3.1 rule 12, "Whose records a customer reaches"; APIQ-2): at create, the outside
+/// person it names (or the system acting for them); a member at a screen, who picks the person (their write rights are
+/// asked after this); and [`Kernel::bind_identity`], which writes it itself from a code its address answered. Every
+/// other change of it is refused, the system's included.
+fn identity_refusal(ctx: &Ctx, f: &FieldDef, v: &Value, old: Option<&Value>, creating: bool) -> Option<&'static str> {
+    f.identity.as_ref()?;
+    let given = |x: Option<&Value>| x.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
+    if given(Some(v)) == given(old) {
+        return None;
+    }
+    if creating && ctx.outside && given(Some(v)) == Some(ctx.user.to_string()) {
+        return None;
+    }
+    if ctx.at_screen() && !ctx.outside {
+        return None;
+    }
+    Some("this field says whose record it is: it is set when its person makes the record, by a member at a screen, or by a code its address answers")
+}
+
 fn refusal<'a>(f: &'a FieldDef, sent: &Value, stored: Option<&Value>) -> Option<&'a str> {
     let m = f.read_only_message.as_deref().filter(|_| !f.read_only && !matches!(f.ftype, FieldType::Table | FieldType::Secret))?;
     let stored = normalize(f, stored.unwrap_or(&Value::Null)).ok();

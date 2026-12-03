@@ -8,6 +8,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Form, Json};
 use ferrum_kernel::auth::{Session, SignIn};
+use ferrum_kernel::guard::{Submission, Verdict};
 use ferrum_kernel::identity::DIRECTORY;
 use ferrum_kernel::portal_signup::SignupRequest;
 use ferrum_kernel::shell::StepUp;
@@ -252,6 +253,62 @@ async fn login_second_factor(State(app): State<AppContext>, headers: HeaderMap, 
 struct SendCodeReq {
     tenant: String,
     email: String,
+    /// The page's solved challenge (`GET /api/auth/guard`): needed only after five wrong codes for the address within
+    /// the hour (A11 D10), when no code is mailed without it.
+    #[serde(default)]
+    guard: Option<GuardAnswer>,
+}
+
+/// A public write's answer to its page's challenge (ferrum_kernel::guard): the token, the proof of work's nonce, and
+/// the honeypot field a person never sees.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct GuardAnswer {
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    nonce: String,
+    #[serde(default)]
+    website: Option<String>,
+}
+
+/// The scopes a sign-in page asks a challenge for.
+const GUARDED: [&str; 2] = ["portal.sign_up", "portal.code"];
+
+#[derive(Deserialize)]
+struct GuardQuery {
+    tenant: String,
+    scope: String,
+}
+
+/// `GET /api/auth/guard?tenant=<workspace>&scope=portal.sign_up|portal.code`: a challenge for the sign-in page's public
+/// write, which `/_shell/v1/guard.js` solves while the person types.
+async fn guard_challenge(State(app): State<AppContext>, headers: HeaderMap, Query(q): Query<GuardQuery>) -> ApiResult<Response> {
+    let st = app_state(&app)?;
+    st.login_limiter.check_from(&headers, &crate::extract::named_workspace(&st.kernel, &q.tenant).await).await?;
+    if !GUARDED.contains(&q.scope.as_str()) {
+        return Err(ApiError(Error::field("scope", "portal.sign_up or portal.code")));
+    }
+    let tenant = guarded_workspace(&st.kernel, &q.tenant).await?;
+    Ok(Json(st.kernel.guard_challenge(tenant, &q.scope).await?).into_response())
+}
+
+/// The workspace a guarded sign-in route names.
+async fn guarded_workspace(k: &Kernel, slug: &str) -> ApiResult<Uuid> {
+    let slug = slug.trim().to_ascii_lowercase();
+    if slug.is_empty() || slug.len() > 63 || slug == DIRECTORY {
+        return Err(ApiError(Error::field("tenant", "names no workspace")));
+    }
+    Ok(k.tenant_by_slug(&slug).await.map(|(id, _)| id).map_err(|_| Error::NotFound("workspace".into()))?)
+}
+
+/// Checks `answer` for a public write in `scope` that will message `address`: whether it is a person's (`Pass`) or the
+/// honeypot was filled (`Spam`: the caller answers as if it had done the write, and does nothing).
+async fn guarded(k: &Kernel, headers: &HeaderMap, slug: &str, scope: &str, answer: &GuardAnswer, address: &str) -> ApiResult<Verdict> {
+    let tenant = guarded_workspace(k, slug).await?;
+    let ip = client_ip(headers);
+    let s = Submission { token: &answer.token, nonce: &answer.nonce, honeypot: answer.website.as_deref(), client_ip: &ip, address: Some(address) };
+    Ok(k.guard_check(tenant, scope, &s).await?)
 }
 
 /// The least an answer to "email me a code" takes, so how long it takes says nothing about the
@@ -267,7 +324,17 @@ async fn send_code(State(app): State<AppContext>, headers: HeaderMap, Json(req):
         return Err(ApiError(Error::field("tenant", "names no workspace")));
     }
     let until = tokio::time::Instant::now() + CODE_ANSWER;
-    let sent = st.kernel.send_sign_in_code(&req.tenant, &req.email).await;
+    let sent = async {
+        let solved = match &req.guard {
+            Some(g) => match guarded(&st.kernel, &headers, &req.tenant, "portal.code", g, &req.email).await? {
+                Verdict::Pass => true,
+                Verdict::Spam => return Ok(()),
+            },
+            None => false,
+        };
+        Ok::<_, ApiError>(st.kernel.send_sign_in_code_guarded(&req.tenant, &req.email, solved).await?)
+    }
+    .await;
     tokio::time::sleep_until(until).await;
     sent?;
     Ok(Json(json!({"sent": true})).into_response())
@@ -287,8 +354,28 @@ pub async fn sign_up_with_code(k: &Kernel, req: &SignupRequest, network: &str) -
     Ok(json!({"sent": true}))
 }
 
-async fn sign_up(State(app): State<AppContext>, headers: HeaderMap, Json(req): Json<SignupRequest>) -> ApiResult<Response> {
+/// What `POST /api/auth/code/sign-up` takes: [`SignupRequest`]'s fields and the page's solved challenge (S4-P5),
+/// which it needs.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignUpBody {
+    tenant: String,
+    role: String,
+    name: String,
+    email: String,
+    #[serde(default)]
+    passes: Map<String, Value>,
+    #[serde(default)]
+    guard: Option<GuardAnswer>,
+}
+
+async fn sign_up(State(app): State<AppContext>, headers: HeaderMap, Json(body): Json<SignUpBody>) -> ApiResult<Response> {
     let st = app_state(&app)?;
+    let req = SignupRequest { tenant: body.tenant, role: body.role, name: body.name, email: body.email, passes: body.passes };
+    let answer = body.guard.ok_or_else(|| ApiError(Error::field("guard", "the page's challenge is not solved: reload it and try again")))?;
+    if guarded(&st.kernel, &headers, &req.tenant, "portal.sign_up", &answer, &req.email).await? == Verdict::Spam {
+        return Ok(Json(json!({"sent": true})).into_response());
+    }
     Ok(Json(sign_up_with_code(&st.kernel, &req, &crate::extract::client_net(&headers)).await?).into_response())
 }
 
@@ -1340,6 +1427,7 @@ pub fn routes() -> Routes {
         .add("/code", post(send_code))
         .add("/code/sign-in", post(sign_in_with_code))
         .add("/code/sign-up", post(sign_up))
+        .add("/guard", get(guard_challenge))
         .add("/sso", get(sso_options))
         .add("/sso/start", post(sso_start))
         .add("/sso/finish", post(sso_finish))
