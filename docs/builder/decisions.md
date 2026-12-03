@@ -2313,12 +2313,16 @@ stranger from writing into a record by naming it.
 
 Decided 3 December 2026 (S14-2, `gapclose/design/S14-S15-S16.md` A2.2; the independent read `gapclose/reports/S14-review.md`).
 
-* **Built and off**: S14-2 lands switched off (the kernel's `chat_answers`, turned on only by the test kit through the
-  feature `chat-answers`; no setting, environment or package reaches it). The fourth independent pass found that the
-  automation's author still picks the operation and destination of a token-carrying call, so a token can be sent where an
-  administrator who knows the signing secret reads it, and editing `operations` resets nothing. S14-2b turns it on: a
-  declared send (`act.send`) whose destination only the platform sets, `operations` in the reset list, and an
-  identity-only sign-in for members' links (L-e).
+* **On since S14-2b** (S14-2 landed switched off): the fourth independent pass found that the automation's author picked
+  the operation and destination of a token-carrying call, so a token could be sent where an administrator who knows the
+  signing secret reads it, and editing `operations` reset nothing. Now a connection that takes answers declares its one
+  send (`act.send`): an operation declaring the inputs `account` and `token`, both set by the platform (the person's own
+  account, the token); an automation gives only its other declared inputs, and a `call` with a token to any other
+  operation, or giving `account` or `token`, is refused when the automation is saved and again when it runs. Members
+  link with an identity-only sign-in (`act.identify`: its own authorize and token addresses and scopes, the account at
+  `account_at`, the connection's client), never the connection's own sign-in (at some providers an install); an
+  administrator links their own account the same way (`POST /api/connections/{id}/connect?link=true`), apart from the
+  workspace's sign-in.
 
 * **What a token is**: one person's single-use grant to run one capability that changes something, on one record (its
   fixed `input.id`), the answer giving only the inputs left open (never an id). Only its SHA-256 is kept; at most 30 days.
@@ -2328,8 +2332,9 @@ Decided 3 December 2026 (S14-2, `gapclose/design/S14-S15-S16.md` A2.2; the indep
   (`act.accounts` naming itself, `conn_token.connected_by` the person); a link keeps the account's id, never the member's
   provider tokens. `accounts` naming another connection is refused when it is saved, when a token is made and when an
   answer comes. One live token per call, by a unique index; the call key comes from the run and step.
-* **A connection moved is a connection reset**: changing its hosts or address, verification, secrets or provider uses up
-  every live token and removes members' links in the same transaction.
+* **A connection moved is a connection reset**: changing its hosts or address, verification, secrets, provider or
+  operations (the send among them; `act.send` and `act.identify` sit in `inbound`) uses up every live token and removes
+  members' links in the same transaction.
   Nothing makes one on request or for another person (the design's `action_token` effect and `issue_action_token` for
   apps are not offered). It is bound to that connection and that account.
 * **Narrower than the design**: `for` is required (ITSM's "Take it" in a shared channel mints one per person instead),
@@ -2341,9 +2346,12 @@ Decided 3 December 2026 (S14-2, `gapclose/design/S14-S15-S16.md` A2.2; the indep
   the use back.
 * **Kept nowhere**: the inbound call is stored with the digest in the token's place and every other token-shaped text
   masked; a queued call's job keeps the request, not the token; logs, captures and what a call gives back mask it.
-* **The residual, plainly**: an administrator who changes the connection AND then gets a member to link their account
-  again can answer as that member. The change is on the administration trail; every answer's audit line names the
-  connection. Admins link no account of their own to such a connection (connecting it is the workspace's sign-in).
+* **The residual, plainly**: an administrator who holds the signing secret can answer as a linked member only with a
+  token sent to that member, so only by reading what was sent to the member's own account (their direct messages at the
+  provider), or by rewriting the send (which removes every link) and then getting members to link again. Every change
+  to the connection is on the administration trail; every answer's audit line names the connection. Rotating the signing
+  secret (a reset) ends a departed administrator's reach. Not checked: whether `act.identify` asks the provider for more
+  than who someone is (its scopes are the description's), nor where the send's free inputs are written in its templates.
 * `ferrum.approval.decide` (the design's) is not built here: nothing waiting on S14 needs it.
 ## BD-96. The public guard: one challenge, once, with work, and hourly limits
 
