@@ -401,6 +401,8 @@ Doors outside the kernel allowed: 310
 | `server/src/controllers/auth.rs` | POST | `/api/auth/step-up/provider` | `step_up_provider` | identity |
 | `server/src/controllers/auth.rs` | POST | `/api/auth/step-up/provider/finish` | `step_up_provider_finish` | identity |
 | `server/src/controllers/auth.rs` | POST | `/api/auth/token` | `page_token` | identity |
+| `server/src/controllers/callbacks.rs` | POST | `/api/callbacks/{package}/{name}` | `callback` | protocol: an outside service's installation-wide callback |
+| `server/src/controllers/capabilities.rs` | POST | `/api/capabilities/{id}/invoke` | `invoke` | operation: invoke_capability |
 | `server/src/controllers/client_api.rs` | POST | `/api/pk/{key}/capabilities/{id}/invoke` | `invoke` | protocol: the customer door (a customer-facing app with a publishable key; the catalog operations through the gate) |
 | `server/src/controllers/client_api.rs` | POST | `/api/pk/{key}/customer/code` | `customer_code` | identity |
 | `server/src/controllers/client_api.rs` | POST | `/api/pk/{key}/customer/logout_all` | `customer_logout_all` | identity |
@@ -537,6 +539,9 @@ Doors outside the kernel allowed: 310
 | `server/src/controllers/system.rs` | POST | `/api/files/uploads/{id}/complete` | `complete_upload` | debt |
 | `server/src/controllers/system.rs` | POST | `/api/tenants` | `create_tenant` | administration |
 | `server/src/controllers/system.rs` | PUT | `/api/files/uploads/{id}/parts/{offset}` | `upload_part` | debt |
+| `server/src/controllers/webhooks.rs` | DELETE | `/api/webhooks/{id}` | `remove` | administration |
+| `server/src/controllers/webhooks.rs` | POST | `/api/webhooks` | `create` | administration |
+| `server/src/controllers/webhooks.rs` | POST | `/api/webhooks/{id}/deliveries/{delivery}/replay` | `replay` | administration |
 | `server/src/controllers/work.rs` | DELETE | `/api/away` | `clear_away` | collaboration |
 | `server/src/controllers/work.rs` | POST | `/api/away` | `set_away` | collaboration |
 | `sign:src/site.rs` | POST | `["signing", t, "code"]` | `signing::send_code` | public |

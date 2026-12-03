@@ -1932,6 +1932,12 @@ impl Kernel {
         if let (Some(a), Some(o), Some(n)) = (audit_action.strip_prefix("workflow:"), old, new) {
             payload["transition"] = json!({"action": a, "from": o.get("workflow_state"), "to": n.get("workflow_state"), "by": payload["actor"]});
         }
+        // Which people's webhooks may hear of a deletion: decided here, while it is the record it was (S14-1), and kept
+        // beside the event, not in it.
+        let readers = match (event, old) {
+            ("deleted", Some(o)) => crate::webhooks::readers_of_deleted(self, tx, ctx.tenant, ent, o).await?,
+            _ => Vec::new(),
+        };
         if let Some(d) = new.or(old) {
             let v = Value::Object(d.clone());
             let size = |v: &Value| serde_json::to_vec(v).map(|b| b.len()).unwrap_or(usize::MAX);
@@ -1955,7 +1961,7 @@ impl Kernel {
             legal_entity: new.or(old).and_then(|d| uuid_of(d.get("company"))),
             version: version.map(|v| v as i32),
         };
-        outbox::enqueue_change(tx, ctx.tenant, &format!("{}.{event}", ent.def.name), source, payload).await
+        outbox::enqueue_change_with(tx, ctx.tenant, &format!("{}.{event}", ent.def.name), source, payload, &readers).await
     }
 
     /// Raises `event` on record `id` (`doc`, unchanged) that is about something besides a change of the record: in its

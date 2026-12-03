@@ -11,6 +11,9 @@ saml = ["ferrum-saml/xmlsec"]
 # Agents (crate::agent, gapclose/design/A2-A3-agents.md): until their checks have all landed (AG-9 deletes this), only a
 # build with this feature admits an agent's credential. Only the test kit names it; the release image never does.
 agents-preview = []
+# Answers from chat (S14-2, crate::action_token): built and off until S14-2b (a declared send). Only the test kit names it,
+# and even then each kernel turns them on itself (`Kernel::allow_chat_answers`); no setting, environment or package does.
+chat-answers = []
 
 [dependencies]
 ferrum-logic = { path = "../logic" }

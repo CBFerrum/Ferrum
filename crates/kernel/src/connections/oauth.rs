@@ -342,6 +342,15 @@ impl Kernel {
         super::as_owner(ctx, &conn.desc, &conn.name)?;
         let (provider, owner) = oauth(&conn)?;
         let owner_id = match owner {
+            // A connection that takes answers: a member links their own account to it, which says which account is
+            // theirs and nothing more (S14-review M5); its tokens are not kept.
+            Owner::Workspace if conn.desc.inbound_more.act.is_some() && !ctx.is_admin && !ctx.outside && !ctx.user.is_nil() => {
+                if !conn.enabled {
+                    return Err(Error::invalid(format!("the connection {} is turned off", conn.name)));
+                }
+                super::may_use(ctx, None, &conn.desc)?;
+                ctx.user
+            }
             Owner::Workspace if ctx.is_admin => Uuid::nil(),
             Owner::Workspace => return Err(Error::Forbidden("the workspace's account is connected by an administrator".into())),
             Owner::Person if ctx.outside || ctx.user.is_nil() => return Err(Error::Forbidden("a person of the workspace connects their own account".into())),
@@ -671,6 +680,8 @@ impl Kernel {
             _ => None,
         };
         let account = super::at(&seen, account_at).map(|a| a.chars().take(200).collect::<String>());
+        // A member's link to a connection that takes answers keeps their account's id alone, never their tokens.
+        let identity_only = conn.desc.inbound_more.act.is_some() && !owner.is_nil();
         self.vault_open("a sign-in's tokens")?;
         // What the sign-in keeps (`auth.<name>`): this answer's, else what was kept before.
         let names: &[String] = match &conn.desc.auth {
@@ -684,7 +695,10 @@ impl Kernel {
                 kept[n.as_str()] = v.clone();
             }
         }
-        self.keep(tx, &token_place(conn.tenant, conn.id, owner), &json!({"access_token": access, "refresh_token": refresh, "kept": kept}).to_string()).await?;
+        if !identity_only {
+            self.keep(tx, &token_place(conn.tenant, conn.id, owner), &json!({"access_token": access, "refresh_token": refresh, "kept": kept}).to_string())
+                .await?;
+        }
         sqlx::query(
             "insert into conn_token (tenant_id, conn_id, user_id, expires_at, account, status, told, connected_by) values ($1, $2, $3, $4, $5, 'connected', false, $6) \
              on conflict (tenant_id, conn_id, user_id) do update set expires_at = excluded.expires_at, \

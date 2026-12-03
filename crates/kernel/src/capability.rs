@@ -614,28 +614,25 @@ impl Kernel {
     /// The events processes can start on or wait for: each readable entity's own, and those packages
     /// declare. `topic` is what the outbox carries.
     pub fn events(&self, ctx: &Ctx) -> Vec<Value> {
+        let mut out: Vec<Value> = crate::webhooks::record_events(ctx)
+            .into_iter()
+            .map(|e| {
+                json!({
+                    "id": format!("{}.{}.{}", e.package, snake(&e.entity), e.kind),
+                    "topic": format!("{}.{}", e.entity, e.kind),
+                    "entity": e.entity,
+                    "label": format!("{} {}", e.label, e.kind),
+                })
+            })
+            .collect();
+        out.extend(self.package_events(ctx));
+        out.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        out
+    }
+
+    /// The events the workspace's packages declare that the caller may hear of (one about an entity it may read).
+    pub fn package_events(&self, ctx: &Ctx) -> Vec<Value> {
         let mut out = vec![];
-        for ent in ctx.schema.entities.values() {
-            if ent.def.kind == EntityKind::Child || ctx.perms.access(&ent.def.name, Action::Read) == Access::None {
-                continue;
-            }
-            // `opened`: a signed link to the record first acted on by its visitor (BD-38), any entity's.
-            let mut kinds = vec!["created", "updated", "deleted", "opened"];
-            if ent.def.submittable {
-                kinds.extend(["submitted", "cancelled"]);
-            }
-            if ent.workflow.is_some() {
-                kinds.push("transitioned");
-            }
-            for kind in kinds {
-                out.push(json!({
-                    "id": format!("{}.{}.{kind}", ent.package, snake(&ent.def.name)),
-                    "topic": format!("{}.{kind}", ent.def.name),
-                    "entity": ent.def.name,
-                    "label": format!("{} {kind}", ent.def.label),
-                }));
-            }
-        }
         for name in &ctx.schema.packages {
             let Some(p) = self.registry.catalog().package(name).cloned() else { continue };
             for ev in &p.manifest.events {
