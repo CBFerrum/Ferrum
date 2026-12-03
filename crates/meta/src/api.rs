@@ -195,11 +195,80 @@ fn identity_problem(e: &EntityDef, f: &crate::FieldDef, i: &Identity) -> Option<
 /// The gate codes a refusal's own words may replace (docs/logic/capabilities.md, "Refusals").
 pub const REFUSAL_CODES: &[&str] = &["schema_invalid", "forbidden", "capability_unavailable", "input_changed", "not_found", "conflict", "invalid"];
 
-/// Whether A3 classes action `a` on `e` `decides` (A11 2.3.1 rule 1, API-1b): its contract's `agent.decides`, or its
-/// entity's `agent` block deciding on every operation.
-pub fn decides(e: &EntityDef, a: &ActionDef) -> bool {
+/// Whether A3 classes action `a` on `e` `decides` (A11 2.3.1 rule 1, API-1b, review M1), as `agents::effects_classes`
+/// does but on the packages as they load: its contract's `agent.decides`, its entity's block deciding on every
+/// operation, or its effects setting a field a block lists under `decides`, or taking (by `invoke`) a transition that
+/// names roles or keeps a creator out, or another action that decides. Past four calls deep: deciding (the cautious class).
+pub(crate) fn decides(all: &Loaded, e: &EntityDef, a: &ActionDef) -> bool {
+    decides_at(all, e, a, 0)
+}
+
+fn decides_at(all: &Loaded, e: &EntityDef, a: &ActionDef, depth: u8) -> bool {
     a.contract.as_ref().and_then(|c| c.agent.as_ref()).and_then(|g| g.decides) == Some(true)
-        || e.agent.as_ref().and_then(|b| b.decides.as_ref()) == Some(&crate::agents::Decides::All(true))
+        || sets_deciding(e, None)
+        || effects_decide(all, e, &a.effects, depth)
+}
+
+/// Whether setting `values` on a record of `e` decides by its `agent` block (none: only a block deciding on all).
+fn sets_deciding(e: &EntityDef, values: Option<&Value>) -> bool {
+    match e.agent.as_ref().and_then(|b| b.decides.as_ref()) {
+        Some(crate::agents::Decides::All(all)) => *all,
+        Some(crate::agents::Decides::Fields(f)) => values.and_then(Value::as_object).is_some_and(|v| f.iter().any(|x| v.contains_key(x))),
+        None => false,
+    }
+}
+
+fn effects_decide(all: &Loaded, e: &EntityDef, effects: &[Value], depth: u8) -> bool {
+    if effects.is_empty() {
+        return false;
+    }
+    if depth > 4 {
+        return true;
+    }
+    let entity = |n: &str| all.entities.get(n).map(|(_, d)| d);
+    let linked = |l: &str| e.fields.iter().find(|f| f.name == l).and_then(|f| f.to.as_deref()).and_then(entity);
+    effects.iter().any(|fx| {
+        let s = |k: &str| fx.get(k).and_then(Value::as_str);
+        match s("type").unwrap_or_default() {
+            "set_fields" | "append_line" | "set_line" | "copy_lines" => sets_deciding(e, fx.get("values")),
+            "update_linked" => s("link").and_then(linked).is_some_and(|t| sets_deciding(t, fx.get("values"))),
+            "create_document" => s("entity").and_then(entity).is_some_and(|t| sets_deciding(t, fx.get("values"))),
+            "find" => s("entity").and_then(entity).is_some_and(|t| ["create", "update"].iter().any(|k| fx.get(*k).is_some_and(|v| sets_deciding(t, Some(v))))),
+            "invoke" => s("capability").is_some_and(|id| invoked_decides(all, id, depth + 1)),
+            "for_each" => {
+                let over = s("entity").and_then(entity).or_else(|| s("link").and_then(linked)).unwrap_or(e);
+                let inner = fx.get("effects").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+                effects_decide(all, over, inner, depth + 1)
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Whether the capability `{package}.{entity}.{operation}` an effect invokes decides: a transition naming roles or
+/// keeping a creator out (unless it says `decides: false`), an action that decides, or any operation of an entity whose
+/// block decides on all. A capability no loaded package names (the platform's own) decides nothing here.
+fn invoked_decides(all: &Loaded, id: &str, depth: u8) -> bool {
+    let mut parts = id.splitn(3, '.');
+    let (Some(pkg), Some(ent), Some(op)) = (parts.next(), parts.next(), parts.next()) else { return false };
+    let squash = |n: &str| n.to_lowercase().replace('_', "");
+    let Some((name, e)) = all.entities.iter().find(|(n, (owner, _))| owner == pkg && squash(n) == squash(ent)).map(|(n, (_, d))| (n, d)) else {
+        return false;
+    };
+    if let Some(t) = op.strip_prefix("transition.") {
+        let gated = all
+            .packages
+            .values()
+            .flat_map(|p| &p.manifest.workflows)
+            .filter(|w| &w.entity == name)
+            .flat_map(|w| &w.transitions)
+            .any(|x| x.action == t && (!x.roles.is_empty() || x.not_creator || !x.not_creator_of.is_empty()) && x.decides != Some(false));
+        return gated || sets_deciding(e, None);
+    }
+    match e.actions.iter().find(|a| a.name == op) {
+        Some(a) => decides_at(all, e, a, depth),
+        None => sets_deciding(e, None),
+    }
 }
 
 /// The packages no caller outside the workspace reaches (A11 2.3.1 rule 1, 2.9 R3): each holding an `internal` entity,
@@ -322,7 +391,7 @@ pub(crate) fn check_package(all: &Loaded, name: &str, p: &Package) -> Result<(),
                 e.name
             ));
         }
-        if audience_of(a) != Audience::Staff && decides(e, a) {
+        if audience_of(a) != Audience::Staff && decides(all, e, a) {
             return Err(format!(
                 "{}action {} on {}: an operation that decides (its agent block) faces staff only",
                 if overlay { format!("overlay on {}: ", e.name) } else { String::new() },
@@ -593,7 +662,7 @@ fn outside_calls(all: &Loaded, package: &str, e: &EntityDef, o: &OutsideCalls) -
         if !(op == "create" || op == "read" || e.actions.iter().any(|a| &a.name == op)) {
             return Err(format!("operation {op} is create, read or an action of {} its package declares", e.name));
         }
-        if e.actions.iter().any(|a| &a.name == op && decides(e, a)) {
+        if e.actions.iter().any(|a| &a.name == op && decides(all, e, a)) {
             return Err(format!("operation {op} decides: never called for outside"));
         }
     }

@@ -379,6 +379,36 @@ fn audience_on_an_operation_a3_classes_decides_is_refused() {
         false,
     )
     .expect("decides: false faces customers");
+    // Review M1: classed as A3 classes it, not by the contract's flag alone. The shop with `from` and `to` in its
+    // entities and `manifest` appended to its manifest.
+    let with = |edits: &[(&str, &str)], manifest: &str| {
+        let mut e = SHOP.to_string();
+        for (from, to) in edits {
+            assert!(e.contains(from), "the fixture holds {from}");
+            e = e.replacen(from, to, 1);
+        }
+        Catalog::from_packages(vec![core(), package(&format!("{MANIFEST}{manifest}"), &e)?]).map_err(|e| e.to_string())
+    };
+    let block = (
+        "  kind: document\n  fields:\n    - {name: currency, label: Currency, type: data}\n",
+        "  kind: document\n  agent: {money: false, decides: [currency], sends: false}\n  fields:\n    - {name: currency, label: Currency, type: data}\n    - {name: workflow_state, label: State, type: data}\n",
+    );
+    let adds = "      params: [{name: qty, label: Qty, type: int}]\n";
+    // Its effects set a field the entity's block says decides (the contract says it decides nothing).
+    let sets = |field: &str| format!("{adds}      effects: [{{type: set_fields, values: {{{field}: \"'EUR'\"}}}}]\n");
+    let e = with(&[block, (adds, &sets("currency"))], "").map(|_| ()).unwrap_err();
+    assert!(e.contains("decides") && e.contains("add_item"), "{e}");
+    with(&[block, (adds, &sets("workflow_state"))], "").expect("an effect setting a field that decides nothing faces customers");
+    // Its effects take a transition that names roles.
+    let flow = |roles: &str| {
+        format!(
+            "workflows:\n  - {{name: cart_flow, entity: Cart, initial_state: Open, states: [{{name: Open}}, {{name: Approved}}], transitions: [{{action: approve, from: Open, to: Approved, roles: {roles}}}]}}\n"
+        )
+    };
+    let takes = format!("{adds}      effects: [{{type: invoke, capability: shop.cart.transition.approve}}]\n");
+    let e = with(&[(adds, &takes)], &flow("[Store Visitor]")).map(|_| ()).unwrap_err();
+    assert!(e.contains("decides") && e.contains("add_item"), "{e}");
+    with(&[(adds, &takes)], &flow("[]")).expect("a transition naming no role decides nothing");
 }
 
 #[test]
