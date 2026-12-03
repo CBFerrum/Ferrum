@@ -3982,7 +3982,7 @@ compiled or run when this was written.
 | Events an agent's call queues checked before the answer (AG-6 d) | Built |
 | The money fence, frames and the upload budget (AG-6 e) | Built, with a gap: a money table's currency read through a link to another entity refuses the call |
 | Processes and the tables not fenced before (AG-6 f) | Built |
-| The gate: what runs, what waits for a person, money counted (AG-7) | Built, with gaps: a record's money family follows its links one level; a job's context loaded as a person still decides approvals until the suites move to screens |
+| The gate: what runs, what waits for a person, money counted (AG-7) | Built, with gaps: a record's money family follows its links one level; a person's context loaded outside a request still decides approvals until the suites move to screens |
 | Dry runs and batches under one key (A4-P4) | Built |
 | Comment, assign, tags and amend as operations (AG-8) | Built |
 | The event feed (A4-P5) | Built |
