@@ -283,6 +283,10 @@ pub(crate) fn admits(k: &crate::Kernel, ctx: &Ctx, id: &str) -> crate::error::Re
             return Err(gone(id));
         }
     }
+    // An app switched off is, to every program, an app that is not there (review M3): the same 404 as a missing one.
+    if program.is_some() && owner.as_ref().and_then(|o| levels(k, &ctx.schema).get(o).copied()) == Some(Level::Off) {
+        return Err(gone(id));
+    }
     if audience != Audience::Staff {
         let level = owner.as_ref().and_then(|o| levels(k, &ctx.schema).get(o).copied()).unwrap_or(DEFAULT_LEVEL);
         if program.is_some() && level != Level::Public {

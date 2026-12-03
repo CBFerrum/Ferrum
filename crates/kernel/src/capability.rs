@@ -602,6 +602,10 @@ impl Kernel {
         let found = candidates.into_iter().find(|c| c.id == id).and_then(|c| c.sealed().ok());
         match found {
             Some(c) if allowed_as(ctx, &c, granted) => Ok(c),
+            // A program learns nothing of what is installed from a refusal (review M3): one answer, as `admits` gives.
+            _ if crate::db::Trace::call().is_some_and(|c| c.program) => {
+                Err(Error::Refused { code: "not_found", status: 404, message: format!("there is no operation {id} here"), pointer: None })
+            }
             Some(c) => Err(refused(Code::PermissionDenied, format!("you may not use {}: it needs {}", c.id, c.permissions.join(", ")))),
             None => Err(refused(Code::CapabilityUnavailable, format!("{id} is not installed in this workspace"))),
         }

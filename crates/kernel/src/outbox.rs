@@ -1174,6 +1174,10 @@ impl Kernel {
                 let _turn = self.turn().await.map_err(|e| (None, e.to_string()))?;
                 // Nothing goes out for a sandbox (sandbox.rs).
                 self.outward(d.tenant_id).await.map_err(|e| (None, e.to_string()))?;
+                // Nor for an app switched off for programs (A11 2.5, review M3): ended, not retried.
+                if self.api_event_off(d.tenant_id, &d.topic, d.payload["entity"].as_str()).await.map_err(|e| (None, e.to_string()))? {
+                    return Err((None, crate::api::SWITCHED_OFF.to_string()));
+                }
                 // One whose secret cannot be opened is not sent unsigned: it fails, and says why.
                 self.webhook_secret(d.tenant_id, d.webhook_id).await.map_err(|e| (None, e.to_string()))?
             };
@@ -1198,7 +1202,7 @@ impl Kernel {
                     .await?;
                 }
                 Err((code, err)) => {
-                    let dead = attempts >= WEBHOOK_MAX_ATTEMPTS || err.contains(crate::sandbox::SANDBOX);
+                    let dead = attempts >= WEBHOOK_MAX_ATTEMPTS || err.contains(crate::sandbox::SANDBOX) || err == crate::api::SWITCHED_OFF;
                     sqlx::query(
                         "update webhook_delivery set status = case when $5 then 'dead' else 'pending' end, attempts = $3, \
                          response_code = $4, last_error = $6, next_attempt_at = now() + make_interval(secs => $7), updated_at = now() \
