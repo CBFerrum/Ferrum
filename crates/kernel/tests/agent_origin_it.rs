@@ -97,6 +97,11 @@ actions:
       agent: {money: false, destructive: false, decides: false}
 "#;
 
+/// A ledger its app posts to (its own SQL makes the table).
+const POSTING: &str =
+    "name: OrderPosting\nlabel: Order Posting\nkind: ledger\ntable: origintest_posting\nfields:\n  - {name: amount, label: Amount, type: decimal}\n";
+const POSTING_SQL: &str = "create table origintest_posting (tenant_id uuid not null, id uuid not null, amount numeric, created_at timestamptz not null default now(), primary key (tenant_id, id));";
+
 /// The app's own money table (its manifest's `money_tables`).
 const CREDIT_SQL: &str =
     "create table origintest_credit (tenant_id uuid not null, id uuid not null, amount numeric not null, currency text not null, primary key (tenant_id, id));";
@@ -115,6 +120,8 @@ fn package() -> Package {
         ("entities/order_line.yaml".to_string(), LINE.to_string()),
         ("entities/notice.yaml".to_string(), NOTICE.to_string()),
         ("sql/001_credit.sql".to_string(), CREDIT_SQL.to_string()),
+        ("entities/order_posting.yaml".to_string(), POSTING.to_string()),
+        ("sql/002_posting.sql".to_string(), POSTING_SQL.to_string()),
     ]);
     ferrum_meta::catalog::load_package_files(&files).expect("package")
 }
@@ -396,12 +403,11 @@ fn every_entity_and_child_table_has_the_fence_with_its_entitys_classification() 
     run(async {
         let (kit, ws, _clerk) = workspace("fence-tables").await;
         let schema = kit.k.registry.schema(ws.tenant).await.unwrap();
-        // Not fenced yet, by name, for AG-6's next pieces to empty: workspace (Studio) entities' and ledgers' tables.
-        let not_yet = |e: &ferrum_meta::EffEntity| e.custom || e.def.kind == ferrum_meta::EntityKind::Ledger;
+        // Every table: workspace entities' (custom_record) and ledgers' included since AG-6 f.
         let tables: Vec<String> = schema
             .entities
             .values()
-            .filter(|e| !e.table.is_empty() && !not_yet(e))
+            .filter(|e| !e.table.is_empty())
             .flat_map(|e| std::iter::once(e.table.clone()).chain(e.children.values().map(|c| c.table.clone())))
             .collect();
         let mut tx = kit.k.db.system_tx().await.unwrap();
@@ -963,5 +969,49 @@ fn a_hook_deciding_as_the_system_inside_an_agents_call_is_refused() {
         let r = agent_run(Uuid::now_v7(), &[Class::Transactional], false, k.invoke(&clerk, act(id, "settle", json!({}), "hook-decides-2"))).await;
         refused(r, "agent step", "Order approve would be decides");
         k.run_action(&clerk, "Order", id, "settle", json!({})).await.expect("a person's settle approves as before");
+    });
+}
+
+// ── AG-6 part f: what was not fenced yet (workspace entities' records, ledgers) ──
+
+#[test]
+fn every_kernel_entity_writer_is_guarded_or_fenced() {
+    run(async {
+        let (kit, ws, clerk) = workspace("fence-all").await;
+        let k = &kit.k;
+        let agent = Uuid::now_v7();
+        let wide = [Class::Transactional, Class::Destructive, Class::External, Class::Money];
+        // The kernel's writers inside a run, each under its row guard: create, update, set_values, delete.
+        let id = uid(&agent_run(agent, &wide, false, k.invoke(&clerk, create("Written", "fence-all-1"))).await.expect("insert_row").result);
+        agent_run(agent, &wide, false, k.invoke(&clerk, update(id, "changed", "fence-all-2"))).await.expect("update_row");
+        let delete = Invocation::new("origintest.order.delete", json!({"id": id})).key("fence-all-3");
+        agent_run(agent, &wide, false, k.invoke(&clerk, delete)).await.expect("delete_row");
+        // A workspace's own entity: unclassified, so an agent's change of it is refused by the row guard, and app SQL on
+        // its table (custom_record) by the fence.
+        let admin = at_screen(k, &ws.admin).await;
+        let define = json!({"entity": "XNote", "op": {"op": "define_entity", "entity": {"name": "XNote", "label": "Note", "kind": "master",
+            "fields": [{"name": "body", "type": "data"}]}}});
+        k.batch_customizations(&admin, vec![serde_json::from_value(define).unwrap()], false).await.map_err(|(_, e)| e).expect("a workspace entity");
+        let perm = ferrum_meta::PermissionDef { entity: "XNote".into(), read: true, write: true, create: true, ..Default::default() };
+        k.set_role_permission(&admin, "Clerk", &perm).await.expect("clerks write notes");
+        let clerk = ws.user("clerk2@fence-all.test", &["Clerk"]).await;
+        refused(agent_run(agent, &wide, false, k.insert(&clerk, "XNote", obj(json!({"body": "x"})))).await, "agent step", "would be unclassified");
+        let custom = "insert into custom_record (tenant_id, id, entity) values ($1, $2, 'XNote')";
+        refused(in_run(k, ws.tenant, agent, false, custom, Uuid::now_v7()).await, "agent fence", "only the kernel writes here");
+        // A ledger's table: only the kernel's writers in the call, nothing by queued SQL (guard: ledger-fenced).
+        let posting = "insert into origintest_posting (tenant_id, id, amount) values ($1, $2, 1)";
+        refused(in_run(k, ws.tenant, agent, false, posting, Uuid::now_v7()).await, "agent fence", "only the kernel writes here");
+        refused(in_run(k, ws.tenant, agent, true, posting, Uuid::now_v7()).await, "agent fence", "OrderPosting");
+        // Both carry the fence (guard: custom-fenced).
+        let mut tx = k.db.system_tx().await.unwrap();
+        let fenced: Vec<String> = sqlx::query_scalar(
+            "select c.relname::text from pg_trigger t join pg_class c on c.oid = t.tgrelid where t.tgname = 'ferrum_agent_fence' \
+             and c.relname in ('custom_record', 'origintest_posting') order by 1",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(fenced, ["custom_record", "origintest_posting"], "a custom entity's table and a ledger table carry the fence");
     });
 }

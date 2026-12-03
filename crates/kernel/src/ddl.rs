@@ -70,8 +70,9 @@ fn short_hash(s: &str) -> String {
 /// What this file makes of a catalog, beside the catalog itself: a new version syncs every database
 /// once, though no package changed. 2: indexes in lists' default order. 4: the agents' fence on every entity and child
 /// table (A2-A3 AG-6). 5: the stamp and the claim on every table whose records wait to be sent (AG-6).
-// 6 is N12's (the claim's done list, gapclose/final/platform-needs.md); 7 the money fence on money tables (AG-6 e).
-const DDL_VERSION: u32 = 7;
+// 6 is N12's (the claim's done list, gapclose/final/platform-needs.md); 7 the money fence on money tables (AG-6 e); 8 the
+// fence on workspace entities' records and ledger tables (AG-6 f).
+const DDL_VERSION: u32 = 8;
 
 /// Constraint/index name that fits Postgres' 63-byte limit and is stable.
 fn obj_name(kind: &str, table: &str, cols: &[&str]) -> String {
@@ -557,6 +558,19 @@ pub async fn is_current(db: &Db, catalog: &Catalog) -> Result<bool> {
     Ok(current.as_deref() == Some(fingerprint(catalog).as_str()))
 }
 
+/// The tables the fence holds beside [`managed`]'s and their children's (A2-A3 AG-6 f): `(table, entity, decides)`.
+pub(crate) fn fenced_beside(schema: &Schema) -> Vec<(String, String, &'static str)> {
+    std::iter::once((ferrum_meta::effective::CUSTOM_RECORD_TABLE.to_string(), "custom_record".to_string(), ""))
+        .chain(
+            schema
+                .entities
+                .values()
+                .filter(|e| e.def.kind == EntityKind::Ledger && !e.custom && !e.table.is_empty())
+                .map(|e| (e.table.clone(), e.def.name.clone(), "*")),
+        )
+        .collect()
+}
+
 /// The entities that have tables of their own.
 pub(crate) fn managed(schema: &Schema) -> Vec<&EffEntity> {
     schema.entities.values().map(|e| e.as_ref()).filter(|e| !e.custom && e.def.kind != EntityKind::Child && e.def.kind != EntityKind::Ledger).collect()
@@ -971,6 +985,16 @@ async fn sync_locked(conn: &mut PgConnection, catalog: &Catalog, force: bool) ->
     for pkg in catalog.packages() {
         for m in &pkg.manifest.money_tables {
             ddl.money(m).await?;
+        }
+    }
+    // The fence on the tables `managed()` makes no table for (AG-6 f): `custom_record`, where every workspace entity's
+    // records are (no `agent:` block: no decides, no money, so an agent's change of one is unclassified and needs a person),
+    // and each ledger entity's table once its package's SQL has made it, written only by the kernel's writers in an agent's
+    // call and fenced whole in its queued work, as a money record's lines are.
+    for (table, entity, decides) in fenced_beside(&schema) {
+        let made: bool = sqlx::query_scalar("select to_regclass($1) is not null").bind(&table).fetch_one(&mut *ddl.conn).await?;
+        if made {
+            ddl.fence(&table, &entity, decides, "", "").await?;
         }
     }
 
