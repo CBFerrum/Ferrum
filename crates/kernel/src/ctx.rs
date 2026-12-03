@@ -744,7 +744,9 @@ impl Ctx {
     // `person_only` replaces this once the suites decide through `testkit::at_screen`.
     pub fn decides_as_person(&self, what: &str) -> Result<()> {
         let program = matches!(self.made, Made::Key | Made::Assistant | Made::Automation | Made::Approval | Made::Agent);
-        match program || self.agent.is_some() || crate::db::Trace::agent().is_some() {
+        // Nor the system, an app's own context, or one under a data policy (review M4): what `at_screen` ignores too.
+        let raised = self.is_system || self.app.is_some() || self.egress.is_some();
+        match program || raised || self.agent.is_some() || crate::db::Trace::agent().is_some() {
             true => Err(Error::Refused { code: "at_screen", status: 403, message: format!("{what} is done by a person at a screen"), pointer: None }),
             false => Ok(()),
         }
@@ -1606,6 +1608,18 @@ pub fn local_now(tz: &str) -> chrono::DateTime<chrono::FixedOffset> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review M4: no program decides as a person: the system, an app's context, one under a data policy, a key.
+    #[test]
+    fn decides_as_person_refuses_the_system_apps_and_programs() {
+        let system = Ctx::system(uuid::Uuid::nil(), Arc::new(Schema::default()));
+        let job = Ctx { made: Made::Job, is_system: false, app: None, egress: None, ..system.clone() };
+        assert!(job.decides_as_person("x").is_ok(), "a person's context loaded for work as before");
+        assert!(system.decides_as_person("x").is_err(), "the system (guard: decides-raised)");
+        assert!(Ctx { app: Some("crm".into()), ..job.clone() }.decides_as_person("x").is_err(), "an app's own context");
+        assert!(job.for_provider(Egress::default()).decides_as_person("x").is_err(), "the assistant");
+        assert!(Ctx { made: Made::Key, ..job }.decides_as_person("x").is_err(), "a key");
+    }
 
     fn decl(items: &[(&str, &[&str])]) -> BTreeMap<String, BTreeSet<String>> {
         items.iter().map(|(e, a)| (e.to_string(), a.iter().map(|s| s.to_string()).collect())).collect()
