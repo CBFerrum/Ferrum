@@ -562,8 +562,9 @@ impl Kernel {
                     None => return Err(Error::NotFound("agent request".into())),
                 },
             };
+            // Decided, ended or expired since the page was shown: stale, as the interface says (review N5).
             if r.status != "pending" {
-                return Err(Error::Conflict(format!("this request is {}", r.status)));
+                return Err(refused("stale", 409, format!("this request is {}: reload it", r.status)));
             }
             if r.expires_at <= chrono::Utc::now() {
                 end(&mut tx, ctx.tenant, id, "expired", None, None, None).await?;

@@ -3966,8 +3966,9 @@ undeclared waits for a person.
 A request that waits answers `request: {id, status: "pending", reason, expires_at}` in the call's receipt; asking again
 with the same key answers it as it now stands (`done` with the run's result, `rejected`, `failed` with why, `expired`).
 Whoever decides it (at a screen only) may meet `at_screen` (403: a key, an agent, a job, an automation or the
-assistant), `stale` (409: what the page showed is not what would run, or the agent changed: reload), `conflict` (409:
-decided already, expired, or agents are off now) and, for a business approval asked by a paused agent, `unavailable`
+assistant), `stale` (409: what the page showed is not what would run, the agent changed, or it was decided, ended or expired
+since: reload), `conflict` (409: agents are off now, or money whose amount is known only when it runs and the agent has
+no ceiling to hold it to) and, for a business approval asked by a paused agent, `unavailable`
 (503: nothing was decided; decide again once it is resumed).
 
 **What is built** (4 December 2026, the agents track, branch `gapclose/ag-final-1`). Written; nothing of it had been

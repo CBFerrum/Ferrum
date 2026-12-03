@@ -740,7 +740,7 @@ fn approving_runs_once_as_the_agent_with_the_approver_on_the_receipt() {
         let again = g.call("gatetest.invoice.submit", json!({"id": id}), "approve-0001").await.expect("asked again");
         assert_eq!(again.request.as_ref().and_then(|q| q["status"].as_str()), Some("done"), "{again:?}");
         let screen = at_screen(g.k(), &g.owner).await;
-        refused(g.k().decide_agent_request(&screen, req, true, &g.digest(req).await, None).await, "conflict", "this request is done");
+        refused(g.k().decide_agent_request(&screen, req, true, &g.digest(req).await, None).await, "stale", "this request is done");
     });
 }
 
@@ -871,7 +871,7 @@ fn a_day_bound_request_expires_at_the_end_of_its_day() {
         g.k().maintenance().await.expect("maintenance");
         assert_eq!(g.status(req).await, "expired");
         let screen = at_screen(g.k(), &g.owner).await;
-        refused(g.k().decide_agent_request(&screen, req, true, &g.digest(req).await, None).await, "conflict", "this request is expired");
+        refused(g.k().decide_agent_request(&screen, req, true, &g.digest(req).await, None).await, "stale", "this request is expired");
     });
 }
 
