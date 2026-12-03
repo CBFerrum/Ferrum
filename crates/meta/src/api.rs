@@ -130,6 +130,34 @@ pub fn decides(e: &EntityDef, a: &ActionDef) -> bool {
         || e.agent.as_ref().and_then(|b| b.decides.as_ref()) == Some(&crate::agents::Decides::All(true))
 }
 
+/// The packages no caller outside the workspace reaches (A11 2.3.1 rule 1, 2.9 R3): each holding an `internal` entity,
+/// and each whose manifest declares `money_tables`.
+pub fn floor_packages(schema: &crate::Schema) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = schema.money_packages.clone();
+    out.extend(schema.entities.values().filter(|e| e.def.internal).map(|e| e.package.clone()));
+    out
+}
+
+/// Whether `entity` is on the floor for callers outside (`floor`: [`floor_packages`] of the schema): a ledger, a line,
+/// or an entity of a floor package.
+pub fn floor_entity(schema: &crate::Schema, floor: &BTreeSet<String>, entity: &str) -> bool {
+    schema.entity(entity).is_some_and(|e| matches!(e.def.kind, EntityKind::Ledger | EntityKind::Child) || floor.contains(&e.package))
+}
+
+/// The fields of `e` a caller outside reads (its customer or anyone `api.read` and `api.list` blocks, A11 2.2 "Reads");
+/// none when it declares neither.
+pub fn outside_fields(e: &EntityDef) -> Option<BTreeSet<String>> {
+    let api = e.api.as_ref()?;
+    let mut out = BTreeSet::new();
+    if let Some(r) = &api.read {
+        out.extend(r.fields.iter().cloned());
+    }
+    if let Some(l) = &api.list {
+        out.extend(l.fields.iter().cloned());
+    }
+    (api.read.is_some() || api.list.is_some()).then_some(out)
+}
+
 /// What an operation's `audience` is: its contract's, or staff.
 pub fn audience_of(a: &ActionDef) -> Audience {
     a.contract.as_ref().map(|c| c.audience).unwrap_or_default()

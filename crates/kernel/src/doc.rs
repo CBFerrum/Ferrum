@@ -139,6 +139,8 @@ impl Kernel {
         if ctx.outside && ctx.perms.shared(entity) == Some(true) {
             return Ok(());
         }
+        // Outside people attach nothing to an app's entity but through its declared actions (A11 2.2 R25).
+        crate::api::outside_change(self, ctx, &ent, "attach")?;
         let scope = row_scope(ctx, &ent, Action::Write)?;
         let doc = self.load_marked(tx, ctx, &ent, id, false).await?.ok_or_else(|| Error::NotFound(ent.def.label.clone()))?;
         if !scope.admits(tx, ctx.tenant, &doc).await? {
@@ -163,6 +165,12 @@ impl Kernel {
                     }
                 }
             }
+        }
+        // An outside person on an app's entity reads the fields its customer `api` blocks show and nothing else, by every
+        // path that reads through here (A11 2.2 R25, API-3a); a listed pair keeps today's portal screens for now.
+        if ctx.outside && !ctx.is_system && crate::api::app_entity(self, ent) && !crate::api::portal_undeclared(ctx, &ent.def.name, "read") {
+            let shown = ferrum_meta::api::outside_fields(&ent.def).unwrap_or_default();
+            doc.retain(|k, _| shown.contains(k) || SYSTEM_KEYS.contains(&k.as_str()));
         }
         if ctx.perms.admin {
             return doc;
@@ -519,6 +527,8 @@ impl Kernel {
         let ctx: &Ctx = &held;
         guard_kind(&ent)?;
         ctx.require(entity, Action::Create)?;
+        // Outside people make no record of an app's entity but through its declared actions (A11 2.2 R25).
+        crate::api::outside_change(self, ctx, &ent, "create")?;
         let id = match input.get("id") {
             None | Some(Value::Null) => Uuid::now_v7(),
             Some(v) => uuid_of(Some(v)).ok_or_else(|| Error::field("id", "must be a UUID"))?,
@@ -582,6 +592,7 @@ impl Kernel {
         let held = crate::settings::with(self, ctx, tx, ctx.schema.settings_read(&ent)).await?;
         let ctx: &Ctx = &held;
         guard_kind(&ent)?;
+        crate::api::outside_change(self, ctx, &ent, "write")?;
         let scope = row_scope(ctx, &ent, Action::Write)?;
         let old = self.load_marked(tx, ctx, &ent, id, true).await?.ok_or_else(|| Error::NotFound(ent.def.label.clone()))?;
         if !scope.admits(tx, ctx.tenant, &old).await? {
@@ -826,6 +837,7 @@ impl Kernel {
         if ent.workflow.is_some() && workflow_state.is_none() && !ctx.is_system {
             return Err(Error::invalid("this document is controlled by a workflow; use a workflow action"));
         }
+        crate::api::outside_change(self, ctx, &ent, "submit")?;
         let scope = row_scope(ctx, &ent, Action::Submit)?;
         let old = self.load_marked(tx, ctx, &ent, id, true).await?.ok_or_else(|| Error::NotFound(ent.def.label.clone()))?;
         if !scope.admits(tx, ctx.tenant, &old).await? {
@@ -911,6 +923,7 @@ impl Kernel {
         if ent.workflow.is_some() && workflow_state.is_none() && !ctx.is_system {
             return Err(Error::invalid("this document is controlled by a workflow; use a workflow action"));
         }
+        crate::api::outside_change(self, ctx, &ent, "cancel")?;
         let scope = row_scope(ctx, &ent, Action::Cancel)?;
         let old = self.load_marked(tx, ctx, &ent, id, true).await?.ok_or_else(|| Error::NotFound(ent.def.label.clone()))?;
         if !scope.admits(tx, ctx.tenant, &old).await? {
@@ -982,7 +995,27 @@ impl Kernel {
     pub async fn run_action_tx(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, action: &str, params: &Value) -> Result<Value> {
         // A secret parameter is never shown back, in an error's text either.
         let secrets = self.entity(ctx, entity).ok().and_then(|e| e.def.actions.iter().find(|a| a.name == action).map(|a| a.secret_values(params)));
-        self.action_given(ctx, tx, entity, id, action, params, false).await.map_err(|e| e.redact(&secrets.unwrap_or_default()))
+        let out = self.action_given(ctx, tx, entity, id, action, params, false).await.map_err(|e| e.redact(&secrets.unwrap_or_default()))?;
+        Ok(self.shape_for(ctx, entity, action, out))
+    }
+
+    /// What an action's answer may carry to an outside caller (A11 2.14.5, API-3a): on an app's entity, only what its
+    /// contract's `returns` declares (closed by API-1's rule 2), failing closed; nothing but an approval's handle where it
+    /// declares none. Staff and the app's own work get the answer whole.
+    pub(crate) fn shape_for(&self, ctx: &Ctx, entity: &str, action: &str, out: Value) -> Value {
+        if !ctx.outside || ctx.is_system || out.get("_approval").is_some() {
+            return out;
+        }
+        let Ok(ent) = self.entity(ctx, entity) else { return out };
+        if !crate::api::app_entity(self, &ent) {
+            return out;
+        }
+        match ent.def.actions.iter().find(|a| a.name == action).and_then(|a| a.contract.as_ref()).and_then(|c| c.returns.as_ref()) {
+            Some(returns) => crate::api::shape(returns, &out),
+            // A listed pair keeps today's answer at a portal screen; anything else declared nothing, so carries nothing.
+            None if crate::api::portal_undeclared(ctx, entity, &format!("action:{action}")) => out,
+            None => Value::Null,
+        }
     }
 
     /// Runs action `action` of record `id` as `ctx` with `params` (`approved`: an approval request on it was just
@@ -995,11 +1028,25 @@ impl Kernel {
         let ctx: &Ctx = &held;
         guard_kind(&ent)?;
         let def = ent.def.actions.iter().find(|a| a.name == action).ok_or_else(|| Error::NotFound(format!("action {action}")))?;
+        // An outside person runs on an app's entity only what is declared for them (its contract's audience), or a listed
+        // pair at a portal screen until the app's slice lands (A11 2.2 R25, API-3a).
+        if ctx.outside
+            && !ctx.is_system
+            && crate::api::app_entity(self, &ent)
+            && ferrum_meta::api::audience_of(def) < crate::api::audience(ctx)
+            && !crate::api::portal_undeclared(ctx, &ent.def.name, &format!("action:{action}"))
+        {
+            return Err(Error::Forbidden(format!("'{}' is not offered to people outside the workspace", def.label)));
+        }
         let scope = crate::ctx::action_gate(ctx, &ent, def)?;
         shaped(&def.params, params)?;
         let doc = self.load_marked(tx, ctx, &ent, id, !def.read_only).await?.ok_or_else(|| Error::NotFound(ent.def.label.clone()))?;
         if !scope.admits(tx, ctx.tenant, &doc).await? {
             return Err(Error::NotFound(ent.def.label.clone()));
+        }
+        // The record an outside caller's own action reached is theirs in this request (A11 2.14.2 `held`).
+        if let Some(call) = crate::db::Trace::call().filter(|_| ctx.outside && !ctx.is_system) {
+            call.hold(&ent.def.name, id);
         }
         if !def.docstatus.is_empty() && !def.docstatus.contains(&(docstatus_of(&doc) as i16)) {
             return Err(Error::invalid(format!("'{}' is not available in this document status", def.label)));
@@ -1091,6 +1138,8 @@ impl Kernel {
         let held = crate::settings::with(self, ctx, tx, ctx.schema.settings_read(&ent)).await?;
         let ctx: &Ctx = &held;
         let wf = ent.workflow.clone().ok_or_else(|| Error::invalid(format!("{} has no workflow", ent.def.label)))?;
+        // Outside people move an app's record by its declared actions only (A11 2.2 R25).
+        crate::api::outside_change(self, ctx, &ent, "transition")?;
         let scope = row_scope(ctx, &ent, Action::Read)?;
         let doc = self.load_marked(tx, ctx, &ent, id, true).await?.ok_or_else(|| Error::NotFound(ent.def.label.clone()))?;
         if !scope.admits(tx, ctx.tenant, &doc).await? {

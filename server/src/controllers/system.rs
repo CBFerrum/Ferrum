@@ -217,6 +217,13 @@ async fn metrics(State(app): State<AppContext>, headers: HeaderMap) -> ApiResult
     apps.push_str(&crate::zone::network_metrics_text());
     apps.push_str(&crate::zone::unknown_sign_in_metrics_text());
     apps.push_str(&crate::zone::audit_sink_metrics_text(&st.kernel).await);
+    // API-3a's interim rule (A11 2.2 R25): portal screens kept on pairs an app has not declared yet; each app's slice takes
+    // its pairs to none.
+    apps.push_str(&format!(
+        "# HELP ferrum_portal_undeclared_total Portal requests let through on a pair an app has not declared for customers yet.\n\
+         # TYPE ferrum_portal_undeclared_total counter\nferrum_portal_undeclared_total {}\n",
+        ferrum_kernel::api::portal_undeclared_total()
+    ));
     apps.push_str(&logic);
     apps.push_str(&reads);
     apps.push_str(&deferrals);

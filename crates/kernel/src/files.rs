@@ -446,6 +446,8 @@ impl Kernel {
     /// uploader, or a system context, may attach it.
     pub async fn attach_file_tx(&self, ctx: &Ctx, tx: &mut Tx, id: Uuid, entity: &str, record: Uuid) -> Result<()> {
         self.get_tx(ctx, tx, entity, record, false).await?;
+        // Outside people attach nothing to an app's entity but through its declared actions (A11 2.2 R25).
+        crate::api::outside_change(self, ctx, &*self.entity(ctx, entity)?, "attach")?;
         let attached = sqlx::query(
             "update file_object set entity = $3, record_id = $4 where tenant_id = $1 and id = $2 and entity is null and record_id is null \
              and (created_by = $5 or $6)",

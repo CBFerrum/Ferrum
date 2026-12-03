@@ -267,6 +267,15 @@ impl PermSet {
         self.limit.as_ref().is_none_or(|l| l.sees(entity))
     }
 
+    /// This set with no rule on a floor entity (A11 2.2 R25, 2.9 R3; API-3a): an outside person's, whatever a portal role
+    /// says. Lines (child entities) stay: they are read and written through their record, whose own rule decides.
+    pub fn without_floor(&self, schema: &Schema) -> PermSet {
+        let floor = ferrum_meta::api::floor_packages(schema);
+        let on_floor =
+            |e: &str| schema.entity(e).is_some_and(|x| x.def.kind != ferrum_meta::EntityKind::Child && ferrum_meta::api::floor_entity(schema, &floor, e));
+        PermSet { entities: self.entities.iter().filter(|(e, _)| !on_floor(e)).map(|(e, a)| (e.clone(), a.clone())).collect(), ..self.clone() }
+    }
+
     /// This set, within `limit`.
     pub fn within(&self, limit: Option<Arc<Limit>>) -> PermSet {
         PermSet { limit, ..self.clone() }

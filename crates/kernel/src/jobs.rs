@@ -143,6 +143,10 @@ pub struct Job {
     pub agent_run: Option<String>,
     /// Whether the request that queued it had stepped up (crate::controls::Proof::mark).
     pub step_up: Option<String>,
+    /// The audience of the request that queued it (`customer`, `anyone`; none: staff), by the column's default
+    /// (crate::api, A11 2.14.1): an outside person's work completes as their customer self, marked as their request was.
+    #[sqlx(default)]
+    pub audience: Option<String>,
 }
 
 impl Job {
@@ -176,7 +180,12 @@ impl Job {
     /// The person who asked, with the rights they have now, in the zone they asked from.
     pub async fn creator(&self, k: &Kernel) -> Result<Ctx> {
         let user = self.created_by.ok_or_else(|| Error::Forbidden("this job has nobody behind it".into()))?;
-        let ctx = k.load_ctx_in(self.tenant_id, user, self.zone.as_deref(), format!("job-{}", self.id)).await.map_err(|e| match e {
+        // A customer self asked for it: it completes as the customer self, never as the member (A11 2.14.1, R21).
+        let rebuilt = match self.audience.as_deref() {
+            Some("customer") => k.customer_ctx(self.tenant_id, user, None, format!("job-{}", self.id), None).await,
+            _ => k.load_ctx_in(self.tenant_id, user, self.zone.as_deref(), format!("job-{}", self.id)).await,
+        };
+        let ctx = rebuilt.map_err(|e| match e {
             Error::Unauthorized(m) => Error::Forbidden(format!("the person who asked can no longer do this: {m}")),
             other => other,
         })?;
@@ -327,7 +336,7 @@ impl Kernel {
                started_at = coalesce(j.started_at, now()) \
              from picked p where j.tenant_id = p.tenant_id and j.id = p.id \
              returning j.tenant_id, j.id, j.kind, j.payload, j.priority, j.attempts, j.max_attempts, j.created_by, j.correlation_id, j.depth, j.lease_token, j.progress as resumed, j.undo_on_cancel, j.zone, j.step_up, \
-             j.agent_id, j.agent_run",
+             j.agent_id, j.agent_run, j.audience",
         )
         .bind(Uuid::now_v7())
         .bind(LEASE.as_secs_f64())
@@ -489,7 +498,8 @@ impl Kernel {
                 }
             }
         }
-        let ended = trace.scope(self.attempt(handler.as_ref(), &job, &mut stopping)).await;
+        // Marked with the audience its request had (crate::api): what an outside person's work reaches stays theirs.
+        let ended = crate::api::as_call(crate::api::queued(job.audience.as_deref()), trace.scope(self.attempt(handler.as_ref(), &job, &mut stopping))).await;
         self.finish_job(&job, handler.title(), ended).await
     }
 

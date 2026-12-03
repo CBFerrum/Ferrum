@@ -84,6 +84,10 @@ struct Request {
     secret_params: Vec<String>,
     /// The zone it was asked for in, when that zone narrows staff (crate::zones, level 2): it completes there.
     zone: Option<String>,
+    /// The audience its requester asked with (`customer`; none: staff), by the column's default (crate::api): a customer
+    /// self's request completes as the customer self, marked as their request was.
+    #[sqlx(default)]
+    requester_audience: Option<String>,
 }
 
 /// Marks what `tx` queues from here on with zone `zone` (crate::zones, level 2; `None`: none), returning the mark it had.
@@ -93,8 +97,8 @@ async fn in_zone(tx: &mut Tx, zone: Option<&str>) -> Result<Option<String>> {
     Ok(was)
 }
 
-const COLUMNS: &str =
-    "id, entity, record_id, action, from_state, requester, params, policy, steps, status, created_at, document, failure, on_action, secret_params, zone";
+const COLUMNS: &str = "id, entity, record_id, action, from_state, requester, params, policy, steps, status, created_at, document, failure, on_action, secret_params, zone, \
+     requester_audience";
 
 impl Request {
     fn parts(&self) -> Result<(ApprovalPolicy, Vec<Step>)> {
@@ -726,36 +730,45 @@ impl Kernel {
     /// and the requester is told. What may be tried again (a conflict between transactions) is passed on instead.
     async fn complete_document(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, req: &Request, title: &str) -> Result<()> {
         // In the zone the request was made in, not the decider's (crate::zones, level 2).
-        let who = match req.requester {
-            Some(u) => {
+        let who = match (req.requester, req.requester_audience.as_deref()) {
+            // A customer self asked: it completes as the customer self, never the member (A11 2.14.1, R21).
+            (Some(u), Some("customer")) => {
+                self.customer_ctx(ctx.tenant, u, None, ctx.request_id.clone(), None).await.map(|who| Ctx { made: crate::ctx::Made::Approval, ..who })
+            }
+            (Some(u), _) => {
                 self.load_ctx_in(ctx.tenant, u, req.zone.as_deref(), ctx.request_id.clone()).await.map(|who| Ctx { made: crate::ctx::Made::Approval, ..who })
             }
-            None => self.system_in(ctx.tenant, req.zone.as_deref()).await.map(|s| crate::actions::system(&s)),
+            (None, _) => self.system_in(ctx.tenant, req.zone.as_deref()).await.map(|s| crate::actions::system(&s)),
         };
         sqlx::query("savepoint approval_completes").execute(&mut **tx).await?;
-        let done = match who {
-            Ok(mut who) => {
-                who.depth = ctx.depth;
-                if req.on_action {
-                    match unsealed(self, tx, ctx.tenant, req).await {
-                        Ok(params) => {
-                            let def = self.entity(&who, entity).ok().and_then(|e| e.def.actions.iter().find(|a| a.name == req.action).cloned());
-                            let secrets = def.map(|a| a.secret_values(&params));
-                            Box::pin(self.action_given(&who, tx, entity, id, &req.action, &params, true))
-                                .await
-                                .map(|_| ())
-                                .map_err(|e| e.redact(&secrets.unwrap_or_default()))
+        // Marked as the requester's request was (crate::api): what a customer self's approved work reaches stays theirs.
+        let mark = crate::api::queued(req.requester_audience.as_deref());
+        let done = crate::api::as_call(mark, async {
+            match who {
+                Ok(mut who) => {
+                    who.depth = ctx.depth;
+                    if req.on_action {
+                        match unsealed(self, tx, ctx.tenant, req).await {
+                            Ok(params) => {
+                                let def = self.entity(&who, entity).ok().and_then(|e| e.def.actions.iter().find(|a| a.name == req.action).cloned());
+                                let secrets = def.map(|a| a.secret_values(&params));
+                                Box::pin(self.action_given(&who, tx, entity, id, &req.action, &params, true))
+                                    .await
+                                    .map(|_| ())
+                                    .map_err(|e| e.redact(&secrets.unwrap_or_default()))
+                            }
+                            Err(e) => Err(e),
                         }
-                        Err(e) => Err(e),
+                    } else if req.action == DocumentAction::Cancel.as_str() {
+                        Box::pin(self.cancel_inner(&who, tx, entity, id, None, None)).await.map(|_| ())
+                    } else {
+                        Box::pin(self.submit_inner(&who, tx, entity, id, None, None)).await.map(|_| ())
                     }
-                } else if req.action == DocumentAction::Cancel.as_str() {
-                    Box::pin(self.cancel_inner(&who, tx, entity, id, None, None)).await.map(|_| ())
-                } else {
-                    Box::pin(self.submit_inner(&who, tx, entity, id, None, None)).await.map(|_| ())
                 }
+                Err(e) => Err(e),
             }
-            Err(e) => Err(e),
-        };
+        })
+        .await;
         let why = match done {
             Ok(_) => {
                 sqlx::query("release savepoint approval_completes").execute(&mut **tx).await?;

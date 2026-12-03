@@ -15,6 +15,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+/// The kind of credential a request holds, as [`Kernel::request_ctx_held`] needs it (A11 2.2, 2.14.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// The browser's session cookie, or the web app's page token bound to it: a person at a screen.
+    Screen,
+    /// A page token bound to a site session (BD-89): the person's customer self, at a screen.
+    SiteScreen,
+    /// The person's own credential that is no screen for decisions: a socket opened with the session cookie, an app's
+    /// own UI's token (A11 2.2, "Which credentials are programs").
+    Person,
+    /// Anything else: an API key, a bare bearer token, an OAuth token, an app's or an agent's token.
+    Program,
+}
+
 const MAX_FAILED_LOGINS: i32 = 5;
 pub(crate) const LOCK_MINUTES: i32 = 15;
 /// An emailed sign-in code works for this long, takes this many wrong tries, and a person is sent
@@ -536,6 +550,10 @@ impl Kernel {
         networks: &[String],
     ) -> Result<(Uuid, String)> {
         ctx.person_only("making an API key")?;
+        // An outside person's programs use the customer door: no secret key is theirs (A11 2.2 R21, API-3a).
+        if ctx.outside {
+            return Err(Error::Forbidden("a customer's programs use the customer door: no API key is made for a person outside the workspace".into()));
+        }
         self.mint_key(ctx, user, name, expires_at, scope, networks).await
     }
 
@@ -843,6 +861,7 @@ impl Kernel {
     /// [`Kernel::request_ctx`], made [`Made::Screen`](crate::ctx::Made::Screen) when `screen`: the request's credential
     /// is an interactive session's (the browser's cookie, or the web app's page token bound to it), as the server decides
     /// from the token's claims; [`Made::Key`](crate::ctx::Made::Key) otherwise. The only place a screen is made (BD-83).
+    /// [`Kernel::request_ctx_held`] with the credential's kind.
     pub async fn request_ctx_as(
         &self,
         tenant: Uuid,
@@ -852,13 +871,47 @@ impl Kernel {
         entry: &Arc<crate::zones::Entry>,
         screen: bool,
     ) -> Result<Ctx> {
+        let held = if screen { Held::Screen } else { Held::Program };
+        self.request_ctx_held(tenant, user, token_version, request_id, entry, held).await
+    }
+
+    /// The one maker of request contexts (S1-P0c; A11 2.14.1, API-3a), by the kind of credential the request holds. An
+    /// outside person's context is made only from a screen credential (the portal's cookie, a page token bound to a
+    /// session, a socket opened with the cookie): any other is refused, so their programs use the customer door (R21).
+    /// A page token of a site session is the customer self. No rule on a floor entity loads for an outside person, and
+    /// a request a program or an outside person makes is marked (crate::api), which only the platform does.
+    pub async fn request_ctx_held(
+        &self,
+        tenant: Uuid,
+        user: Uuid,
+        token_version: Option<i32>,
+        request_id: String,
+        entry: &Arc<crate::zones::Entry>,
+        held: Held,
+    ) -> Result<Ctx> {
         // What this request does outside is asked about this workspace (crate::sandbox).
         crate::sandbox::serving(tenant);
-        let core = self.core(tenant, user, token_version).await?;
-        self.admit(&core.kind, tenant, user, entry).await?;
-        admit_network(&core, tenant, user, entry)?;
-        let made = if screen { crate::ctx::Made::Screen } else { crate::ctx::Made::Key };
-        self.ctx_of(&core, tenant, user, request_id, Some(entry.clone()), made).await
+        let ctx = match held {
+            Held::SiteScreen => self.customer_ctx(tenant, user, token_version, request_id, Some(entry)).await?,
+            _ => {
+                let core = self.core(tenant, user, token_version).await?;
+                self.admit(&core.kind, tenant, user, entry).await?;
+                admit_network(&core, tenant, user, entry)?;
+                let made = if held == Held::Screen { crate::ctx::Made::Screen } else { crate::ctx::Made::Key };
+                self.ctx_of(&core, tenant, user, request_id, Some(entry.clone()), made).await?
+            }
+        };
+        if ctx.outside && held == Held::Program {
+            return Err(Error::Unauthorized("a customer's programs use the customer door".into()));
+        }
+        let ctx = match ctx.outside {
+            true => Ctx { perms: Arc::new(ctx.perms.without_floor(&ctx.schema)), ..ctx },
+            false => ctx,
+        };
+        if ctx.outside || held == Held::Program {
+            crate::api::mark_call(crate::api::ApiCall::new(crate::api::audience(&ctx), None));
+        }
+        Ok(ctx)
     }
 
     /// The context of `user` as a customer (a site session, docs/builder/decisions.md BD-89): loaded as if a portal person

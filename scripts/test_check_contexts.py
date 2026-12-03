@@ -25,6 +25,14 @@ def test_elevation_without_made_is_found_and_with_it_passes():
     assert not found("fn f(c: Ctx) -> Ctx { c.elevated() }\n")
 
 
+def test_app_code_cannot_build_a_trace():
+    # Guard: TRACE in findings (A11 2.14.1, T8): an app's own trace or plain spawn would drop the request's mark.
+    assert found("fn f() { let t = Trace { correlation: x, ..Default::default() }; }\n")
+    assert found("fn f() { Trace::default().scope(g()); }\n")
+    assert found("fn f() { tokio::spawn(g()); }\n")
+    assert not found("fn f() { Trace::spawn(g()); Trace::at_priority(1).scope(g()); }\n")
+
+
 def test_tests_and_comments_are_left_out():
     assert not found("// c.is_system = true;\n#[cfg(test)]\nmod t { fn f() { Made::Screen; } }\n")
 

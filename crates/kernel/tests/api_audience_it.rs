@@ -1,0 +1,398 @@
+//! Outside people are customers on every path and later (gapclose/design/A11-app-apis.md 2.2, 2.14.1, R21, R25; API-3a),
+//! against a real PostgreSQL (`FERRUM_TEST_DATABASE_URL`; the database is reset first). The audience is the person's,
+//! never the credential's: an outside person's context is made from a screen credential only, reads on an app's entity
+//! only what its customer `api` blocks show, changes nothing on it but through actions declared for customers, and work
+//! they leave completes as them.
+
+use async_trait::async_trait;
+use ferrum_kernel::api::Audience;
+use ferrum_kernel::auth::Held;
+use ferrum_kernel::jobs::{Job, NewJob};
+use ferrum_kernel::tenant::NewTenant;
+use ferrum_kernel::zones::{Credential, Entry, Placed, Zones};
+use ferrum_kernel::{Ctx, Db, DbConfig, Doc, DocHook, Error, HookCtx, HookRegistry, Kernel, KernelSettings, ListQuery, Result, Trace};
+use ferrum_meta::Catalog;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+const SHOP: &str = r#"
+- name: Parcel
+  label: Parcel
+  kind: document
+  submittable: true
+  title_field: title
+  fields:
+    - {name: title, type: data}
+    - {name: total, type: int}
+    - {name: note, type: data}
+    - {name: email, type: data}
+    - {name: caller, type: link, to: User, identity: {verified: true, address: email}}
+  api:
+    read: {audience: customer, fields: [title, total]}
+    list: {audience: customer, fields: [title, total]}
+- name: Incident
+  label: Incident
+  kind: master
+  title_field: title
+  fields:
+    - {name: title, type: data}
+    - {name: email, type: data}
+    - {name: caller, type: link, to: User, identity: {verified: true, address: email}}
+  actions:
+    - {name: confirm_resolution, label: Confirm, permission: write}
+    - {name: escalate, label: Escalate, permission: write}
+    - name: ack
+      label: Acknowledge
+      permission: write
+      contract: {effect: transactional_action, completion: Acknowledged, audience: customer, returns: {type: object, properties: {done: {type: boolean}}}}
+- name: Memo
+  label: Memo
+  kind: master
+  title_field: title
+  fields:
+    - {name: title, type: data}
+"#;
+
+const SHOP_MANIFEST: &str = r#"package: shop
+version: 0.1.0
+depends: [desk]
+roles:
+  - name: Callers
+    portal: true
+    portal_default: true
+    permissions:
+      - {entity: Parcel, read: true, write: true, create: true, submit: true, if_owner: true}
+      - {entity: Incident, read: true, if_owner: true, actions: [confirm_resolution, escalate, ack]}
+      - {entity: Memo, read: true}
+      - {entity: Note, read: true, write: true, create: true, if_owner: true}
+approvals:
+  - entity: Incident
+    on: {action: ack}
+    policy: {steps: [{label: Staff, approvers: {expr: "'boss@shop.test'"}}]}
+"#;
+
+/// The builder's own kind of package: no app owns it, so its portal rules stay BD-02's.
+const DESK: &str =
+    "- name: Note\n  label: Note\n  kind: master\n  title_field: title\n  fields:\n    - {name: title, type: data}\n    - {name: body, type: data}\n";
+
+/// What the app's `ack` saw: whether its context was an outside person's.
+static ACKED_OUTSIDE: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+
+struct Shop;
+
+#[async_trait]
+impl DocHook for Shop {
+    async fn action(&self, hc: &mut HookCtx<'_>, name: &str, _doc: &Doc, _params: &Value) -> Result<Option<Value>> {
+        match name {
+            "ack" => {
+                ACKED_OUTSIDE.lock().unwrap().push(hc.ctx.outside);
+                Ok(Some(json!({"done": true, "internal": "never leaves"})))
+            }
+            "confirm_resolution" | "escalate" => Ok(Some(json!({"done": name}))),
+            _ => Ok(None),
+        }
+    }
+}
+
+fn obj(v: Value) -> Doc {
+    v.as_object().cloned().unwrap()
+}
+
+fn id_of(d: &Doc) -> Uuid {
+    d["id"].as_str().unwrap().parse().unwrap()
+}
+
+fn files(manifest: &str, entities: &str) -> ferrum_meta::Package {
+    let f: BTreeMap<String, String> =
+        [("package.yaml", manifest), ("entities/e.yaml", entities)].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    ferrum_meta::catalog::load_package_files(&f).expect("package")
+}
+
+fn entry(credential: Credential) -> Arc<Entry> {
+    Arc::new(Entry { zones: Arc::new(Zones::default()), placed: Placed::Nowhere, address: "203.0.113.7".into(), credential })
+}
+
+struct World {
+    k: Arc<Kernel>,
+    admin: Ctx,
+}
+
+impl World {
+    async fn new() -> World {
+        let url = std::env::var("FERRUM_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_test".into());
+        let db = Db::connect(DbConfig { url, max_connections: 10, ..Default::default() }).await.expect("connect");
+        sqlx::raw_sql("drop schema if exists public cascade; drop schema if exists vault cascade; create schema public;")
+            .execute(&db.pool)
+            .await
+            .expect("reset");
+        let core = ferrum_meta::catalog::load_package_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/core")).expect("core");
+        let desk = files("package: desk\nversion: 0.1.0\ndepends: [core]\n", DESK);
+        let catalog = Catalog::from_packages(vec![core, desk, files(SHOP_MANIFEST, SHOP)]).expect("catalog");
+        let mut hooks = HookRegistry::default();
+        // The shop is an app's: its entities are what outside people meet as an app's (R25); the desk is nobody's.
+        hooks.own("shop", &["shop".to_string()]);
+        hooks.register("Incident", Arc::new(Shop));
+        let k = Kernel::boot(db, catalog, hooks, KernelSettings::default(), None).await.expect("boot");
+        let tenant = k
+            .create_tenant(NewTenant {
+                slug: "shop".into(),
+                name: "shop".into(),
+                admin_email: "admin@shop.test".into(),
+                admin_password: "Correct-Horse-9".into(),
+                admin_name: None,
+                packages: vec!["shop".into()],
+                settings: None,
+            })
+            .await
+            .expect("workspace");
+        let session = k.login("shop", "admin@shop.test", "Correct-Horse-9").await.unwrap();
+        let admin = k.load_ctx(tenant, session.user, Some(session.token_version), "it".into()).await.unwrap();
+        World { k, admin }
+    }
+
+    fn screen(&self) -> Ctx {
+        Ctx { made: ferrum_kernel::ctx::Made::Screen, ..self.admin.clone() }
+    }
+
+    /// A portal person (`Callers` is every portal person's).
+    async fn portal(&self, email: &str) -> Uuid {
+        let user = self.k.create_user(&self.admin, email, email, None, &[], false).await.unwrap();
+        self.k.set_user_kind(&self.admin, user, "portal").await.unwrap();
+        user
+    }
+
+    /// `user`'s context as a request holding credential `held` makes it.
+    async fn held(&self, user: Uuid, held: Held) -> Result<Ctx> {
+        let credential = match held {
+            Held::Screen | Held::SiteScreen => Credential::Cookie,
+            Held::Person => Credential::Socket,
+            Held::Program => Credential::Token,
+        };
+        self.k.request_ctx_held(self.admin.tenant, user, None, "it".into(), &entry(credential), held).await
+    }
+
+    /// A parcel or incident named for `caller`, picked by a member at a screen.
+    async fn named(&self, entity: &str, title: &str, caller: Uuid) -> Uuid {
+        let d = self.k.insert(&self.admin, entity, obj(json!({"title": title, "total": 7, "note": "staff only"}))).await.unwrap();
+        self.k.update(&self.screen(), entity, id_of(&d), obj(json!({"caller": caller})), None).await.unwrap();
+        id_of(&d)
+    }
+}
+
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn run<F: std::future::Future<Output = ()> + Send + 'static>(f: F) {
+    let _one = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap();
+    rt.block_on(async { tokio::spawn(f).await.unwrap() });
+}
+
+fn forbidden<T: std::fmt::Debug>(r: Result<T>, what: &str) {
+    assert!(matches!(r, Err(Error::Forbidden(_))), "{what}: {r:?}");
+}
+
+fn keys(d: &Doc) -> Vec<String> {
+    let mut k: Vec<String> = d.keys().filter(|k| !ferrum_kernel::store::SYSTEM_KEYS.contains(&k.as_str())).cloned().collect();
+    k.sort();
+    k
+}
+
+#[test]
+fn every_credential_an_outside_person_can_hold_meets_the_customer_rules_or_is_refused_at_every_door() {
+    run(async {
+        let w = World::new().await;
+        let ann = w.portal("ann@x.test").await;
+        // Guard: the Program refusal in request_ctx_held: a key, a bare token, an OAuth token of an outside person.
+        assert!(matches!(w.held(ann, Held::Program).await, Err(Error::Unauthorized(_))), "a customer's programs use the customer door");
+        for held in [Held::Screen, Held::Person] {
+            let ctx = w.held(ann, held).await.expect("a screen credential");
+            assert_eq!(ferrum_kernel::api::audience(&ctx), Audience::Customer, "{held:?}");
+        }
+        // A member's program is a program, and stays a member's.
+        let staff = w.held(w.admin.user, Held::Program).await.unwrap();
+        assert_eq!(ferrum_kernel::api::audience(&staff), Audience::Staff);
+        // Marked: the request's audience is the person's, whatever credential made it.
+        ferrum_kernel::api::request_scope(Some("203.0.113.0/24".into()), async {
+            w.held(ann, Held::Screen).await.unwrap();
+            let call = Trace::call().expect("an outside person's request is marked");
+            assert_eq!(call.audience, Audience::Customer);
+            assert_eq!(Trace::network().as_deref(), Some("203.0.113.0/24"));
+        })
+        .await;
+    });
+}
+
+#[test]
+fn an_outside_person_reads_at_api_v1_only_what_the_door_shows() {
+    run(async {
+        let w = World::new().await;
+        let ann = w.portal("ann@x.test").await;
+        let parcel = w.named("Parcel", "Ann's parcel", ann).await;
+        let memo = id_of(&w.k.insert(&w.admin, "Memo", obj(json!({"title": "Opening hours"}))).await.unwrap());
+        let me = w.held(ann, Held::Screen).await.unwrap();
+        // Guard: the outside branch of Kernel::mask (doc.rs).
+        assert_eq!(keys(&w.k.get(&me, "Parcel", parcel, false).await.unwrap()), vec!["title", "total"], "the customer api block's fields");
+        let rows = w.k.list(&me, "Parcel", &ListQuery::default()).await.unwrap().rows;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].get("note").is_none() && rows[0].get("caller").is_none());
+        // An entity declaring nothing for customers shows them nothing of its fields.
+        assert_eq!(keys(&w.k.get(&me, "Memo", memo, false).await.unwrap()), Vec::<String>::new());
+        // A member reads it whole.
+        assert!(w.k.get(&w.admin, "Parcel", parcel, false).await.unwrap().contains_key("note"));
+    });
+}
+
+#[test]
+fn a_socket_and_a_search_show_an_outside_person_only_the_api_fields() {
+    run(async {
+        let w = World::new().await;
+        let ann = w.portal("ann@x.test").await;
+        w.named("Parcel", "Searchable parcel", ann).await;
+        // A socket opened with the cookie: the person, never a screen; reads through the same mask.
+        let socket = w.held(ann, Held::Person).await.unwrap();
+        assert_ne!(socket.made, ferrum_kernel::ctx::Made::Screen);
+        let found = w.k.list(&socket, "Parcel", &ListQuery { search: Some("Searchable".into()), ..Default::default() }).await.unwrap().rows;
+        assert_eq!(found.len(), 1);
+        assert_eq!(keys(&found[0]), vec!["title", "total"]);
+    });
+}
+
+#[test]
+fn an_outside_person_writes_submits_or_attaches_nothing_on_an_app_entity() {
+    run(async {
+        let w = World::new().await;
+        let ann = w.portal("ann@x.test").await;
+        let parcel = w.named("Parcel", "Ann's parcel", ann).await;
+        let me = w.held(ann, Held::Screen).await.unwrap();
+        // Guard: crate::api::outside_change in each writer (doc.rs).
+        forbidden(w.k.update(&me, "Parcel", parcel, obj(json!({"title": "renamed"})), None).await, "write");
+        forbidden(w.k.insert(&me, "Parcel", obj(json!({"title": "new"}))).await, "create");
+        forbidden(w.k.submit(&me, "Parcel", parcel, None).await, "submit");
+        forbidden(w.k.may_attach(&me, "Parcel", parcel).await, "attach");
+        // The same rule lets a member do each.
+        w.k.update(&w.admin, "Parcel", parcel, obj(json!({"title": "renamed"})), None).await.expect("a member writes");
+    });
+}
+
+#[test]
+fn a_listed_portal_action_works_as_today_and_an_unlisted_one_is_refused() {
+    run(async {
+        let w = World::new().await;
+        let ann = w.portal("ann@x.test").await;
+        let incident = w.named("Incident", "Printer", ann).await;
+        let me = w.held(ann, Held::Screen).await.unwrap();
+        // `Incident action:confirm_resolution` is a row of crates/kernel/data/portal_undeclared.txt: today's behaviour at a
+        // portal screen, its answer whole.
+        assert_eq!(w.k.run_action(&me, "Incident", incident, "confirm_resolution", json!({})).await.unwrap(), json!({"done": "confirm_resolution"}));
+        // Guard: the customer rule in action_given: an action declaring nothing for customers and not listed is refused.
+        forbidden(w.k.run_action(&me, "Incident", incident, "escalate", json!({})).await, "unlisted");
+        // A listed pair holds at a portal screen only, never for the person's other credentials.
+        let socket = w.held(ann, Held::Person).await.unwrap();
+        forbidden(w.k.run_action(&socket, "Incident", incident, "confirm_resolution", json!({})).await, "listed, off a screen");
+    });
+}
+
+#[test]
+fn work_a_customer_self_queued_completes_as_the_customer_self() {
+    run(async {
+        let w = World::new().await;
+        let k = w.k.clone();
+        let member = w.admin.user;
+        let tenant = w.admin.tenant;
+        // A member's customer self (a site session's page token) queues work.
+        let job = ferrum_kernel::api::request_scope(None, async move {
+            let me = k.request_ctx_held(tenant, member, None, "it".into(), &entry(Credential::Cookie), Held::SiteScreen).await.unwrap();
+            assert!(me.outside, "the customer self");
+            let mut tx = k.db.tenant_tx(tenant).await.unwrap();
+            let id = ferrum_kernel::jobs::enqueue(&mut tx, tenant, Some(member), NewJob::new("shop.later", json!({}))).await.unwrap();
+            tx.commit().await.unwrap();
+            id
+        })
+        .await;
+        // Guard: the job's audience column, by `ferrum.audience` (db.rs) and its default (migration 005022).
+        let mut tx = w.k.db.system_tx().await.unwrap();
+        let row: Job = sqlx::query_as(
+            "select tenant_id, id, kind, payload, priority, attempts, max_attempts, created_by, correlation_id, depth, lease_token, progress as resumed, \
+             undo_on_cancel, zone, step_up, agent_id, agent_run, audience from job where id = $1",
+        )
+        .bind(job)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(row.audience.as_deref(), Some("customer"));
+        // Guard: Job::creator's customer branch: rebuilt as the customer self, never the member.
+        let ctx = row.creator(&w.k).await.unwrap();
+        assert!(ctx.outside && ctx.user == member, "the customer self");
+        assert!(!ctx.is_admin);
+    });
+}
+
+#[test]
+fn an_approved_action_a_customer_self_asked_completes_as_the_customer_self() {
+    run(async {
+        let w = World::new().await;
+        let k = w.k.clone();
+        let (tenant, member) = (w.admin.tenant, w.admin.user);
+        let incident = w.named("Incident", "Ask first", member).await;
+        let asked = ferrum_kernel::api::request_scope(None, async move {
+            let me = k.request_ctx_held(tenant, member, None, "it".into(), &entry(Credential::Cookie), Held::SiteScreen).await.unwrap();
+            k.run_action(&me, "Incident", incident, "ack", json!({})).await.unwrap()
+        })
+        .await;
+        assert!(asked.get("_approval").is_some(), "it waits for staff: {asked}");
+        ACKED_OUTSIDE.lock().unwrap().clear();
+        // Another member decides, at a screen (a requester never decides their own).
+        let boss = w.k.create_user(&w.admin, "boss@shop.test", "Boss", None, &[], true).await.unwrap();
+        let boss = w.k.load_ctx(tenant, boss, None, "it".into()).await.unwrap();
+        w.k.decide_approval(&Ctx { made: ferrum_kernel::ctx::Made::Screen, ..boss }, "Incident", incident, true, None).await.unwrap();
+        // Guard: complete_document's customer branch (approvals.rs).
+        assert_eq!(*ACKED_OUTSIDE.lock().unwrap(), vec![true], "completed as the customer self, not the member");
+    });
+}
+
+#[test]
+fn a_page_token_of_a_site_session_is_the_customer_self() {
+    run(async {
+        let w = World::new().await;
+        let site = w.held(w.admin.user, Held::SiteScreen).await.unwrap();
+        assert!(site.outside && !site.is_admin && site.user == w.admin.user);
+        assert_eq!(ferrum_kernel::api::audience(&site), Audience::Customer);
+        let staff = w.held(w.admin.user, Held::Screen).await.unwrap();
+        assert!(!staff.outside && staff.is_admin, "the same person's staff screen");
+        // The customer self owns by identity fields, never what the member made as staff.
+        w.k.insert(&w.admin, "Parcel", obj(json!({"title": "made as staff"}))).await.unwrap();
+        w.named("Parcel", "named for them", w.admin.user).await;
+        let titles: Vec<Value> = w.k.list(&site, "Parcel", &ListQuery::default()).await.unwrap().rows.iter().map(|r| r["title"].clone()).collect();
+        assert_eq!(titles, vec![json!("named for them")]);
+    });
+}
+
+#[test]
+fn an_outside_person_cannot_make_a_key() {
+    run(async {
+        let w = World::new().await;
+        let ann = w.portal("ann@x.test").await;
+        let me = w.held(ann, Held::Screen).await.unwrap();
+        // Guard: the `ctx.outside` refusal in create_api_key_on.
+        forbidden(w.k.create_api_key_on(&me, ann, "mine", None, None, &[]).await, "an outside person's key");
+        w.k.create_api_key_on(&w.screen(), w.admin.user, "staff", None, None, &[]).await.expect("a member's key");
+    });
+}
+
+#[test]
+fn the_builders_own_entities_keep_their_portal() {
+    run(async {
+        let w = World::new().await;
+        let ann = w.portal("ann@x.test").await;
+        let me = w.held(ann, Held::Screen).await.unwrap();
+        // `Note` is of a package no app owns: BD-02's portal rules, whole.
+        let note = w.k.insert(&me, "Note", obj(json!({"title": "mine", "body": "kept"}))).await.expect("created as BD-02 allows");
+        let read = w.k.get(&me, "Note", id_of(&note), false).await.unwrap();
+        assert_eq!(read["body"], "kept", "every field its rule shows");
+        w.k.update(&me, "Note", id_of(&note), obj(json!({"body": "changed"})), None).await.expect("written as BD-02 allows");
+    });
+}

@@ -463,6 +463,30 @@ CASES = [
     an_overlay_add_action_is_read,
 ]
 
+def test_portal_undeclared_only_shrinks(d: Path):
+    """API-3a's interim list (A11 2.2 R25): a portal role's grant on an entity declaring nothing for customers is found,
+    one declared is not, and a pair the list gained is refused (guard: `listed - before` in undeclared_problems)."""
+    pkg = d / "portal_app" / "packages" / "help"
+    (pkg / "entities").mkdir(parents=True, exist_ok=True)
+    (pkg / "package.yaml").write_text(
+        "package: help\nversion: 0.1.0\nroles:\n  - name: Callers\n    portal: true\n    permissions:\n"
+        "      - {entity: Ticket, read: true, create: true, actions: [rate, close]}\n      - {entity: Faq, read: true}\n"
+    )
+    (pkg / "entities" / "help.yaml").write_text(
+        "- name: Ticket\n  label: Ticket\n  kind: master\n  fields: [{name: title, type: data}]\n"
+        "  actions:\n    - {name: rate, label: Rate, contract: {effect: transactional_action, completion: Rated, audience: customer, returns: {type: object, properties: {}}}}\n"
+        "    - {name: close, label: Close}\n"
+        "- name: Faq\n  label: Faq\n  kind: master\n  fields: [{name: q, type: data}]\n  api: {read: {audience: anyone, fields: [q]}}\n"
+    )
+    found = agent_parity.portal_undeclared(d / "portal_app")
+    assert found == {("Ticket", "read"), ("Ticket", "create"), ("Ticket", "attach"), ("Ticket", "action:close")}, found
+    listed = set(found)
+    assert agent_parity.undeclared_problems(listed, set(found), found) == []
+    assert any("only shrinks" in p for p in agent_parity.undeclared_problems(listed | {("Faq", "read")}, set(found), found))
+    assert any("not listed" in p for p in agent_parity.undeclared_problems(listed - {("Ticket", "read")}, None, found))
+    assert agent_parity.read_undeclared("# head\nTicket read\nTicket action:close\n") == {("Ticket", "read"), ("Ticket", "action:close")}
+
+
 with tempfile.TemporaryDirectory() as d:
     root = app_tree(Path(d))
     for case in CASES:
@@ -472,6 +496,6 @@ with tempfile.TemporaryDirectory() as d:
                  hidden_actions_with_a_contract_are_counted, doors_outside_the_kernel_are_listed,
                  a_state_read_before_a_door_goes_first_on_the_review_list, write_never_raises_either_number, the_platform_packages_are_read,
                  todays_debt_is_taken_once_and_a_new_one_fails_by_name,
-                 a_route_guarded_by_a_tuple_compared_with_a_method_is_found):
+                 a_route_guarded_by_a_tuple_compared_with_a_method_is_found, test_portal_undeclared_only_shrinks):
         case(Path(d))
 print("agent_parity: ok")
