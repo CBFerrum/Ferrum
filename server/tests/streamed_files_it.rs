@@ -328,6 +328,24 @@ async fn scenario() {
         let (size, _, body) = s3.stream(&format!("tenants/{}/{id}", tenants[0]), None).await.unwrap();
         assert_eq!(size, big.len() as u64);
         assert!(axum::body::to_bytes(body, usize::MAX).await.unwrap().as_ref() == big.as_slice(), "copied to the file's key");
+        // a_staged_copy_is_swept_when_its_upload_is_forgotten (S7 F6): sent straight to the bucket, never completed;
+        // once the upload expires, the sweep deletes its staged bytes and any copy at the file's key.
+        let forgotten = up::start(&k, &s3, &admin, 3 * PART_BYTES, new(false)).await.unwrap();
+        let id: uuid::Uuid = forgotten["upload_id"].as_str().unwrap().parse().unwrap();
+        let mut put = reqwest::Client::new()
+            .request(reqwest::Method::from_bytes(forgotten["method"].as_str().unwrap().as_bytes()).unwrap(), forgotten["url"].as_str().unwrap());
+        for (name, value) in forgotten["headers"].as_object().unwrap() {
+            put = put.header(name.as_str(), value.as_str().unwrap());
+        }
+        assert!(put.body(big.clone()).send().await.unwrap().status().is_success());
+        let staged = format!("uploads/{}/{id}", tenants[0]);
+        assert!(s3.exists(&staged).await.unwrap(), "staged in the bucket");
+        let mut tx = k.db.system_tx().await.unwrap();
+        sqlx::query("update file_upload set expires_at = now() - interval '10 minutes' where id = $1").bind(id).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(up::sweep(&k, &s3).await.unwrap() >= 1, "the expired upload is swept");
+        assert!(!s3.exists(&staged).await.unwrap(), "its staged bytes are deleted");
+        assert!(!s3.exists(&format!("tenants/{}/{id}", tenants[0])).await.unwrap(), "and nothing is left at the file's key");
     } else {
         eprintln!("S3: skipped, FERRUM_TEST_S3_ENDPOINT is not set");
     }

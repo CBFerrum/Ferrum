@@ -186,8 +186,10 @@ releases the file.
 
 - `Kernel::read_file_to(ctx, id, &mut writer)` writes a stored file out in 8 MiB pieces (access and quarantine as
   `file_info`); `Kernel::keep_file_from(ctx, attach_to, name, type, path, derived_from)` keeps a file of any size from a
-  path in pieces while hashing it, counted against the quota. `derived_from`: the source's scan state for a file the app
-  made from a stored one (not scanned again); `None` scans it as an upload.
+  path in pieces while hashing it, counted against the quota. `derived_from: Option<Uuid>`: the stored file the app made
+  this one from: the new file takes that file's scan state (read by the platform as the caller reads it; one held back
+  is refused) and is not scanned again; `None` scans it as an upload, scan and store reading one open file and refusing
+  bytes changed in between ("the file changed while it was being stored").
 - `Kernel::convert_to_pdf(name, bytes)`: see *Office files to PDF* below.
 - A parser of untrusted bytes runs as a **helper**: declared in the app's registration
   (`hooks.add_helper("<app>.<what>", f)`, `f(input, args) -> Result<Vec<u8>, String>`) and run with

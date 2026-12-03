@@ -155,6 +155,20 @@ async fn scenario() {
     let r = call(&router, Method::GET, ACME, &format!("/_brand/acme/{id}/logo?v={}", shown.version), None, None).await;
     assert_eq!((r.status, r.header(header::CONTENT_TYPE), r.body.as_slice()), (StatusCode::OK, "image/png", PNG));
     assert_eq!(r.header(header::X_CONTENT_TYPE_OPTIONS), "nosniff");
+    // public_files_are_cached_for_minutes (S7 review L2): a brand's file, even at its version, and a public file, are
+    // cached for minutes, never a year, so one the scanner holds back later leaves caches soon.
+    assert_eq!(r.header(header::CACHE_CONTROL), "public, max-age=300", "a brand file at its version");
+    let mut body = b"--XyZ\r\nContent-Disposition: form-data; name=\"entity\"\r\n\r\nBrand\r\n".to_vec();
+    body.extend_from_slice(format!("--XyZ\r\nContent-Disposition: form-data; name=\"record_id\"\r\n\r\n{id}\r\n").as_bytes());
+    body.extend_from_slice(b"--XyZ\r\nContent-Disposition: form-data; name=\"public\"\r\n\r\ntrue\r\n");
+    body.extend_from_slice(b"--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"shown.png\"\r\nContent-Type: image/png\r\n\r\n");
+    body.extend_from_slice(PNG);
+    body.extend_from_slice(b"\r\n--XyZ--\r\n");
+    let r = call(&router, Method::POST, ACME, "/api/files", Some(&token), Some(("multipart/form-data; boundary=XyZ".into(), body))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&r.body));
+    let shown_id = r.json()["id"].as_str().unwrap().to_string();
+    let r = call(&router, Method::GET, ACME, &format!("/files/public/{shown_id}"), None, None).await;
+    assert_eq!((r.status, r.header(header::CACHE_CONTROL)), (StatusCode::OK, "public, max-age=300"), "a public file");
     assert_eq!(call(&router, Method::GET, ACME, &format!("/_brand/acme/{id}/favicon"), None, None).await.status, StatusCode::NOT_FOUND);
     let file_id = logo.trim_start_matches("/files/");
     assert_eq!(call(&router, Method::GET, ACME, &format!("/files/public/{file_id}"), None, None).await.status, StatusCode::NOT_FOUND);

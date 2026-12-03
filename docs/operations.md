@@ -1864,10 +1864,13 @@ both. An upload the scanner refuses answers 422 `malware_found`. Files the platf
 generated documents are then rescanned as any backlog is; a workspace's export is not rescanned.
 
 Known limits of holding a file back: a copy already out of the server's hands stays readable where it went (a public
-file or a brand file a browser or CDN cached, sent `immutable` for a year; an export made before the hold; a direct link
-for at most its few minutes); `Kernel::keep_file_from` takes an app's word that derived bytes come from a clean file,
-and its scan and its copy read the path separately; an app's own kind of file can be held back but only released, not
-deleted, by an administrator (its app deletes it).
+file or a brand file a browser or CDN cached: they are sent `public, max-age=300`, so for at most five minutes; an
+export made before the hold; a direct link for at most its few minutes). The administrators' notice says so: copies
+exported or cached before the moment of the scan may still hold the file. A file an app derives from a stored one
+(`Kernel::keep_file_from` with the source file's id) takes that file's scan state, read by the platform; one it keeps
+from scratch is scanned and stored from one open file, and refused if its bytes changed in between. An administrator
+deletes an app's own kind of file the scanner holds back (`DELETE /api/files/{id}`, audited `File:delete` with
+`{"infected": true}`); one not held back stays its app's.
 
 ## File helpers (untrusted parsers)
 

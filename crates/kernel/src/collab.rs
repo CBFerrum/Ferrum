@@ -967,14 +967,23 @@ impl Kernel {
 
     /// [`Kernel::delete_file`]'s checks and delete in `tx`; the storage key of what it deleted.
     async fn drop_file_in(&self, ctx: &Ctx, tx: &mut Tx, file: Uuid) -> Result<String> {
-        let row: Option<(Option<String>, Option<Uuid>, Option<Uuid>, String)> =
-            sqlx::query_as("select entity, record_id, created_by, storage_key from file_object where tenant_id = $1 and id = $2 for update")
+        let row: Option<(Option<String>, Option<Uuid>, Option<Uuid>, String, String)> =
+            sqlx::query_as("select entity, record_id, created_by, storage_key, scan_status from file_object where tenant_id = $1 and id = $2 for update")
                 .bind(ctx.tenant)
                 .bind(file)
                 .fetch_optional(&mut **tx)
                 .await?;
-        // A kind of file an app keeps for its own work is its app's to let go (crate::files::FileKind): not found here.
-        let (entity, record, by, key) = row.filter(|r| !r.0.as_deref().is_some_and(crate::files::is_kind)).ok_or_else(|| Error::NotFound("file".into()))?;
+        let (entity, record, by, key, status) = row.ok_or_else(|| Error::NotFound("file".into()))?;
+        if entity.as_deref().is_some_and(crate::files::is_kind) {
+            // A kind of file an app keeps for its own work is its app's to let go (crate::files::FileKind): not found here,
+            // except to an administrator deleting one the malware scanner holds back (S7 review L5).
+            if !(ctx.is_admin && status == "infected") {
+                return Err(Error::NotFound("file".into()));
+            }
+            sqlx::query("delete from file_object where tenant_id = $1 and id = $2").bind(ctx.tenant).bind(file).execute(&mut **tx).await?;
+            crate::audit::record_admin(tx, ctx, "File", file, "delete", None, json!({"infected": true, "kind": entity})).await?;
+            return Ok(key);
+        }
         // An attachment belongs to its record: only someone who can edit the record removes it
         // (an uploader who lost access must not delete evidence). Loose uploads are their uploader's.
         let allowed = match (&entity, record) {
