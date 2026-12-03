@@ -59,6 +59,11 @@ const MAX_INBOUND_ITEMS: usize = 100;
 /// A reply without the provider's id is its retry when its words are those of the number's latest reply, this recent.
 // ponytail: a retry later than this, or after another reply, is kept twice; give the channel `reply_id_at` to be exact.
 const REPEAT_MINUTES: i32 = 60;
+/// A delivery's claim older than this belongs to an attempt that died mid-call.
+const CLAIM_MINUTES: i64 = 15;
+/// What becomes of a send whose delivery stopped mid-call ([`CLAIM_MINUTES`]).
+const STALLED: &str = "update message_send set state = 'failed', pending = null, updated_at = now(), cost = null, cost_currency = null, \
+    cost_source = null, error = 'the delivery stopped while its provider was being called: whether it was sent is not known'";
 /// A reply's words, kept up to this many characters.
 const MAX_REPLY_CHARS: usize = 4000;
 
@@ -1918,19 +1923,48 @@ impl Kernel {
         Ok(())
     }
 
+    /// An attempt ended without an outcome the provider gave (it will be tried again): no longer claimed.
+    async fn unclaim(&self, tenant: Uuid, id: Uuid) -> Result<()> {
+        let mut tx = self.db.system_tenant_tx(tenant).await?;
+        sqlx::query("update message_send set pending = pending - 'claimed_at' where tenant_id = $1 and id = $2 and pending is not null")
+            .bind(tenant)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Sends whose delivery was claimed more than [`CLAIM_MINUTES`] ago and never ended (its job died mid-call): failed,
+    /// outcome unknown, never sent again on their own; in the log and on the record (maintenance, S2 review L-a).
+    // ponytail: scans each workspace's waiting sends hourly; a partial index on claimed sends if that ever shows.
+    pub async fn settle_stalled_messages(&self) -> Result<u64> {
+        let mut tx = self.db.system_tx().await?;
+        let n = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{STALLED} where state in ('queued', 'held') and direction = 'out' and (pending->>'claimed_at')::timestamptz < now() - make_interval(mins => $1)"
+        )))
+        .bind(CLAIM_MINUTES as i32)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(n)
+    }
+
     /// One text or chat-app message to its channel's provider ([`DELIVER_KIND`]).
     async fn deliver_message(&self, job: &Job) -> Result<Value> {
         let id: Uuid = job.payload["send"].as_str().and_then(|s| s.parse().ok()).ok_or_else(|| Error::invalid("names its send"))?;
         let tenant = job.tenant_id;
         let mut tx = self.db.system_tenant_tx(tenant).await?;
-        let row: Option<(Option<Value>, Option<Uuid>, String, Option<String>)> = sqlx::query_as(
-            "select pending, channel_id, channel, template from message_send where tenant_id = $1 and id = $2 and state in ('queued', 'held') for update",
+        let row: Option<(Option<Value>, Option<Uuid>, String, Option<String>, Option<i64>)> = sqlx::query_as(
+            "select pending, channel_id, channel, template, extract(epoch from now() - (pending->>'claimed_at')::timestamptz)::bigint \
+             from message_send where tenant_id = $1 and id = $2 and state in ('queued', 'held') for update",
         )
         .bind(tenant)
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((Some(pending), channel_id, kind, template)) = row else {
+        let Some((Some(pending), channel_id, kind, template, claimed)) = row else {
             // Moved on by a report while its answer was awaited: what waited to go is kept no longer.
             sqlx::query("update message_send set pending = null where tenant_id = $1 and id = $2 and state not in ('queued', 'held')")
                 .bind(tenant)
@@ -1940,6 +1974,18 @@ impl Kernel {
             tx.commit().await?;
             return Ok(json!({"done": "already"}));
         };
+        // An earlier attempt claimed it and never ended (a crash mid-call): it may have reached the provider, so it is never
+        // sent again on its own. Within CLAIM_MINUTES that attempt may still be running; after, it is failed, outcome
+        // unknown (S2 review L-a).
+        if let Some(age) = claimed {
+            if age < CLAIM_MINUTES * 60 {
+                tx.commit().await?;
+                return Err(Error::Wait("an attempt to deliver it may still be running".into(), (CLAIM_MINUTES * 60 - age).max(1) as u64));
+            }
+            sqlx::query(sqlx::AssertSqlSafe(format!("{STALLED} where tenant_id = $1 and id = $2"))).bind(tenant).bind(id).execute(&mut *tx).await?;
+            tx.commit().await?;
+            return Ok(json!({"failed": "unknown"}));
+        }
         let (cfg, _) = workspace(&mut tx, tenant).await?;
         // A stop, or a consent taken back, since it was recorded: it does not go (S2 review M2).
         let promotional = pending["promotional"] == json!(true);
@@ -1975,7 +2021,7 @@ impl Kernel {
                 .await?;
         // Claimed: from here its provider call may be in flight, so a STOP leaves it to its real outcome and cost (the
         // next attempt, if any, asks again above; S2 review La).
-        sqlx::query("update message_send set pending = pending || '{\"claimed\": true}' where tenant_id = $1 and id = $2")
+        sqlx::query("update message_send set pending = pending || jsonb_build_object('claimed_at', now()) where tenant_id = $1 and id = $2")
             .bind(tenant)
             .bind(id)
             .execute(&mut *tx)
@@ -2084,6 +2130,7 @@ impl Kernel {
                 Ok(json!({"sent": status}))
             }
             Ok((status, answer)) if temporary.contains(&status) && !last => {
+                self.unclaim(tenant, id).await?;
                 Err(Error::Unavailable(hide(format!("the provider answered {status}: {}", at(&answer, desc.error_at.as_deref()).unwrap_or_default()))))
             }
             Ok((status, answer)) => {
@@ -2092,7 +2139,10 @@ impl Kernel {
                 self.settle(tenant, id, "failed", None, Some(&why), None, false, None).await?;
                 Ok(json!({"failed": status}))
             }
-            Err(Error::Unavailable(m)) if !last => Err(Error::Unavailable(hide(m))),
+            Err(Error::Unavailable(m)) if !last => {
+                self.unclaim(tenant, id).await?;
+                Err(Error::Unavailable(hide(m)))
+            }
             Err(e) => {
                 let why = hide(e.to_string());
                 self.settle(tenant, id, "failed", None, Some(&why), None, false, None).await?;
@@ -2436,12 +2486,13 @@ impl Kernel {
                 continue;
             };
             taken += 1;
-            // A consent word counts only with the provider's id, in the order the replies arrive (M3).
-            let word = if given.is_some() { text.as_deref().unwrap_or_default().trim().to_uppercase() } else { String::new() };
+            let word = text.as_deref().unwrap_or_default().trim().to_uppercase();
             let said_word = |words: &[String]| words.iter().any(|w| w.to_uppercase() == word);
+            // A stop is always honoured (a stop sent again can only opt someone out, M5); a start only with the provider's
+            // id, in the order the replies arrive (M3).
             let choice = if said_word(&inbound.stop) {
                 Some(false)
-            } else if said_word(&inbound.start) {
+            } else if given.is_some() && said_word(&inbound.start) {
                 Some(true)
             } else {
                 None
@@ -2455,7 +2506,7 @@ impl Kernel {
                         "update message_send set state = 'skipped', reason = 'opted out', pending = null, cost = null, cost_currency = null, \
                            cost_source = null, updated_at = now() where tenant_id = $1 and direction = 'out' and channel = $2 and recipient = $3 \
                            and state in ('queued', 'held') and (pending->>'promotional' = 'true' or template = $4) \
-                           and not coalesce((pending->>'claimed')::boolean, false)",
+                           and pending->>'claimed_at' is null",
                     )
                     .bind(tenant)
                     .bind(&kind)

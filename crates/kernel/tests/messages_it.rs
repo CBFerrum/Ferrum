@@ -1046,6 +1046,16 @@ fn a_stop_skips_what_waits_for_that_number() {
 }
 
 #[test]
+fn a_stop_leaves_a_send_in_flight_to_its_outcome() {
+    run(in_flight());
+}
+
+#[test]
+fn a_delivery_that_stopped_mid_call_fails_and_is_not_sent_again() {
+    run(stalled());
+}
+
+#[test]
 fn reports_and_replies_in_one_batch_are_each_applied() {
     run(batch());
 }
@@ -1827,15 +1837,65 @@ async fn stop_skips_waiting() {
     };
     let p = send(&k, &admin, promo).await[0].id;
     let o = send(&k, &admin, about(note(&k, &admin, "Ann").await)).await[0].id;
-    // One a delivery has claimed (its provider call may be in flight) keeps its real outcome (La).
-    let mut claimed = promo_to(ANN);
-    claimed.values.insert("percent".into(), json!(30));
-    let c = send(&k, &admin, claimed).await[0].id;
-    let mut tx = k.db.system_tx().await.unwrap();
-    sqlx::query("update message_send set pending = pending || '{\"claimed\": true}' where id = $1").bind(c).execute(&mut *tx).await.unwrap();
-    tx.commit().await.unwrap();
-    report(&k, channel, json!({"id": "x2", "from": ANN, "text": "STOP"})).await.unwrap();
+    // A STOP without the provider's id is honoured all the same (M5).
+    report(&k, channel, json!({"from": ANN, "text": "STOP"})).await.unwrap();
     assert_eq!(row(&k, &admin, p).await["state"], "skipped");
     assert_eq!(row(&k, &admin, o).await["state"], "queued", "an operational message still goes");
-    assert_eq!(row(&k, &admin, c).await["state"], "queued", "claimed by a delivery: left to it");
+    let mut tx = k.db.tenant_tx(admin.tenant).await.unwrap();
+    assert!(k.opted_out(&mut tx, admin.tenant, "text", ANN).await.unwrap());
+    tx.commit().await.unwrap();
+}
+
+/// A STOP while the provider holds its answer: the delivery claimed the send first, so it ends sent with its id (La).
+async fn in_flight() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (k, admin, channel, seen) = provider_channel(vec![(200, r#"{"id": "f1"}"#.into())], Some(gate.clone())).await;
+    let c = send(&k, &admin, promo_to(ANN)).await[0].id;
+    let job = tokio::spawn({
+        let k = k.clone();
+        async move { run_jobs(&k).await }
+    });
+    while seen.lock().unwrap().is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    report(&k, channel, json!({"id": "x9", "from": ANN, "text": "STOP"})).await.unwrap();
+    gate.add_permits(1);
+    job.await.unwrap();
+    let r = row(&k, &admin, c).await;
+    assert_eq!((r["state"].clone(), r["provider_id"].clone()), (json!("sent"), json!("f1")), "{r}");
+}
+
+/// A claim the delivery never let go (its job died mid-call): within fifteen minutes it waits, after it fails with its
+/// outcome unknown, by its next attempt or by maintenance, and the provider is not called again (L-a).
+async fn stalled() {
+    let (k, admin, _, seen) = provider_channel(vec![], None).await;
+    let n = note(&k, &admin, "Ann").await;
+    let claim = |id: uuid::Uuid, minutes: i32| {
+        let k = k.clone();
+        async move {
+            let mut tx = k.db.system_tx().await.unwrap();
+            sqlx::query("update message_send set pending = pending || jsonb_build_object('claimed_at', now() - make_interval(mins => $2)) where id = $1")
+                .bind(id)
+                .bind(minutes)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+    let swept = send(&k, &admin, about(n)).await[0].id;
+    claim(swept, 16).await;
+    assert_eq!(k.settle_stalled_messages().await.unwrap(), 1);
+    let (young, old) = (send(&k, &admin, about(n)).await[0].id, send(&k, &admin, about(n)).await[0].id);
+    claim(young, 5).await;
+    claim(old, 16).await;
+    run_jobs(&k).await;
+    assert_eq!(row(&k, &admin, young).await["state"], "queued", "its attempt may still be running");
+    for id in [swept, old] {
+        let r = row(&k, &admin, id).await;
+        assert_eq!(r["state"], "failed", "{r}");
+        assert!(r["error"].as_str().unwrap().contains("not known"), "{r}");
+    }
+    assert!(seen.lock().unwrap().is_empty(), "never sent again");
+    assert_eq!(k.message_log(&admin, Some(("Note", n)), None, 10).await.unwrap().iter().filter(|l| l["state"] == "failed").count(), 2, "on the record");
 }

@@ -1859,10 +1859,11 @@ its sender's number in international form (`from_prefix` taken off; `from_plus` 
 `+`), its words (none for a picture), filed on the record of the latest send to that number on that channel kind in
 the last 30 days (else unfiled). It is kept once by the provider's id at `reply_id_at` (a retry, or a call captured
 and sent again, is a duplicate and changes nothing), and its consent word applied in the order replies arrive; a
-channel with `stop` or `start` words must give `reply_id_at` (refused when saved otherwise), and a reply without an id
-records no consent. Without an id, the same item is a repeat only of the number's latest reply within 60 minutes. A
+channel with `stop` or `start` words must give `reply_id_at` (refused when saved otherwise); a stop word is honoured
+with or without an id, a start word only with one. Without an id, the same item is a repeat only of the number's latest reply within 60 minutes. A
 STOP skips the promotional sends and replies still waiting for that number (not one a delivery has claimed, whose
-provider call may be in flight), and delivery asks the opt-out and required consent again. A `stop` or `start` word records the
+provider call may be in flight), and delivery asks the opt-out and required consent again. A claim older than 15
+minutes (an attempt that died mid-call) fails the send, outcome unknown; it is never sent again on its own. A `stop` or `start` word records the
 number's choice for that channel (source "a reply to a message", or "a simulated reply"). Each reply kept commits the
 event `ferrum.message.received` (`entity`, `record_id` when filed; payload `{send, channel, thread, sent_by,
 simulated}`, never a number or words); an app's sink reads it with `Kernel::received_message` and files an unfiled one
