@@ -102,7 +102,6 @@ async fn fresh_minute() {
 fn agents_are_refused_while_the_build_is_closed() {
     refused(agent::admitted(false), "agents closed", "not available yet");
     assert!(agent::admitted(true).is_ok());
-    assert!(agent::admitted(agent::OPEN).is_ok(), "the test kit builds with agents-preview");
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! The built-in tools: generic and metadata-driven, so every entity, action, workflow and report of every
 //! installed package is covered without per-entity code.
 
-use crate::{Fail, ToolProvider};
+use crate::{AgentUse, Fail, ToolProvider};
 use ferrum_kernel::capability::snake;
 use ferrum_kernel::capability::{Invocation, Receipt};
 use ferrum_kernel::describe::{describe, entity_schema, permissions, record_output_schema};
@@ -337,6 +337,26 @@ pub(crate) fn tools(ctx: &Ctx) -> Vec<Value> {
             true,
         ),
         tool(
+            "get_request",
+            "Follow a request",
+            "Where a call that waits for a person stands (request:<id> from a receipt's request), or long work (job:<id>): working, completed with its result, failed with why, or cancelled.",
+            json!({"request": s("request:<id> or job:<id>")}),
+            &["request"],
+            true,
+            false,
+            true,
+        ),
+        tool(
+            "cancel_request",
+            "Withdraw a request",
+            "Withdraws your own request while it waits for a person (request:<id>), or asks your own long work to stop (job:<id>).",
+            json!({"request": s("request:<id> or job:<id>")}),
+            &["request"],
+            false,
+            true,
+            true,
+        ),
+        tool(
             "get_task",
             "Follow a task",
             "Where long work stands: job:<id> from bulk_records (or a capability answering {job}), request:<id> for a call waiting for a person. working, completed (with its result), failed (with why) or cancelled.",
@@ -490,8 +510,62 @@ pub(crate) fn entity_of(ctx: &Ctx, name: &str) -> Result<std::sync::Arc<EffEntit
     Ok(ent)
 }
 
+/// What an agent may do with built-in tool `name` (A2-A3 2.9.3); none for a name that is not built in.
+fn built_in_use(name: &str) -> Option<AgentUse> {
+    Some(match name {
+        "ferrum_overview"
+        | "describe_entity"
+        | "search_records"
+        | "get_record"
+        | "preview_record"
+        | "list_capabilities"
+        | "describe_capability"
+        | "run_report"
+        | "get_audit_trail"
+        | "get_collaboration"
+        | "my_assignments"
+        | "get_request"
+        | "get_task" => AgentUse::Read,
+        "create_record"
+        | "update_record"
+        | "delete_record"
+        | "submit_record"
+        | "cancel_record"
+        | "amend_record"
+        | "run_action"
+        | "workflow_transition"
+        | "invoke_capability"
+        | "invoke_batch"
+        | "add_comment"
+        | "assign_record"
+        | "set_tags" => AgentUse::Gate,
+        "cancel_request" => AgentUse::Bounded,
+        "bulk_records" | "customize_entity" => AgentUse::No,
+        _ => return None,
+    })
+}
+
+/// What an agent may do with tool `name`: the built-in table's, else what the provider that serves it declares; `No`
+/// for a tool nobody declared.
+pub(crate) fn agent_use(name: &str, providers: &[&dyn ToolProvider]) -> AgentUse {
+    built_in_use(name).unwrap_or_else(|| providers.iter().map(|p| p.agent_use(name)).find(|u| *u != AgentUse::No).unwrap_or(AgentUse::No))
+}
+
+/// The tools `tools/list` gives `ctx`: for an agent only those it may use.
+pub(crate) fn listed(ctx: &Ctx, providers: &[&dyn ToolProvider]) -> Vec<Value> {
+    tools(ctx)
+        .into_iter()
+        .chain(providers.iter().flat_map(|p| p.tools(ctx)))
+        .filter(|t| ctx.agent.is_none() || agent_use(t["name"].as_str().unwrap_or_default(), providers) != AgentUse::No)
+        .collect()
+}
+
 pub(crate) async fn call_tool(k: &Kernel, ctx: &Ctx, params: &Value, providers: &[&dyn ToolProvider]) -> Result<Value, Fail> {
     let name = params.get("name").and_then(Value::as_str).ok_or_else(|| Fail::Rpc(-32602, "tool name is required".into()))?;
+    // An agent runs only the tools declared for agents (A2-A3 2.9.3): any other is refused, never run.
+    if ctx.agent.is_some() && agent_use(name, providers) == AgentUse::No {
+        return Err(Fail::Tool(Error::Refused { code: "agent_tool", status: 403, message: format!("{name} is not a tool for agents"), pointer: None }));
+    }
     let empty = json!({});
     let args = params.get("arguments").filter(|a| a.is_object()).unwrap_or(&empty);
     let value = match run_tool(k, ctx, name, args).await {
@@ -549,7 +623,20 @@ async fn run_tool(k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Result<Val
             let (page, next) = k.catalog_page(ctx, &q)?;
             let caps: Vec<Value> = page
                 .into_iter()
-                .map(|c| json!({"id": c.id, "label": c.label, "entity": c.entity, "effect": c.effect, "description": c.description, "permissions": c.permissions}))
+                .map(|c| {
+                    let mut out = json!({"id": c.id, "label": c.label, "entity": c.entity, "effect": c.effect, "description": c.description, "permissions": c.permissions});
+                    // For an agent, what its table says of it before anything reacts to it (A2-A3 2.9.3, `for_you`): it runs,
+                    // a person decides it, or it is refused. What reacts to it may still ask a person when it is called.
+                    if let Some(a) = &ctx.agent {
+                        let classes = ferrum_meta::agents::classes(&ctx.schema, &c, &Value::Null, &ferrum_meta::agents::Alone);
+                        out["for_you"] = json!(match ferrum_meta::agents::decide(&a.table, &classes) {
+                            ferrum_meta::agents::Decision::Allowed => "runs",
+                            ferrum_meta::agents::Decision::NeedsPerson => "a person decides",
+                            ferrum_meta::agents::Decision::Forbidden => "refused",
+                        });
+                    }
+                    out
+                })
                 .collect();
             Ok(json!({"capabilities": caps, "next_cursor": next}))
         }
@@ -638,6 +725,14 @@ async fn run_tool(k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Result<Val
                 serde_json::from_value(args.get("op").cloned().unwrap_or(Value::Null)).map_err(|e| Fail::Tool(Error::invalid(format!("op: {e}"))))?;
             let job = k.bulk_job_keyed(ctx, &entity, ids, filters, &op, Some(key)).await?;
             Ok(json!({"task": format!("job:{job}")}))
+        }
+        "get_request" => {
+            let handle = arg(args, "request")?;
+            crate::tasks::get(k, ctx, handle).await?.ok_or_else(|| Fail::Tool(Error::NotFound("no such request".into())))
+        }
+        "cancel_request" => {
+            let handle = arg(args, "request")?;
+            crate::tasks::cancel(k, ctx, handle).await?.ok_or_else(|| Fail::Tool(Error::NotFound("no such request".into())))
         }
         "get_task" => {
             let handle = arg(args, "task")?;

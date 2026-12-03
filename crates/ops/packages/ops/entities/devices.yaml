@@ -83,3 +83,20 @@
     - {label: What It May Do, fields: [operations, metrics, topics]}
     - {label: Notes, collapsible: true, fields: [notes]}
   list: {columns: [device_name, device_code, kind, site, lifecycle], sort: device_name asc}
+  actions:
+    # An AI agent's proposal of work for this device (AG-9): a command that waits for a person, unless an envelope a
+    # person approved covers it. It decides nothing and moves no money.
+    - name: propose_command
+      label: Propose a command
+      permission: read
+      params:
+        - {name: operation, label: Operation, type: data, required: true}
+        - {name: payload, label: Payload, type: json}
+        - {name: expires_in_secs, label: Expires in seconds, type: int}
+        - {name: reason, label: Why, type: data, required: true}
+        - {name: evidence_at, label: Evidence read at, type: data, required: true}
+      contract:
+        effect: transactional_action
+        returns: {type: object}
+        completion: A proposal is recorded for a person or an approved envelope to decide; nothing has happened
+        agent: {money: false, destructive: false, decides: false}

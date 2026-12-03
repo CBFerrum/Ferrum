@@ -5,8 +5,8 @@
 //! every replica. Making, changing, pausing and revoking agents and their keys is a person's, at a screen
 //! ([`Ctx::person_only`]): no key (the owner's own included), agent, job or app does it.
 //!
-//! Until every check an agent's call meets has landed (AG-9), a build switch (the feature `agents-preview`, named only by
-//! the test kit) refuses every agent credential.
+//! Agents work where a workspace's `agents` setting turns them on (off by default, AG-9); an operator shuts them out of
+//! a kernel at run time with [`Kernel::close_agents`].
 
 use crate::Kernel;
 use crate::controls::Proof;
@@ -24,10 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
-/// Whether this build lets agents in at all: until AG-9 only a build with the feature `agents-preview` does.
-pub const OPEN: bool = cfg!(feature = "agents-preview");
-
-/// The build switch's decision: refused (403 `agents_closed`) unless `open`.
+/// The operator's switch's decision: refused (403 `agents_closed`) unless `open`.
 pub fn admitted(open: bool) -> Result<()> {
     match open {
         true => Ok(()),
@@ -63,7 +60,8 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { enabled: true, members_may_create: true, classes: default_table(), approver_role: None, caps: Caps::default() }
+        // Off until an administrator turns agents on for the workspace (AG-9).
+        Settings { enabled: false, members_may_create: true, classes: default_table(), approver_role: None, caps: Caps::default() }
     }
 }
 
@@ -1327,11 +1325,11 @@ pub enum Offer {
 }
 
 impl Kernel {
-    /// Whether this kernel lets agents in at all: refused (403 `agents_closed`) in a build without `agents-preview`
-    /// (until AG-9), or once [`Kernel::close_agents`] shut them out. Nobody makes an agent or a key, and no agent's
-    /// credential opens anything, while it refuses (AG-1-2-fix 5).
+    /// Whether this kernel lets agents in at all: refused (403 `agents_closed`) once [`Kernel::close_agents`] shut them
+    /// out. Nobody makes an agent or a key, and no agent's credential opens anything, while it refuses (AG-1-2-fix 5);
+    /// each workspace's `agents` setting decides the rest (AG-9).
     pub fn agents_admitted(&self) -> Result<()> {
-        admitted(OPEN && !self.agents_closed.load(std::sync::atomic::Ordering::Relaxed))
+        admitted(!self.agents_closed.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Shuts agents out of this kernel as a build without them does: what a test asks of such a build. Never opens.

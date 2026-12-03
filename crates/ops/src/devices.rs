@@ -136,6 +136,15 @@ impl DocHook for DeviceHook {
         "ops.device"
     }
 
+    /// `propose_command`: an agent's or a person's proposal of work for this device (AG-9, `crate::mcp::propose`).
+    async fn action(&self, hc: &mut HookCtx<'_>, name: &str, doc: &Doc, params: &Value) -> Result<Option<Value>> {
+        if name != "propose_command" {
+            return Ok(None);
+        }
+        let id: Uuid = doc.get("id").and_then(Value::as_str).and_then(|s| s.parse().ok()).ok_or_else(|| Error::internal("a device without its id"))?;
+        crate::mcp::propose(hc.kernel, hc.ctx, hc.tx, id, params).await.map(Some)
+    }
+
     async fn validate_change(&self, hc: &mut HookCtx<'_>, old: Option<&Doc>, doc: &Doc) -> Result<()> {
         let Some(old) = old else {
             let tenant = hc.ctx.tenant;

@@ -48,6 +48,15 @@ fn no_store() -> Error {
 
 #[async_trait::async_trait]
 impl ToolProvider for FileTools {
+    /// An agent reads a file by a link, and uploads only what is its own, within its day's bytes (A2-A3 2.9.3).
+    fn agent_use(&self, name: &str) -> ferrum_mcp::AgentUse {
+        match name {
+            "file_link" => ferrum_mcp::AgentUse::Read,
+            "start_upload" | "complete_upload" => ferrum_mcp::AgentUse::Bounded,
+            _ => ferrum_mcp::AgentUse::No,
+        }
+    }
+
     fn tools(&self, _: &Ctx) -> Vec<Value> {
         let id = |d: &str| json!({"type": "string", "format": "uuid", "description": d});
         vec![

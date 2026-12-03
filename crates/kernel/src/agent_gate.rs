@@ -107,7 +107,7 @@ fn amount(
 pub(crate) async fn still(tx: &mut Tx, tenant: Uuid, a: &AgentCtx) -> Result<()> {
     let ok: Option<bool> = sqlx::query_scalar(
         "select a.state = 'active' and (a.expires_at is null or a.expires_at > now()) and a.revision = $3 \
-                and coalesce(t.settings -> 'agents' ->> 'enabled', 'true') <> 'false' \
+                and coalesce(t.settings -> 'agents' ->> 'enabled', 'false') = 'true' \
          from agent a join tenant t on t.id = a.tenant_id where a.tenant_id = $1 and a.id = $2",
     )
     .bind(tenant)

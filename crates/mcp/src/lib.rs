@@ -18,7 +18,7 @@ mod resources;
 mod tasks;
 mod tools;
 
-pub use provider::{ToolProvider, tool_definition};
+pub use provider::{AgentUse, ToolProvider, tool_definition};
 
 use base64::Engine;
 use ferrum_kernel::{Ctx, Error, Kernel};
@@ -216,7 +216,7 @@ async fn dispatch(k: &Kernel, ctx: &Ctx, msg: Value, providers: &[&dyn ToolProvi
         "server/discover" => {
             Ok(json!({"supportedVersions": SUPPORTED, "capabilities": {"tools": {}, "resources": {}, "prompts": {}}, "instructions": INSTRUCTIONS}))
         }
-        "tools/list" => Ok(json!({"tools": tools::tools(ctx).into_iter().chain(providers.iter().flat_map(|p| p.tools(ctx))).collect::<Vec<_>>()})),
+        "tools/list" => Ok(json!({"tools": tools::listed(ctx, providers)})),
         "tools/call" => tools::call_tool(k, ctx, &params, providers).await,
         "resources/list" => Ok(resources::resources(k, ctx, providers).await),
         "resources/templates/list" => Ok(json!({"resourceTemplates": [

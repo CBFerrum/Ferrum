@@ -175,9 +175,18 @@ impl Kit {
         start(connect(&self.url).await, &self.url, &self.apps, &self.packages, &self.settings, &self.files, &self.mail).await.0
     }
 
-    /// A workspace `slug` with `packages` (and what they depend on), and `settings` (`Value::Null` for none), its
-    /// administrator `admin@{slug}.test` signed in.
+    /// A workspace `slug` with `packages` (and what they depend on), and `settings` (`Value::Null` for none; agents on
+    /// unless they name `agents`), its administrator `admin@{slug}.test` signed in.
     pub async fn workspace(&self, slug: &str, packages: &[&str], settings: Value) -> Workspace {
+        // Agents are off in a workspace until it turns them on (AG-9); a suite's workspace has them on unless its
+        // settings say otherwise.
+        let mut settings = settings;
+        if settings.get("agents").is_none() {
+            if !settings.is_object() {
+                settings = serde_json::json!({});
+            }
+            settings["agents"] = serde_json::json!({"enabled": true});
+        }
         let email = format!("admin@{slug}.test");
         let tenant = self
             .k

@@ -180,6 +180,10 @@ pub struct SearchTool(pub Arc<Kernel>);
 
 #[async_trait::async_trait]
 impl ferrum_mcp::ToolProvider for SearchTool {
+    fn agent_use(&self, name: &str) -> ferrum_mcp::AgentUse {
+        if name == "search_workspace" { ferrum_mcp::AgentUse::Read } else { ferrum_mcp::AgentUse::No }
+    }
+
     fn tools(&self, _ctx: &Ctx) -> Vec<Value> {
         vec![ferrum_mcp::tool_definition(
             "search_workspace",
@@ -200,7 +204,11 @@ impl ferrum_mcp::ToolProvider for SearchTool {
             return None;
         }
         let q = args["q"].as_str().unwrap_or_default();
-        let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 50) as usize;
+        let mut limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 50) as usize;
+        // An agent's hits are at most its records per call (A2-A3 2.9.3).
+        if let Some(a) = &ctx.agent {
+            limit = limit.min(a.limits.records_per_call as usize);
+        }
         Some(search(&self.0, ctx, q, limit).await.map(|r| json!({"results": r["results"], "partial": r["partial"]})))
     }
 }

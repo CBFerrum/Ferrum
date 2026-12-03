@@ -65,32 +65,51 @@ async fn run(k: &Kernel, ctx: &Ctx, name: &str, args: &Value) -> Result<Value> {
             site::command_site(k, ctx, id).await?;
             commands::describe(k, ctx, id).await
         }
+        // A proposal is the device's operation `propose_command`, through the gate under the caller's key (AG-9): an
+        // agent's goes as its table and grants say, with its receipt.
         _ => {
-            site::may(ctx, site::DISPATCH)?;
-            let target = uuid(args, "target")?;
-            site::device_site(k, ctx, target).await?;
-            current(k, ctx, target, args).await?;
-            let why = text(args, "reason")?;
-            let cmd = NewCommand {
-                target,
-                operation: text(args, "operation")?,
-                schema_version: 1,
-                payload: args.get("payload").cloned().unwrap_or(Value::Null),
-                expires_in_secs: args.get("expires_in_secs").and_then(Value::as_i64).unwrap_or(3600),
-                correlation_id: Some(format!("agent: {why}")),
-                issuer: Issuer::Ai,
-                ..Default::default()
-            };
-            let mut tx = k.db.tenant_tx(ctx.tenant).await?;
-            let issued = commands::issue(&mut tx, ctx, cmd).await?;
-            tx.commit().await?;
-            Ok(json!({"id": issued.id, "state": issued.state.as_str(), "note": "A proposal: a person or an approved envelope decides. Nothing has happened."}))
+            let params = json!({"operation": text(args, "operation")?, "payload": args.get("payload").cloned().unwrap_or(Value::Null),
+                                "expires_in_secs": args.get("expires_in_secs").cloned().unwrap_or(Value::Null), "reason": text(args, "reason")?,
+                                "evidence_at": text(args, "evidence_at")?});
+            let inv = ferrum_kernel::capability::Invocation::new("ops.device.propose_command", json!({"id": uuid(args, "target")?, "params": params}))
+                .key(text(args, "idempotency_key")?);
+            let r = k.invoke(ctx, inv).await?;
+            Ok(json!({"capability": r.capability, "repeated": r.repeated, "result": r.result, "request": r.request}))
         }
     }
 }
 
+/// The device's `propose_command` (AG-9), in the caller's transaction: what `ops_propose` invokes.
+pub(crate) async fn propose(k: &Kernel, ctx: &Ctx, tx: &mut ferrum_kernel::Tx, target: Uuid, params: &Value) -> Result<Value> {
+    site::may(ctx, site::DISPATCH)?;
+    site::device_site(k, ctx, target).await?;
+    current(k, ctx, target, params).await?;
+    let why = text(params, "reason")?;
+    let cmd = NewCommand {
+        target,
+        operation: text(params, "operation")?,
+        schema_version: 1,
+        payload: params.get("payload").cloned().unwrap_or(Value::Null),
+        expires_in_secs: params.get("expires_in_secs").and_then(Value::as_i64).unwrap_or(3600),
+        correlation_id: Some(format!("agent: {why}")),
+        issuer: Issuer::Ai,
+        ..Default::default()
+    };
+    let issued = commands::issue(tx, ctx, cmd).await?;
+    Ok(json!({"id": issued.id, "state": issued.state.as_str(), "note": "A proposal: a person or an approved envelope decides. Nothing has happened."}))
+}
+
 #[async_trait::async_trait]
 impl ToolProvider for OpsTools {
+    /// An agent looks and proposes; its proposal goes through the gate (A2-A3 2.9.3).
+    fn agent_use(&self, name: &str) -> ferrum_mcp::AgentUse {
+        match name {
+            "ops_overview" | "ops_command" => ferrum_mcp::AgentUse::Read,
+            "ops_propose" => ferrum_mcp::AgentUse::Gate,
+            _ => ferrum_mcp::AgentUse::No,
+        }
+    }
+
     fn tools(&self, ctx: &Ctx) -> Vec<Value> {
         if !ctx.schema.packages.iter().any(|p| p == "ops") {
             return vec![];
@@ -120,8 +139,9 @@ impl ToolProvider for OpsTools {
                 "ops_propose",
                 "Propose work for a device",
                 "Writes a proposal for a person to approve. It cannot start anything itself, and a device accepts only what it was commissioned for.",
-                json!({"target": {"type": "string", "description": "The device's id"}, "evidence_at": {"type": "string", "description": "The server_time of the ops_overview this rests on"}, "operation": {"type": "string"}, "payload": {"type": "object"}, "expires_in_secs": {"type": "integer"}, "reason": {"type": "string", "description": "Why, for the person deciding"}}),
-                &["target", "operation", "reason", "evidence_at"],
+                json!({"target": {"type": "string", "description": "The device's id"}, "evidence_at": {"type": "string", "description": "The server_time of the ops_overview this rests on"}, "operation": {"type": "string"}, "payload": {"type": "object"}, "expires_in_secs": {"type": "integer"}, "reason": {"type": "string", "description": "Why, for the person deciding"},
+                       "idempotency_key": {"type": "string", "minLength": 8, "maxLength": 200, "description": "One key per proposal you mean"}}),
+                &["target", "operation", "reason", "evidence_at", "idempotency_key"],
                 false,
                 false,
                 false,

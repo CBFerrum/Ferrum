@@ -13,6 +13,13 @@ pub(crate) struct Events;
 
 #[async_trait::async_trait]
 impl ToolProvider for Events {
+    fn agent_use(&self, name: &str) -> crate::AgentUse {
+        match name {
+            "list_events" | "subscribe" | "poll_events" => crate::AgentUse::Read,
+            _ => crate::AgentUse::No,
+        }
+    }
+
     fn tools(&self, _: &Ctx) -> Vec<Value> {
         vec![
             tool(
