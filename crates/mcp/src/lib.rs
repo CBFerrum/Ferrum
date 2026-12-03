@@ -12,6 +12,7 @@
 //! plugin entities included — is covered without per-entity code. Every call runs through the same permission-checked
 //! kernel paths as the REST API, as the caller.
 
+mod events;
 mod provider;
 mod resources;
 mod tools;
@@ -197,6 +198,7 @@ pub async fn handle_with(k: &Kernel, ctx: &Ctx, msg: Value, providers: &[&dyn To
 }
 
 async fn dispatch(k: &Kernel, ctx: &Ctx, msg: Value, providers: &[&dyn ToolProvider], era: Era) -> Option<Value> {
+    let providers: &[&dyn ToolProvider] = &std::iter::once(&events::Events as &dyn ToolProvider).chain(providers.iter().copied()).collect::<Vec<_>>();
     let id = msg.get("id").cloned().filter(|v| v.is_string() || v.is_number());
     let Some(method) = msg.get("method").and_then(Value::as_str) else {
         return id.map(|id| rpc_error(id, -32600, "invalid request: missing method"));

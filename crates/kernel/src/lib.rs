@@ -105,6 +105,8 @@ pub mod webpush;
 pub mod window;
 pub mod workspace_move;
 pub mod zones;
+// The event feed agents and programs poll (A4-P5).
+pub mod feed;
 
 pub use ctx::{Access, Action, Ctx, Made, PermSet, row_scope};
 pub use db::{Db, DbConfig, Trace, Tx, with_retry};
