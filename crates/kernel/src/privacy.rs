@@ -336,6 +336,7 @@ fn blank(f: &FieldDef, id: Uuid) -> Value {
         FieldType::Url => json!("https://erased.invalid"),
         FieldType::Date => json!("1900-01-01"),
         FieldType::Json => json!({}),
+        FieldType::Decimal | FieldType::Currency | FieldType::Percent | FieldType::Int => json!(0),
         _ => json!(format!("Erased {token}")),
     }
 }

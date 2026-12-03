@@ -686,6 +686,11 @@ pub const ERASABLE_TYPES: &[FieldType] = &[
     FieldType::Date,
     FieldType::Json,
     FieldType::Table,
+    // Coordinates and other figures about a person (N7): erased to null, a required one to 0.
+    FieldType::Decimal,
+    FieldType::Currency,
+    FieldType::Percent,
+    FieldType::Int,
 ];
 
 /// A fully loaded package: manifest + entity files + SQL + print templates.

@@ -496,7 +496,7 @@ impl Catalog {
                 }
                 for f in &pd.erase {
                     if field(f).is_none_or(|x| !crate::types::ERASABLE_TYPES.contains(&x.ftype)) {
-                        return invalid(format!("{name}: personal data of {}: {f} is not a text, contact, date, JSON or table field", pd.entity));
+                        return invalid(format!("{name}: personal data of {}: {f} is not a text, contact, date, number, JSON or table field", pd.entity));
                     }
                 }
                 if pd.phone.as_deref().is_some_and(|f| field(f).is_none_or(|x| !matches!(x.ftype, FieldType::Phone | FieldType::Data))) {
@@ -2088,5 +2088,22 @@ mod tests {
     fn a_package_that_does_not_depend_on_the_overlay_cannot_name_it() {
         let e = with_overlay_role("staff", "holds", "{name: Weigher, permissions: [{entity: Hold, actions: [weigh]}]}").unwrap_err().to_string();
         assert!(e.contains("Hold has no action weigh"), "{e}");
+    }
+
+    #[test]
+    fn a_decimal_field_may_be_declared_for_erasure() {
+        let with = |erase: &str| {
+            Catalog::from_packages(vec![
+                pkg("{package: core, version: '1'}", CORE),
+                pkg(
+                    &format!("{{package: maps, version: '0.1.0', depends: [core], personal_data: [{{entity: Place, match: owner, erase: [{erase}]}}]}}"),
+                    "[{name: Place, label: Place, kind: master, fields: [{name: owner, type: email}, {name: lat, type: decimal}, \
+                      {name: visits, type: int}, {name: seen, type: check}]}]",
+                ),
+            ])
+        };
+        with("owner, lat, visits").expect("coordinates and counts may be erased");
+        let e = with("seen").unwrap_err().to_string();
+        assert!(e.contains("seen is not a text, contact, date, number, JSON or table field"), "{e}");
     }
 }
