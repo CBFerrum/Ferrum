@@ -351,10 +351,18 @@ fn the_feed_answers_outside_callers_as_an_unknown_route_and_skips_off_apps() {
         let pk = w.storefront().await;
         let ann = w.portal_person("ann@x.test").await;
         let (token, _) = w.customer(&pk, ann).await;
-        let (unknown, _, said) = w.call(Method::GET, "/api/no-such-route", Cred::Bearer(&pk), &[], None).await;
+        let (unknown, _, mut said) = w.call(Method::GET, "/api/no-such-route", Cred::Bearer(&pk), &[], None).await;
+        // An unknown route's answer names the path asked and its own request (`operation`): the rest must be the same.
+        said["message"] = json!(said["message"].as_str().unwrap_or_default().replace("/api/no-such-route", "/api/events/head"));
+        if let Some(o) = said.as_object_mut() {
+            o.remove("operation");
+        }
         // Guard: `reader` in events.rs.
         for (who, cred) in [("no one", Cred::None), ("a publishable key", Cred::Bearer(&pk)), ("a customer token", Cred::Bearer(&token))] {
-            let (status, _, body) = w.call(Method::GET, "/api/events/head", cred, &[], None).await;
+            let (status, _, mut body) = w.call(Method::GET, "/api/events/head", cred, &[], None).await;
+            if let Some(o) = body.as_object_mut() {
+                o.remove("operation");
+            }
             assert_eq!((status, &body), (unknown, &said), "the feed answered {who} otherwise than an unknown route");
         }
         // Staff read the shop's events while it is open to programs, and none once it is off.
@@ -363,7 +371,15 @@ fn the_feed_answers_outside_callers_as_an_unknown_route_and_skips_off_apps() {
         let cursor = head["cursor"].as_str().expect("a cursor").to_string();
         item(&w, "Bolt").await;
         let items = |page: &Value| page["events"].as_array().into_iter().flatten().filter(|e| e["entity"] == json!("ShopItem")).count();
-        let (_, _, page) = w.call(Method::GET, &format!("/api/events?cursor={cursor}&limit=50"), Cred::Cookie(&w.cookie), &[], None).await;
+        // An event is read once every transaction older than it has ended (the feed's snapshot rule): on a shared
+        // PostgreSQL that may take a moment.
+        let mut page = Value::Null;
+        for _ in 0..30 {
+            page = w.call(Method::GET, &format!("/api/events?cursor={cursor}&limit=50&wait_ms=1000"), Cred::Cookie(&w.cookie), &[], None).await.2;
+            if items(&page) > 0 {
+                break;
+            }
+        }
         assert_eq!(items(&page), 1, "{page}");
         w.level("shop", "off").await;
         let (_, _, page) = w.call(Method::GET, &format!("/api/events?cursor={cursor}&limit=50"), Cred::Cookie(&w.cookie), &[], None).await;

@@ -13,7 +13,7 @@ use serial_test::serial;
 
 const PORTAL: &str = "my.acme.api.test";
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHgiI4WCvZNC5LqVxGwSU2o"; // RFC 7636 appendix B
+const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"; // RFC 7636 appendix B
 
 /// The shop's key with a return address, and the portal host.
 async fn hosted(w: &World) -> String {

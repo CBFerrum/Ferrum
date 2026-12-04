@@ -292,7 +292,10 @@ async fn boot(url: &str) -> (AppState, axum::Router) {
         // both for the suites to hold some and still be served.
         s["db_max_connections"] = json!(40);
     }
-    let base = <App as Hooks>::after_context(AppContext::builder(Environment::Test, config).build()).await.expect("boot");
+    let mut ctx = AppContext::builder(Environment::Test, config).build();
+    // Loco's own start makes the mailer from `mailer:` (test.yaml: the stub); the builder does not.
+    ctx.mailer = ferrum_server::settings::mailer(&ctx.config).expect("mailer");
+    let base = <App as Hooks>::after_context(ctx).await.expect("boot");
     let st = base.shared_store.get::<AppState>().expect("state");
     let router = App::routes(&base).to_router::<App>(base.clone(), axum::Router::new()).expect("router");
     let r = App::after_routes(router, &base).await.expect("layers");
