@@ -219,7 +219,10 @@ rules). Studio's `Dashboard Viewer` is one: an app shipping dashboards needs giv
 
 **A collection action that writes (N5a).** A collection action (`collection: true`) may ask `permission: write`: a
 role whose rule names it (`{entity: Device, actions: [fleet_command]}`) runs it with no `create` or `write` on the
-entity; anyone else needs entity-wide `write`. The rule takes no `where`, `via`, `if_owner` or `shared`.
+entity; anyone else needs entity-wide `write`. The rule takes no `where`, `via`, `if_owner` or `shared`. A collection
+action with `permission: create` passes the gate for any create grant and its handler receives no row scope, so a
+handler that writes as the system checks the caller's create scope itself (as before N5a; Studio's "Make A Copy" saves
+with the caller's context, checked per record).
 
 **Engine writes.** `Kernel::set_values_tx` writes derived values with no validation, hook, event or new version (a
 consequence of an audited action in the same transaction). A provider's change that IS a new version goes through

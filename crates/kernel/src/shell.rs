@@ -540,7 +540,12 @@ impl Kernel {
             return Err(Error::Forbidden("this sign-in opened a session already".into()));
         }
         // Two at once: the unique index keeps the second out.
-        self.open_session_on(s, ttl, user_agent, ip, None, zone, None, &["oauth"], None, Some(&digest)).await
+        self.open_session_on(s, ttl, user_agent, ip, None, zone, None, &["oauth"], None, Some(&digest)).await.map_err(|e| {
+            match e.to_string().contains("user_session_native_token") {
+                true => Error::Forbidden("this sign-in opened a session already".into()),
+                false => e,
+            }
+        })
     }
 
     /// A session on the site host `host` (docs/builder/decisions.md BD-89): it works there alone, as its person's
