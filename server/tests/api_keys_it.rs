@@ -75,18 +75,18 @@ fn an_integrations_key_acts_with_its_role_and_outlives_its_maker() {
             as_maker.call(Method::POST, "/api/admin/integrations", Cred::Cookie(&as_maker.cookie), &[], Some(json!({"name": "Stock Sync"}))).await;
         assert_eq!((status, made["role"].as_str()), (StatusCode::CREATED, Some("Integration: Stock Sync")), "{made}");
         // Its role reads items, nothing more.
-        let rule = ferrum_meta::PermissionDef { entity: "Item".into(), read: true, ..Default::default() };
+        let rule = ferrum_meta::PermissionDef { entity: "ShopItem".into(), read: true, ..Default::default() };
         as_maker.k.set_role_permission(&as_maker.admin, "Integration: Stock Sync", &rule).await.unwrap();
-        as_maker.k.insert(&as_maker.admin, "Item", json!({"title": "Bolt"}).as_object().cloned().unwrap()).await.unwrap();
+        as_maker.k.insert(&as_maker.admin, "ShopItem", json!({"title": "Bolt"}).as_object().cloned().unwrap()).await.unwrap();
         let (status, body) =
             as_maker.confirmed(Method::POST, &format!("/api/admin/integrations/{}/keys", made["id"].as_str().unwrap()), json!({"name": "sync"})).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         let key = body["key"].as_str().unwrap().to_string();
         async fn reads(w: &World, key: &str) -> StatusCode {
-            w.call(Method::GET, "/api/v1/Item", Cred::Bearer(key), &[], None).await.0
+            w.call(Method::GET, "/api/v1/ShopItem", Cred::Bearer(key), &[], None).await.0
         }
         assert_eq!(reads(&as_maker, &key).await, StatusCode::OK, "its role reads items");
-        let (status, _, _) = as_maker.call(Method::POST, "/api/v1/Item", Cred::Bearer(&key), &[], Some(json!({"title": "Nut"}))).await;
+        let (status, _, _) = as_maker.call(Method::POST, "/api/v1/ShopItem", Cred::Bearer(&key), &[], Some(json!({"title": "Nut"}))).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "and makes none: its role is all it may do");
         // The maker leaves: the key is the integration's, not theirs (guard: the key's user is the service account).
         as_maker.k.set_user_active(&as_maker.admin, maker, false).await.unwrap();
@@ -110,7 +110,7 @@ fn a_narrowed_key_or_an_outside_person_reaches_no_platform_operation() {
         let notify = json!({"input": {"user": w.admin.user, "title": "Hello", "body": "from outside"}});
         let path = "/api/capabilities/ferrum.notify/invoke";
         // Guard: `ferrum.*` meets the narrowing in `admits`.
-        for narrowing in [json!({"operations": ["shop.item.list"]}), json!({"apps": ["shop"]})] {
+        for narrowing in [json!({"operations": ["shop.shop_item.list"]}), json!({"apps": ["shop"]})] {
             let key = w.key(narrowing.clone()).await;
             let (status, _, body) = w.call(Method::POST, path, Cred::Bearer(&key), &[("idempotency-key", "notify-12345678")], Some(notify.clone())).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "a key narrowed by {narrowing}: {body}");

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use serial_test::serial;
 
 async fn item(w: &World, title: &str) -> String {
-    let made = w.k.insert(&w.admin, "Item", json!({"title": title, "price": "9.50"}).as_object().cloned().unwrap()).await.unwrap();
+    let made = w.k.insert(&w.admin, "ShopItem", json!({"title": title, "price": "9.50"}).as_object().cloned().unwrap()).await.unwrap();
     made["id"].as_str().unwrap().to_string()
 }
 
@@ -44,12 +44,12 @@ fn the_app_document_lists_only_that_apps_operations_for_the_audience() {
         let staff_ids = ids(&staff);
         // Guard: the app's own operations only (`app_operations`' owner filter).
         assert!(staff_ids.iter().all(|p| p.starts_with("/capabilities/shop.")), "another app's operation listed: {staff_ids:?}");
-        assert!(staff_ids.contains(&"/capabilities/shop.item.peek/invoke".to_string()), "{staff_ids:?}");
+        assert!(staff_ids.contains(&"/capabilities/shop.shop_item.peek/invoke".to_string()), "{staff_ids:?}");
         let (_, anyone) = document(&w, "shop", "anyone").await;
         let anyone_ids = ids(&anyone);
         // Guard: the audience filter: a staff operation is not documented for visitors.
-        assert!(!anyone_ids.contains(&"/capabilities/shop.item.peek/invoke".to_string()), "a staff operation for anyone: {anyone_ids:?}");
-        assert!(anyone_ids.contains(&"/capabilities/shop.item.quote/invoke".to_string()), "{anyone_ids:?}");
+        assert!(!anyone_ids.contains(&"/capabilities/shop.shop_item.peek/invoke".to_string()), "a staff operation for anyone: {anyone_ids:?}");
+        assert!(anyone_ids.contains(&"/capabilities/shop.shop_item.quote/invoke".to_string()), "{anyone_ids:?}");
         assert!(!anyone.to_string().contains("secret_note"), "a field no api block shows");
         // An app not open to customer apps documents nothing for them.
         w.call(Method::PUT, "/api/admin/api/apps/shop", Cred::Cookie(&w.cookie), &[], Some(json!({"level": "server"}))).await;
@@ -79,13 +79,13 @@ fn a_cacheable_query_is_a_get_with_one_parameter_per_field() {
         let w = World::new().await;
         w.level("shop", "public").await;
         let (_, doc) = document(&w, "shop", "anyone").await;
-        let quote = &doc["paths"]["/capabilities/shop.item.quote/invoke"];
+        let quote = &doc["paths"]["/capabilities/shop.shop_item.quote/invoke"];
         // Guard: `as_get`: a visitor's query that declares `cache` is a GET, every other a POST.
         let names: Vec<&str> =
             quote["get"]["parameters"].as_array().expect("a GET").iter().filter(|p| p["in"] == "query").filter_map(|p| p["name"].as_str()).collect();
         assert_eq!(names, ["id", "qty"], "{quote}");
         assert!(quote["get"]["responses"].get("304").is_some(), "{quote}");
-        assert!(doc["paths"]["/capabilities/shop.item.stock/invoke"].get("post").is_some(), "a query without cache is a POST");
+        assert!(doc["paths"]["/capabilities/shop.shop_item.stock/invoke"].get("post").is_some(), "a query without cache is a POST");
     });
 }
 
@@ -98,7 +98,7 @@ fn a_change_requires_an_idempotency_key_in_the_document() {
         let add = &doc["paths"]["/capabilities/shop.cart.add_item/invoke"]["post"];
         let key = add["parameters"].as_array().expect("parameters").iter().find(|p| p["name"] == "Idempotency-Key").cloned().expect("Idempotency-Key");
         assert_eq!((key["in"].as_str(), key["required"].as_bool()), (Some("header"), Some(true)), "{add}");
-        let peek = &doc["paths"]["/capabilities/shop.item.peek/invoke"]["get"];
+        let peek = &doc["paths"]["/capabilities/shop.shop_item.peek/invoke"]["get"];
         assert!(peek["parameters"].as_array().unwrap().iter().all(|p| p["name"] != "Idempotency-Key"), "a query asks for no key: {peek}");
     });
 }
@@ -128,10 +128,10 @@ fn every_door_answer_matches_its_documented_schema() {
                 })
             })
         };
-        let (_, _, quote) = w.door(Method::GET, &pk, &format!("/capabilities/shop.item.quote/invoke?id={i}&qty=2"), &[], None).await;
-        assert!(matches(&output("/capabilities/shop.item.quote/invoke", "get"), &quote["result"]), "{quote}");
-        let (_, stock) = w.invoke(&pk, "shop.item.stock", json!({"id": i}), &[]).await;
-        assert!(matches(&output("/capabilities/shop.item.stock/invoke", "post"), &stock["result"]), "{stock}");
+        let (_, _, quote) = w.door(Method::GET, &pk, &format!("/capabilities/shop.shop_item.quote/invoke?id={i}&qty=2"), &[], None).await;
+        assert!(matches(&output("/capabilities/shop.shop_item.quote/invoke", "get"), &quote["result"]), "{quote}");
+        let (_, stock) = w.invoke(&pk, "shop.shop_item.stock", json!({"id": i}), &[]).await;
+        assert!(matches(&output("/capabilities/shop.shop_item.stock/invoke", "post"), &stock["result"]), "{stock}");
     });
 }
 
@@ -159,7 +159,7 @@ fn dry_run_over_rest_changes_nothing() {
         assert_eq!(after["qty"], json!(1), "a dry run changed the cart");
         // The publishable key's door offers none: never run for real by mistake.
         let pk = w.storefront().await;
-        let (status, _, _) = w.door(Method::POST, &pk, "/capabilities/shop.item.stock/invoke?dry_run=1", &[], Some(json!({"input": {}}))).await;
+        let (status, _, _) = w.door(Method::POST, &pk, "/capabilities/shop.shop_item.stock/invoke?dry_run=1", &[], Some(json!({"input": {}}))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     });
 }
@@ -199,7 +199,7 @@ fn an_unknown_api_version_is_refused_with_the_supported() {
         let (status, _, body) = w.call(Method::GET, "/api/capabilities/openapi.json?app=shop", Cred::Cookie(&w.cookie), &old, None).await;
         assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("api_version")), "{body}");
         assert!(body["message"].as_str().is_some_and(|m| m.contains("2026-12-01")), "{body}");
-        let (status, body) = w.invoke(&pk, "shop.item.list", json!({}), &old).await;
+        let (status, body) = w.invoke(&pk, "shop.shop_item.list", json!({}), &old).await;
         assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("api_version")), "{body}");
     });
 }
@@ -211,10 +211,10 @@ fn past_its_sunset_an_operation_is_gone() {
         let w = World::new().await;
         let pk = w.storefront().await;
         let i = item(&w, "Bolt").await;
-        let (status, body) = w.invoke(&pk, "shop.item.stock_v0", json!({"id": i}), &[]).await;
+        let (status, body) = w.invoke(&pk, "shop.shop_item.stock_v0", json!({"id": i}), &[]).await;
         assert_eq!((status, body["error"].as_str()), (StatusCode::GONE, Some("gone")), "{body}");
         // Before its sunset, it answers and says when it ends.
-        let (status, h, body) = w.door(Method::POST, &pk, "/capabilities/shop.item.stock_v1/invoke", &[], Some(json!({"input": {"id": i}}))).await;
+        let (status, h, body) = w.door(Method::POST, &pk, "/capabilities/shop.shop_item.stock_v1/invoke", &[], Some(json!({"input": {"id": i}}))).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(h.get("deprecation").is_some() && h.get("sunset").and_then(|v| v.to_str().ok()).is_some_and(|s| s.contains("2099")), "{h:?}");
     });
@@ -298,7 +298,7 @@ fn keys_made_in_a_sandbox_are_test_keys() {
             w.k.customer_door(ferrum_kernel::api::DoorRequest {
                 tenant: w.tenant,
                 publishable_key: value,
-                capability: "shop.item.list".into(),
+                capability: "shop.shop_item.list".into(),
                 input: json!({}),
                 idempotency_key: None,
                 handles: vec![],
@@ -359,7 +359,7 @@ fn the_feed_answers_outside_callers_as_an_unknown_route_and_skips_off_apps() {
         assert_eq!(status, StatusCode::OK, "{head}");
         let cursor = head["cursor"].as_str().expect("a cursor").to_string();
         item(&w, "Bolt").await;
-        let items = |page: &Value| page["events"].as_array().into_iter().flatten().filter(|e| e["entity"] == json!("Item")).count();
+        let items = |page: &Value| page["events"].as_array().into_iter().flatten().filter(|e| e["entity"] == json!("ShopItem")).count();
         let (_, _, page) = w.call(Method::GET, &format!("/api/events?cursor={cursor}&limit=50"), Cred::Cookie(&w.cookie), &[], None).await;
         assert_eq!(items(&page), 1, "{page}");
         w.level("shop", "off").await;

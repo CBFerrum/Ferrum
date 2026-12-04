@@ -15,7 +15,7 @@ use serial_test::serial;
 const STAFF_KEY: &str = "idempotency-key";
 
 async fn item(w: &World, title: &str) -> String {
-    let made = w.k.insert(&w.admin, "Item", json!({"title": title, "price": "9.50", "secret_note": "cost 3"}).as_object().cloned().unwrap()).await.unwrap();
+    let made = w.k.insert(&w.admin, "ShopItem", json!({"title": title, "price": "9.50", "secret_note": "cost 3"}).as_object().cloned().unwrap()).await.unwrap();
     made["id"].as_str().unwrap().to_string()
 }
 
@@ -27,10 +27,10 @@ fn a_staff_operation_is_not_found_through_a_publishable_key() {
         let pk = w.storefront().await;
         let i = item(&w, "Bolt").await;
         // Guard: the audience check in `admits` (a staff operation's audience is below the visitor's).
-        let (status, body) = w.invoke(&pk, "shop.item.peek", json!({"id": i}), &[]).await;
+        let (status, body) = w.invoke(&pk, "shop.shop_item.peek", json!({"id": i}), &[]).await;
         assert_eq!((status, body["error"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")), "{body}");
         let (_, _, listed) = w.door(Method::GET, &pk, "/capabilities", &[], None).await;
-        assert!(!listed.to_string().contains("shop.item.peek"), "not listed either: {listed}");
+        assert!(!listed.to_string().contains("shop.shop_item.peek"), "not listed either: {listed}");
     });
 }
 
@@ -45,7 +45,7 @@ fn a_public_apps_dependency_stays_closed_to_customers() {
         assert_eq!(status, StatusCode::CREATED, "{key}");
         let pk = key["key"].as_str().unwrap();
         // Guard: the level check in `admits` (the owner app itself must be public).
-        let (status, _) = w.invoke(pk, "shop.item.list", json!({}), &[]).await;
+        let (status, _) = w.invoke(pk, "shop.shop_item.list", json!({}), &[]).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "the shop is not public, though `other` is built on it");
     });
 }
@@ -86,14 +86,14 @@ fn a_visitor_reads_only_what_visitor_roles_and_api_blocks_allow() {
         let w = World::new().await;
         let pk = w.storefront().await;
         item(&w, "Bolt").await;
-        let (status, body) = w.invoke(&pk, "shop.item.list", json!({}), &[]).await;
+        let (status, body) = w.invoke(&pk, "shop.shop_item.list", json!({}), &[]).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let row = &body["result"][0];
         // Guard: `shape_receipt` (the api list fields with id) and `mask`.
         assert_eq!((row["title"].as_str(), row["price"].as_str()), (Some("Bolt"), Some("9.50")), "{body}");
         assert!(row.get("secret_note").is_none(), "a field the api block does not show: {body}");
         // A filter not declared is refused.
-        let (status, body) = w.invoke(&pk, "shop.item.list", json!({"filters": [["secret_note", "=", "cost 3"]]}), &[]).await;
+        let (status, body) = w.invoke(&pk, "shop.shop_item.list", json!({"filters": [["secret_note", "=", "cost 3"]]}), &[]).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     });
 }
@@ -176,7 +176,7 @@ fn a_revoked_publishable_key_is_refused_at_the_next_request() {
     run(|| async {
         let w = World::new().await;
         let pk = w.storefront().await;
-        assert_eq!(w.invoke(&pk, "shop.item.list", json!({}), &[]).await.0, StatusCode::OK);
+        assert_eq!(w.invoke(&pk, "shop.shop_item.list", json!({}), &[]).await.0, StatusCode::OK);
         let (_, _, keys) = w.call(Method::GET, "/api/admin/publishable-keys", Cred::Cookie(&w.cookie), &[], None).await;
         let id = keys["keys"][0]["id"].as_str().unwrap().to_string();
         w.call(Method::DELETE, &format!("/api/admin/publishable-keys/{id}"), Cred::Cookie(&w.cookie), &[], None).await;
@@ -185,7 +185,7 @@ fn a_revoked_publishable_key_is_refused_at_the_next_request() {
             w.k.customer_door(ferrum_kernel::api::DoorRequest {
                 tenant: w.tenant,
                 publishable_key: pk.clone(),
-                capability: "shop.item.list".into(),
+                capability: "shop.shop_item.list".into(),
                 input: json!({}),
                 idempotency_key: None,
                 handles: vec![],
@@ -231,7 +231,7 @@ fn a_key_of_another_workspace_on_this_host_is_not_found() {
         let (status, _, _) = w
             .call(
                 Method::POST,
-                &format!("/api/pk/{pk}/capabilities/shop.item.list/invoke"),
+                &format!("/api/pk/{pk}/capabilities/shop.shop_item.list/invoke"),
                 Cred::None,
                 &[("host", "globex.api.test")],
                 Some(json!({"input": {}})),
@@ -292,7 +292,7 @@ fn a_result_holds_only_the_returns_properties_and_the_api_fields() {
         assert_eq!(body["result"], json!({"qty": 3}), "{body}");
         // Guard: `shape_receipt` in door_invoke: a list's rows keep the api list fields and `id`, none of the record's own.
         item(&w, "Bolt").await;
-        let (status, body) = w.invoke(&pk, "shop.item.list", json!({}), &[]).await;
+        let (status, body) = w.invoke(&pk, "shop.shop_item.list", json!({}), &[]).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let mut keys: Vec<&str> = body["result"][0].as_object().expect("a row").keys().map(String::as_str).collect();
         keys.sort();
@@ -370,10 +370,10 @@ fn not_open_not_yours_and_missing_answer_alike() {
         let i = item(&w, "Bolt").await;
         let (cart, _) = w.cart(&pk, "x").await;
         let answers = [
-            w.invoke(&pk, "shop.item.peek", json!({"id": i}), &[]).await, // not open: a staff operation
+            w.invoke(&pk, "shop.shop_item.peek", json!({"id": i}), &[]).await, // not open: a staff operation
             w.invoke(&pk, "shop.cart.view", json!({"id": cart, "params": {}}), &[]).await, // not yours: no handle
-            w.invoke(&pk, "nothing.thing.missing", json!({}), &[]).await, // not there
-            w.invoke(&pk, "other.ledger.tally", json!({}), &[]).await,    // the floor
+            w.invoke(&pk, "nothing.thing.missing", json!({}), &[]).await,      // not there
+            w.invoke(&pk, "other.ledger.tally", json!({}), &[]).await,         // the floor
         ];
         for (status, body) in &answers {
             assert_eq!((*status, body["error"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")), "{body}");
@@ -392,7 +392,7 @@ fn a_restricted_workspace_answers_unavailable() {
         let mut tx = w.k.db.system_tx().await.unwrap();
         sqlx::query("update tenant set account_state = 'restricted' where id = $1").bind(w.tenant).execute(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
-        let (status, _) = w.invoke(&pk, "shop.item.list", json!({}), &[]).await;
+        let (status, _) = w.invoke(&pk, "shop.shop_item.list", json!({}), &[]).await;
         assert_eq!(status, StatusCode::OK, "it reads");
         // Guard: the read-only check in door_call.
         let (status, body) = w
@@ -530,9 +530,9 @@ fn a_non_canonical_get_is_refused() {
         let w = World::new().await;
         let pk = w.storefront().await;
         let i = item(&w, "Bolt").await;
-        let ok = format!("/capabilities/shop.item.quote/invoke?id={i}&qty=2");
+        let ok = format!("/capabilities/shop.shop_item.quote/invoke?id={i}&qty=2");
         assert_eq!(w.door(Method::GET, &pk, &ok, &[], None).await.0, StatusCode::OK);
-        for bad in [format!("/capabilities/shop.item.quote/invoke?qty=2&id={i}"), format!("/capabilities/shop.item.quote/invoke?id={i}&qty=02")] {
+        for bad in [format!("/capabilities/shop.shop_item.quote/invoke?qty=2&id={i}"), format!("/capabilities/shop.shop_item.quote/invoke?id={i}&qty=02")] {
             let (status, _, body) = w.door(Method::GET, &pk, &bad, &[], None).await;
             assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("not_canonical")), "{bad}: {body}");
         }
@@ -576,7 +576,7 @@ fn uncached_searches_are_counted_per_network() {
         let (status, body) = search("198.51.100.150").await;
         assert_eq!(status, StatusCode::OK, "another network: {body}");
         // A list that declares no search refuses `q`.
-        let (status, body) = w.invoke(&pk, "shop.item.list", json!({"q": "mug"}), &[]).await;
+        let (status, body) = w.invoke(&pk, "shop.shop_item.list", json!({"q": "mug"}), &[]).await;
         assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("schema_invalid")), "{body}");
     });
 }
@@ -593,7 +593,7 @@ fn a_list_filters_sorts_and_selects_only_on_declared_fields() {
         let answer = |input: serde_json::Value| {
             let (w, pk) = (&w, pk.clone());
             async move {
-                let (status, body) = w.invoke(&pk, "shop.item.list", input, &[]).await;
+                let (status, body) = w.invoke(&pk, "shop.shop_item.list", input, &[]).await;
                 (status, body["error"].as_str().map(str::to_string), body["pointer"].as_str().map(str::to_string))
             }
         };
@@ -625,7 +625,7 @@ fn the_doors_catalog_shows_only_the_api_fields() {
         let text = body.to_string();
         // Guard: `door_schemas` in `door_catalog`.
         assert!(!text.contains("secret_note"), "a field no api block shows is described: {body}");
-        let list = body["capabilities"].as_array().unwrap().iter().find(|c| c["id"] == "shop.item.list").cloned().expect("the list");
+        let list = body["capabilities"].as_array().unwrap().iter().find(|c| c["id"] == "shop.shop_item.list").cloned().expect("the list");
         assert!(list["output"]["items"]["properties"].get("title").is_some(), "{list}");
     });
 }

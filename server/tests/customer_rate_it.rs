@@ -54,7 +54,7 @@ fn a_renderer_secret_with_fetch_metadata_or_an_origin_is_refused() {
         let w = World::new().await;
         let pk = w.storefront().await;
         for extra in [[("ferrum-renderer", "fr_x"), ("origin", "https://shop.example")], [("ferrum-renderer", "fr_x"), ("sec-fetch-site", "same-origin")]] {
-            let (status, _, body) = w.door(Method::POST, &pk, "/capabilities/shop.item.list/invoke", &extra, Some(json!({"input": {}}))).await;
+            let (status, _, body) = w.door(Method::POST, &pk, "/capabilities/shop.shop_item.list/invoke", &extra, Some(json!({"input": {}}))).await;
             // Guard: the renderer-from-a-browser check in `cors`.
             assert_eq!((status, body["error"].as_str()), (StatusCode::FORBIDDEN, Some("origin")), "{extra:?}: {body}");
         }
@@ -92,14 +92,14 @@ fn random_keys_from_one_network_leave_other_workspaces_doors_open() {
     run(|| async {
         let w = World::new().await;
         let pk = w.storefront().await;
-        assert_eq!(w.invoke(&pk, "shop.item.list", json!({}), &[]).await.0, StatusCode::OK, "the key, now known to this server");
+        assert_eq!(w.invoke(&pk, "shop.shop_item.list", json!({}), &[]).await.0, StatusCode::OK, "the key, now known to this server");
         // 30 made-up keys from one network: each 404, and past its 20 lookups none is read.
         for n in 0..30 {
             let fake = format!("pk_live_{:024}", n);
             let (status, _, _) = w
                 .call(
                     Method::POST,
-                    &format!("/api/pk/{fake}/capabilities/shop.item.list/invoke"),
+                    &format!("/api/pk/{fake}/capabilities/shop.shop_item.list/invoke"),
                     Cred::None,
                     &[("x-forwarded-for", "192.0.2.50")],
                     Some(json!({"input": {}})),
@@ -113,7 +113,7 @@ fn random_keys_from_one_network_leave_other_workspaces_doors_open() {
         let (status, _, body) = w
             .call(
                 Method::POST,
-                &format!("/api/pk/{fresh}/capabilities/shop.item.list/invoke"),
+                &format!("/api/pk/{fresh}/capabilities/shop.shop_item.list/invoke"),
                 Cred::None,
                 &[("x-forwarded-for", "198.51.100.9")],
                 Some(json!({"input": {}})),
@@ -130,7 +130,7 @@ fn said(e: &ferrum_server::error::ApiError) -> String {
 
 /// An item made at a screen: its id.
 async fn item(w: &World, title: &str) -> String {
-    let (status, _, made) = w.call(Method::POST, "/api/v1/Item", Cred::Cookie(&w.cookie), &[], Some(json!({"title": title}))).await;
+    let (status, _, made) = w.call(Method::POST, "/api/v1/ShopItem", Cred::Cookie(&w.cookie), &[], Some(json!({"title": title}))).await;
     assert!(status.is_success(), "{made}");
     made["id"].as_str().expect("an id").to_string()
 }
@@ -146,10 +146,10 @@ fn a_flood_on_the_door_leaves_staff_turns_free() {
         for i in 0..w.st.door.workspace_turns() {
             held.push(turns(&w.st, w.tenant, &format!("10.0.{i}.0/24"), Lane::Customer).await.expect("a turn"));
         }
-        let (status, body) = w.invoke(&pk, "shop.item.list", json!({}), &[]).await;
+        let (status, body) = w.invoke(&pk, "shop.shop_item.list", json!({}), &[]).await;
         assert_eq!((status, body["error"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("busy")), "the door is full: {body}");
         // Guard: the door's pool is apart from staff's turns (`Door::pools`): staff answer while it is full.
-        let (status, _, body) = w.call(Method::GET, "/api/v1/Item", Cred::Cookie(&w.cookie), &[], None).await;
+        let (status, _, body) = w.call(Method::GET, "/api/v1/ShopItem", Cred::Cookie(&w.cookie), &[], None).await;
         assert_eq!(status, StatusCode::OK, "staff while the door is full: {body}");
     });
 }
@@ -172,18 +172,18 @@ fn a_handful_of_networks_cannot_hold_a_storefronts_turns() {
         assert!(said(&third).contains("busy"), "{}", said(&third));
         // Two networks hold the anonymous-read pair: a third visitor's read waits and is told busy.
         let i = item(&w, "Bolt").await;
-        let read = format!("/capabilities/shop.item.quote/invoke?id={i}&qty=2");
+        let read = format!("/capabilities/shop.shop_item.quote/invoke?id={i}&qty=2");
         let a = turns(&w.st, w.tenant, "10.2.1.0/24", Lane::Read).await.expect("a read turn");
         let b = turns(&w.st, w.tenant, "10.2.2.0/24", Lane::Read).await.expect("a read turn");
         let (status, _, body) = w.door(Method::GET, &pk, &read, &[], None).await;
         // Guard: the pair (`reads`, 2 turns) in `turns`.
         assert_eq!((status, body["error"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("busy")), "a third stranger's read: {body}");
         // Guard: visitors' POSTs have turns of their own (`posts`, review M6): strangers' reads do not hold them.
-        let (status, body) = w.invoke(&pk, "shop.item.list", json!({}), &[]).await;
+        let (status, body) = w.invoke(&pk, "shop.shop_item.list", json!({}), &[]).await;
         assert_eq!(status, StatusCode::OK, "a visitor's POST beside strangers' reads: {body}");
         let ann = w.portal_person("ann@acme.test").await;
         let (token, _) = w.customer(&pk, ann).await;
-        let (status, body) = w.invoke(&pk, "shop.item.list", json!({}), &[("authorization", &format!("Bearer {token}"))]).await;
+        let (status, body) = w.invoke(&pk, "shop.shop_item.list", json!({}), &[("authorization", &format!("Bearer {token}"))]).await;
         assert_eq!(status, StatusCode::OK, "a customer is not held by strangers' reads: {body}");
         // And the other way: networks holding every visitors' POST turn leave reads their pair.
         drop((a, b));
@@ -191,7 +191,7 @@ fn a_handful_of_networks_cannot_hold_a_storefronts_turns() {
         for n in 0..(w.st.door.workspace_turns() / 4).max(2) {
             posts.push(turns(&w.st, w.tenant, &format!("10.2.{}.0/24", 10 + n), Lane::Post).await.expect("a POST turn"));
         }
-        let (status, body) = w.invoke(&pk, "shop.item.list", json!({}), &[]).await;
+        let (status, body) = w.invoke(&pk, "shop.shop_item.list", json!({}), &[]).await;
         assert_eq!((status, body["error"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("busy")), "every POST turn held: {body}");
         let (status, _, body) = w.door(Method::GET, &pk, &read, &[], None).await;
         assert_eq!(status, StatusCode::OK, "a read beside held POSTs: {body}");
@@ -308,11 +308,11 @@ fn per_network_limit_holds_across_two_replicas() {
         assert!(status.is_success(), "{body}");
         let (_, other) = w.replica().await;
         let from = "198.51.100.20";
-        assert_eq!(w.invoke_via(&w.r, &pk, "shop.item.list", json!({}), from).await, StatusCode::OK);
-        assert_eq!(w.invoke_via(&w.r, &pk, "shop.item.list", json!({}), from).await, StatusCode::OK);
-        assert_eq!(w.invoke_via(&other, &pk, "shop.item.list", json!({}), from).await, StatusCode::OK);
+        assert_eq!(w.invoke_via(&w.r, &pk, "shop.shop_item.list", json!({}), from).await, StatusCode::OK);
+        assert_eq!(w.invoke_via(&w.r, &pk, "shop.shop_item.list", json!({}), from).await, StatusCode::OK);
+        assert_eq!(w.invoke_via(&other, &pk, "shop.shop_item.list", json!({}), from).await, StatusCode::OK);
         // Guard: the exact count (`count_hit` of `pk|{key}|{net}` in `invoke_with`): the fourth, on either replica, is refused.
-        assert_eq!(w.invoke_via(&other, &pk, "shop.item.list", json!({}), from).await, StatusCode::TOO_MANY_REQUESTS, "three a minute in all");
+        assert_eq!(w.invoke_via(&other, &pk, "shop.shop_item.list", json!({}), from).await, StatusCode::TOO_MANY_REQUESTS, "three a minute in all");
     });
 }
 
@@ -328,7 +328,7 @@ fn per_operation_rate_is_exact() {
             w.k.customer_door(ferrum_kernel::api::DoorRequest {
                 tenant: w.tenant,
                 publishable_key: pk.clone(),
-                capability: "shop.item.stock".into(),
+                capability: "shop.shop_item.stock".into(),
                 input: json!({"id": mug, "params": {}}),
                 idempotency_key: None,
                 handles: vec![],
@@ -359,17 +359,17 @@ fn past_the_local_count_nothing_reaches_the_database() {
             n
         };
         // An admitted request is counted in the database.
-        assert_eq!(w.invoke_via(&w.r, &pk, "shop.item.list", json!({}), "198.51.100.40").await, StatusCode::OK);
+        assert_eq!(w.invoke_via(&w.r, &pk, "shop.shop_item.list", json!({}), "198.51.100.40").await, StatusCode::OK);
         assert_eq!(rows().await, 1);
         // 3,000 requests from another network spend the replica's share without a database count (each is refused later,
         // before any turn: a GET that is no cacheable query).
-        let path = format!("/api/pk/{pk}/capabilities/shop.item.list/invoke?x=1");
+        let path = format!("/api/pk/{pk}/capabilities/shop.shop_item.list/invoke?x=1");
         for _ in 0..3000 {
             let (status, _) = w.send(&w.r, Method::GET, &path, &[("x-forwarded-for", "192.0.2.60")], None).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
         }
         // Guard: the local share (`per_key.check_local` in `front`): the next is refused in memory, nothing is written.
-        assert_eq!(w.invoke_via(&w.r, &pk, "shop.item.list", json!({}), "192.0.2.60").await, StatusCode::TOO_MANY_REQUESTS, "refused in memory");
+        assert_eq!(w.invoke_via(&w.r, &pk, "shop.shop_item.list", json!({}), "192.0.2.60").await, StatusCode::TOO_MANY_REQUESTS, "refused in memory");
         assert_eq!(rows().await, 1, "no count of the refused network");
     });
 }

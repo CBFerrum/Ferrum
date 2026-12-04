@@ -38,7 +38,7 @@ fn manifest(id: &str) -> &'static str {
 /// and then reaches only through the handle it is given (add an item, view it), and a customer reaches as their own by
 /// the cart's identity field `shopper` (read, list, view), through the portal role every portal person holds.
 pub const ITEMS: &str = r#"
-- name: Item
+- name: ShopItem
   label: Item
   kind: master
   title_field: title
@@ -106,7 +106,7 @@ pub const ITEMS: &str = r#"
     - name: add_item
       label: Add Item
       permission: write
-      params: [{name: item, label: Item, type: link, to: Item}, {name: qty, label: Qty, type: int}]
+      params: [{name: item, label: Item, type: link, to: ShopItem}, {name: qty, label: Qty, type: int}]
       contract:
         effect: transactional_action
         returns: {type: object, additionalProperties: false, properties: {qty: {type: integer}}}
@@ -199,7 +199,7 @@ fn acting_for(ctx: &Ctx) -> Ctx {
 /// erring, as the micro-cache sees it).
 struct Items;
 
-/// While set, `shop.item.quote` answers 503 (api_cache_it).
+/// While set, `shop.shop_item.quote` answers 503 (api_cache_it).
 pub static QUOTE_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[async_trait]
@@ -219,7 +219,7 @@ impl ferrum_kernel::DocHook for Items {
 fn packages_of(name: &str) -> Result<Vec<ferrum_meta::Package>, ferrum_meta::MetaError> {
     let (manifest, entities) = match name {
         "shop" => (
-            "package: shop\nversion: 0.1.0\ndepends: [core]\nroles:\n  - name: Shop Visitor\n    visitor: true\n    permissions:\n      - {entity: Item, read: true, actions: [quote, stock, stock_v1, stock_v0]}\n      - {entity: Cart, actions: [start]}\n  - name: Shop Customers\n    portal: true\n    portal_default: true\n    permissions:\n      - {entity: Cart, read: true, if_owner: true, actions: [view]}\npersonal_data:\n  - {entity: Cart, match: email, erase: [email]}\n",
+            "package: shop\nversion: 0.1.0\ndepends: [core]\nroles:\n  - name: Shop Visitor\n    visitor: true\n    permissions:\n      - {entity: ShopItem, read: true, actions: [quote, stock, stock_v1, stock_v0]}\n      - {entity: Cart, actions: [start]}\n  - name: Shop Customers\n    portal: true\n    portal_default: true\n    permissions:\n      - {entity: Cart, read: true, if_owner: true, actions: [view]}\npersonal_data:\n  - {entity: Cart, match: email, erase: [email]}\n",
             ITEMS,
         ),
         _ => ("package: other\nversion: 0.1.0\ndepends: [shop]\n", LEDGER),
@@ -250,7 +250,7 @@ pub fn extend() {
                 register: |h: &mut HookRegistry| {
                     h.add_site("shop", Arc::new(Echo));
                     h.register("Cart", Arc::new(Carts));
-                    h.register("Item", Arc::new(Items));
+                    h.register("ShopItem", Arc::new(Items));
                 },
                 reports: Vec::new,
                 maintenance: |_, _| Box::pin(async { Ok(()) }),

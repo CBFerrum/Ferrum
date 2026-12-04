@@ -14,12 +14,12 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 async fn item(w: &World, title: &str) -> String {
-    let made = w.k.insert(&w.admin, "Item", json!({"title": title, "price": "9.50"}).as_object().cloned().unwrap()).await.unwrap();
+    let made = w.k.insert(&w.admin, "ShopItem", json!({"title": title, "price": "9.50"}).as_object().cloned().unwrap()).await.unwrap();
     made["id"].as_str().unwrap().to_string()
 }
 
 fn quote(i: &str) -> String {
-    format!("/capabilities/shop.item.quote/invoke?id={i}&qty=2")
+    format!("/capabilities/shop.shop_item.quote/invoke?id={i}&qty=2")
 }
 
 fn said(h: &axum::http::HeaderMap, name: header::HeaderName) -> Option<String> {
@@ -100,11 +100,11 @@ fn a_customer_or_handle_answer_is_never_cacheable() {
         // A customer's GET is refused (personal answers stay out of URLs); their POST is private.
         assert_eq!(w.door(Method::GET, &pk, &quote(&i), &[("authorization", &bearer)], None).await.0, StatusCode::BAD_REQUEST);
         let input = json!({"input": {"id": i, "params": {"qty": 2}}});
-        let (status, h, _) = w.door(Method::POST, &pk, "/capabilities/shop.item.quote/invoke", &[("authorization", &bearer)], Some(input.clone())).await;
+        let (status, h, _) = w.door(Method::POST, &pk, "/capabilities/shop.shop_item.quote/invoke", &[("authorization", &bearer)], Some(input.clone())).await;
         assert_eq!((status, said(&h, header::CACHE_CONTROL).as_deref()), (StatusCode::OK, Some("private, no-store")));
         assert!(h.get(header::ETAG).is_none());
         // Guard: only a GET is cacheable (`api_cache::cacheable`): a visitor's POST of the same query is private too.
-        let (status, h, _) = w.door(Method::POST, &pk, "/capabilities/shop.item.quote/invoke", &[], Some(input)).await;
+        let (status, h, _) = w.door(Method::POST, &pk, "/capabilities/shop.shop_item.quote/invoke", &[], Some(input)).await;
         assert_eq!((status, said(&h, header::CACHE_CONTROL).as_deref()), (StatusCode::OK, Some("private, no-store")), "a POST cached");
         // A handle's answer.
         let (cart, handle) = w.cart(&pk, "mine").await;
@@ -133,7 +133,7 @@ fn a_role_edit_or_a_switch_is_seen_at_the_next_request() {
         assert_eq!(w.door(Method::GET, &pk, &quote(&i), &[], None).await.0, StatusCode::OK);
         // The visitor role no longer reaches items: likewise.
         let mut tx = w.k.db.system_tx().await.unwrap();
-        sqlx::query("delete from role_permission where tenant_id = $1 and role = 'Shop Visitor' and entity = 'Item'")
+        sqlx::query("delete from role_permission where tenant_id = $1 and role = 'Shop Visitor' and entity = 'ShopItem'")
             .bind(w.tenant)
             .execute(&mut *tx)
             .await

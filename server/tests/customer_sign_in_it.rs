@@ -167,8 +167,8 @@ fn a_member_signs_in_as_their_customer_self() {
         let (status, _, me) = w.door(Method::GET, &pk, "/customer/me", &[("authorization", &bearer)], None).await;
         assert_eq!((status, me["email"].as_str()), (StatusCode::OK, Some("admin@acme.test")), "{me}");
         // As a customer, an administrator reaches no staff operation through the door.
-        let i = w.k.insert(&w.admin, "Item", json!({"title": "Bolt"}).as_object().cloned().unwrap()).await.unwrap();
-        let (status, body) = w.invoke(&pk, "shop.item.peek", json!({"id": i["id"]}), &[("authorization", &bearer)]).await;
+        let i = w.k.insert(&w.admin, "ShopItem", json!({"title": "Bolt"}).as_object().cloned().unwrap()).await.unwrap();
+        let (status, body) = w.invoke(&pk, "shop.shop_item.peek", json!({"id": i["id"]}), &[("authorization", &bearer)]).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     });
 }
@@ -283,7 +283,7 @@ fn a_token_is_refused_at_the_server_door_mcp_sockets_cookies_and_another_key() {
         let pk = hosted(&w).await;
         let (access, _) = w.customer(&pk, w.admin.user).await;
         // Guard: `Sessions::validate` refuses a token with `aud`.
-        for path in ["/api/v1/Item", "/api/meta/schema", "/api/capabilities", "/api/admin/api"] {
+        for path in ["/api/v1/ShopItem", "/api/meta/schema", "/api/capabilities", "/api/admin/api"] {
             let (status, _, _) = w.call(Method::GET, path, Cred::Bearer(&access), &[], None).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
         }

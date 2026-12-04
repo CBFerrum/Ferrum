@@ -154,13 +154,13 @@ fn making_a_role_a_visitor_checks_every_rule() {
             let (status, _, body) = w.call(Method::PUT, "/api/admin/roles/Browsers/permissions", Cred::Cookie(&w.cookie), &[], Some(r)).await;
             (status, body)
         };
-        let (status, body) = rule(json!({"entity": "Item", "read": true, "write": true})).await;
+        let (status, body) = rule(json!({"entity": "ShopItem", "read": true, "write": true})).await;
         assert!(status.is_success(), "a staff role's rule: {body}");
         // Guard: every rule on the role checked against rule 10 in `set_role_visitor`.
         let (status, body) = w.confirmed(Method::PUT, "/api/admin/roles/Browsers/visitor", json!({"visitor": true})).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert!(body.to_string().contains("write"), "the rule that must change is named: {body}");
-        let (status, body) = rule(json!({"entity": "Item", "read": true})).await;
+        let (status, body) = rule(json!({"entity": "ShopItem", "read": true})).await;
         assert!(status.is_success(), "{body}");
         // Confirmed for that change, it is a visitor role.
         let (status, _, body) = w.call(Method::PUT, "/api/admin/roles/Browsers/visitor", Cred::Cookie(&w.cookie), &[], Some(json!({"visitor": true}))).await;
