@@ -81,6 +81,7 @@ pub const ITEMS: &str = r#"
   label: Cart
   kind: master
   title_field: note
+  search_fields: [note]
   fields:
     - {name: note, label: Note, type: data}
     - {name: qty, label: Qty, type: int}
