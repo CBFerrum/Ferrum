@@ -78,7 +78,9 @@ async fn world() -> World {
     let mut tx = k.db.system_tx().await.unwrap();
     sqlx::query("insert into oauth_client (id, name, redirect_uris) values ('app:mobile', 'Ferrum', '{ferrum://callback}')").execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
-    let code = k.oauth_issue_code(&admin, "app:mobile", "ferrum://callback", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "S256").await.expect("a code");
+    // Approved at the consent page: a person at a screen.
+    let at_screen = ferrum_kernel::Ctx { made: ferrum_kernel::Made::Screen, in_person: true, ..admin.clone() };
+    let code = k.oauth_issue_code(&at_screen, "app:mobile", "ferrum://callback", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "S256").await.expect("a code");
     let grant = k.oauth_redeem_code("app:mobile", &code, "ferrum://callback", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk").await.expect("a grant");
     World { base, r, st, k, tenant, admin, tv: root.token_version, refresh: grant.refresh_token }
 }
@@ -342,6 +344,7 @@ fn a_token_of_another_workspace_an_old_version_or_a_setup_token_opens_nothing() 
         // Its administrator holds a grant of the client there: only the host stands between that token and this host.
         let them = w.k.login("other", "admin@other.test", PASSWORD).await.unwrap();
         let their = w.k.load_ctx(other, them.user, None, "it".into()).await.unwrap();
+        let their = ferrum_kernel::Ctx { made: ferrum_kernel::Made::Screen, in_person: true, ..their };
         let code = w.k.oauth_issue_code(&their, "app:mobile", "ferrum://callback", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "S256").await.unwrap();
         w.k.oauth_redeem_code("app:mobile", &code, "ferrum://callback", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk").await.unwrap();
         let mut claims = Map::new();
