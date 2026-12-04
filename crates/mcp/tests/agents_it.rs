@@ -276,12 +276,19 @@ fn get_request_answers_requests_and_jobs_its_owner_queued() {
         let got = w.as_agent("tools/call", json!({"name": "get_request", "arguments": {"request": format!("request:{request}")}}), &[]).await;
         assert_eq!(got["result"]["structuredContent"]["status"], json!("working"), "{got}");
         // A job its call queued for its owner (agent_id and created_by): its to read.
-        let mut tx = w.k().db.tenant_tx(w.ws.tenant).await.unwrap();
-        sqlx::query("select set_config('ferrum.agent', $1, true)").bind(w.agent.to_string()).execute(&mut *tx).await.unwrap();
-        let job = ferrum_kernel::jobs::enqueue(&mut tx, w.ws.tenant, Some(w.owner.user), ferrum_kernel::jobs::NewJob::new("mcpagents.nothing", json!({})))
-            .await
-            .unwrap();
-        tx.commit().await.unwrap();
+        // Queued inside the agent's call, in its own transaction, as the kernel queues work for it (the fence).
+        let job = ferrum_testkit::agent_run(w.agent, &[ferrum_meta::agents::Class::Transactional], false, async {
+            let mut tx = w.k().db.tenant_tx(w.ws.tenant).await.unwrap();
+            if let Some(run) = ferrum_kernel::agent::claim_run() {
+                ferrum_kernel::agent::open_run(&mut tx, &run).await.unwrap();
+            }
+            let job = ferrum_kernel::jobs::enqueue(&mut tx, w.ws.tenant, Some(w.owner.user), ferrum_kernel::jobs::NewJob::new("mcpagents.nothing", json!({})))
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            job
+        })
+        .await;
         let got = w.as_agent("tools/call", json!({"name": "get_request", "arguments": {"request": format!("job:{job}")}}), &[]).await;
         assert_eq!(got["result"]["structuredContent"]["taskId"], json!(format!("job:{job}")), "{got}");
     });
@@ -291,10 +298,17 @@ fn get_request_answers_requests_and_jobs_its_owner_queued() {
 fn a_system_job_from_an_agents_call_is_not_its_to_read_or_cancel() {
     run(async {
         let w = world("ag9-system-job").await;
-        let mut tx = w.k().db.tenant_tx(w.ws.tenant).await.unwrap();
-        sqlx::query("select set_config('ferrum.agent', $1, true)").bind(w.agent.to_string()).execute(&mut *tx).await.unwrap();
-        let job = ferrum_kernel::jobs::enqueue(&mut tx, w.ws.tenant, None, ferrum_kernel::jobs::NewJob::new("mcpagents.nothing", json!({}))).await.unwrap();
-        tx.commit().await.unwrap();
+        // Queued inside the agent's call, in its own transaction, as the kernel queues work for it (the fence).
+        let job = ferrum_testkit::agent_run(w.agent, &[ferrum_meta::agents::Class::Transactional], false, async {
+            let mut tx = w.k().db.tenant_tx(w.ws.tenant).await.unwrap();
+            if let Some(run) = ferrum_kernel::agent::claim_run() {
+                ferrum_kernel::agent::open_run(&mut tx, &run).await.unwrap();
+            }
+            let job = ferrum_kernel::jobs::enqueue(&mut tx, w.ws.tenant, None, ferrum_kernel::jobs::NewJob::new("mcpagents.nothing", json!({}))).await.unwrap();
+            tx.commit().await.unwrap();
+            job
+        })
+        .await;
         for tool in ["get_request", "cancel_request"] {
             let r = w.as_agent("tools/call", json!({"name": tool, "arguments": {"request": format!("job:{job}")}}), &[]).await;
             assert_eq!(r["result"]["isError"], json!(true), "{tool}: a system job is not its (C:N9): {r}");
