@@ -68,7 +68,7 @@ fn an_integrations_key_acts_with_its_role_and_outlives_its_maker() {
     run(|| async {
         let w = World::new().await;
         // A second administrator makes the integration and its key.
-        let maker = w.k.create_user(&w.admin, "maker@acme.test", "Maker", Some(apiworld::PASSWORD), &["Administrator".to_string()], true).await.unwrap();
+        let maker = w.k.create_user(&w.admin, "maker@acme.test", "Maker", Some(apiworld::PASSWORD), &[], true).await.unwrap();
         let cookie = w.sign_in("maker@acme.test").await;
         let mut as_maker = World { cookie, ..w };
         let (status, _, made) =

@@ -288,6 +288,9 @@ async fn boot(url: &str) -> (AppState, axum::Router) {
     ferrum_server::settings::set_database_url(&mut config, url.to_string());
     if let Some(s) = config.settings.as_mut() {
         s["packages_dir"] = json!(dir.join("../packages").to_string_lossy());
+        // A replica's door turns are a quarter of its connections, one workspace's at most half of those: enough of
+        // both for the suites to hold some and still be served.
+        s["db_max_connections"] = json!(40);
     }
     let base = <App as Hooks>::after_context(AppContext::builder(Environment::Test, config).build()).await.expect("boot");
     let st = base.shared_store.get::<AppState>().expect("state");
@@ -331,7 +334,8 @@ impl World {
                 admin_password: PASSWORD.into(),
                 admin_name: None,
                 packages: vec![],
-                settings: None,
+                // Agents on (off until a workspace turns them on, AG-9): the suites ask what an agent may do here.
+                settings: Some(serde_json::json!({"agents": {"enabled": true}})),
             })
             .await
             .unwrap();
@@ -471,7 +475,13 @@ impl World {
     /// The shop opened to customer apps, and a publishable key for `https://shop.example`: its value.
     pub async fn storefront(&self) -> String {
         self.level("shop", "public").await;
-        let (status, made) = self.confirmed(Method::POST, "/api/admin/publishable-keys", json!({"name": "Store", "origins": ["https://shop.example"]})).await;
+        let (status, made) = self
+            .confirmed(
+                Method::POST,
+                "/api/admin/publishable-keys",
+                json!({"name": format!("Store {}", uuid::Uuid::now_v7().simple()), "origins": ["https://shop.example"]}),
+            )
+            .await;
         assert_eq!(status, StatusCode::CREATED, "{made}");
         made["key"].as_str().unwrap().to_string()
     }

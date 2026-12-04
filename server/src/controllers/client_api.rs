@@ -99,7 +99,8 @@ impl Door {
             per_key: RateLimiter::local_only("door-key", Duration::from_secs(60), 3000),
             keys: Mutex::new(HashMap::new()),
             replica: Arc::new(Semaphore::new((db_max_connections / 4).max(1) as usize)),
-            each: (tenant_requests / 2).max(2) as usize,
+            // Never more than half of all doors' turns: one workspace's flood leaves the others theirs (A11 2.8).
+            each: ((tenant_requests / 2).max(2)).min((db_max_connections / 8).max(1)) as usize,
             workspaces: Mutex::new(HashMap::new()),
             networks: Mutex::new(HashMap::new()),
             bodies: Arc::new(Mutex::new(Bodies::default())),

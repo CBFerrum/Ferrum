@@ -340,7 +340,13 @@ fn per_operation_rate_is_exact() {
         let answers = futures_util::future::join_all((0..10).map(|_| ask())).await;
         let limited = answers.iter().filter(|a| matches!(a, Err(ferrum_kernel::Error::TooManyRequests(_)))).count();
         // Guard: the contract's `rate` counted by `rate_limit` in the door (`door_call`).
-        assert_eq!((answers.len() - limited, limited), (3, 7), "{answers:?}");
+        let windows: Vec<(String, i32)> = {
+            let mut tx = w.k.db.system_tx().await.unwrap();
+            let rows = sqlx::query_as("select key, hits from rate_window where key like 'api|%'").fetch_all(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+            rows
+        };
+        assert_eq!((answers.len() - limited, limited), (3, 7), "{windows:?} {answers:?}");
         assert!(answers.iter().any(|a| a.as_ref().is_ok_and(|a| a.result["left"] == 7)), "{answers:?}");
     });
 }
@@ -365,8 +371,8 @@ fn past_the_local_count_nothing_reaches_the_database() {
         // before any turn: a GET that is no cacheable query).
         let path = format!("/api/pk/{pk}/capabilities/shop.shop_item.list/invoke?x=1");
         for _ in 0..3000 {
-            let (status, _) = w.send(&w.r, Method::GET, &path, &[("x-forwarded-for", "192.0.2.60")], None).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let (status, body) = w.send(&w.r, Method::GET, &path, &[("x-forwarded-for", "192.0.2.60")], None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
         }
         // Guard: the local share (`per_key.check_local` in `front`): the next is refused in memory, nothing is written.
         assert_eq!(w.invoke_via(&w.r, &pk, "shop.shop_item.list", json!({}), "192.0.2.60").await, StatusCode::TOO_MANY_REQUESTS, "refused in memory");

@@ -229,11 +229,13 @@ fn a_key_of_another_workspace_on_this_host_is_not_found() {
         .unwrap();
         w.k.add_operator_host("globex", "globex.api.test", "shell", None).await.unwrap();
         let (status, _, _) = w
-            .call(
+            .call_on(
+                // On globex's host (an extra `host` header would be a second one, after the world's own).
+                "globex.api.test",
                 Method::POST,
                 &format!("/api/pk/{pk}/capabilities/shop.shop_item.list/invoke"),
                 Cred::None,
-                &[("host", "globex.api.test")],
+                &[],
                 Some(json!({"input": {}})),
             )
             .await;

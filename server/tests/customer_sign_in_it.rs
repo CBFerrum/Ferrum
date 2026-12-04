@@ -124,8 +124,8 @@ fn a_member_clicks_once_before_a_code_is_issued() {
         // Guard: the member's click (POST from the page) in customer_authorize.
         let (status, h, _) = w.call_on(PORTAL, Method::GET, &link, Cred::Cookie(&member), &[], None).await;
         assert!(status == StatusCode::OK && h.get(header::LOCATION).is_none(), "a page first");
-        let (status, h, _) = w.call_on(PORTAL, Method::POST, &link, Cred::Cookie(&member), &[], None).await;
-        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, h, body) = w.call_on(PORTAL, Method::POST, &link, Cred::Cookie(&member), &[], None).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
         assert!(h.get(header::LOCATION).and_then(|l| l.to_str().ok()).is_some_and(|l| l.starts_with("https://shop.example/back?code=")));
     });
 }
@@ -139,8 +139,8 @@ fn a_code_is_good_once_for_its_key_address_and_verifier() {
         w.portal_person("pat@acme.test").await;
         let pat = portal_cookie(&w, "pat@acme.test").await;
         let link = authorize(&pk, "https%3A%2F%2Fshop.example%2Fback");
-        let (status, h, _) = w.call_on(PORTAL, Method::GET, &link, Cred::Cookie(&pat), &[], None).await;
-        assert_eq!(status, StatusCode::SEE_OTHER, "a portal person: the code at once");
+        let (status, h, body) = w.call_on(PORTAL, Method::GET, &link, Cred::Cookie(&pat), &[], None).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "a portal person: the code at once: {body}");
         let code = code_of(h.get(header::LOCATION).unwrap().to_str().unwrap());
         let (status, _) = redeem(&w, &pk, &code, "wrong-verifier-0123456789012345678901234567890").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "another verifier");
@@ -185,7 +185,11 @@ fn code_sign_in_answers_alike_for_unknown_addresses() {
             let guard = w.solved("customer.code").await;
             let (status, _, body) = w.door(Method::POST, &pk, "/customer/code", &[("ferrum-guard", &guard)], Some(json!({"email": email}))).await;
             answers.push((status, body));
-            let (status, _, body) = w.door(Method::POST, &pk, "/customer/token", &[], Some(json!({"email": email, "code": "000000"}))).await;
+            let (status, _, mut body) = w.door(Method::POST, &pk, "/customer/token", &[], Some(json!({"email": email, "code": "000000"}))).await;
+            // Each answer names its own request (`operation`): the rest must be the same.
+            if let Some(o) = body.as_object_mut() {
+                o.remove("operation");
+            }
             answers.push((status, body));
         }
         assert_eq!(answers[0], answers[2], "the code request");

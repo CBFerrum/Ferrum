@@ -26,7 +26,7 @@ impl Kernel {
     /// Opens a customer session of `user` through key `key` (A11 2.14.8 `open_customer_session`), in one transaction: the
     /// session row (90 days) and its refresh family's first token (30 days).
     pub async fn open_customer_session(&self, key: &PublishableKey, user: Uuid, user_agent: &str, ip: &str) -> Result<CustomerSession> {
-        let mut tx = self.db.tenant_tx(key.tenant_id).await?;
+        let mut tx = self.db.system_tenant_tx(key.tenant_id).await?;
         let tv: i32 = sqlx::query_scalar("select token_version from app_user where tenant_id = $1 and id = $2 and is_active")
             .bind(key.tenant_id)
             .bind(user)
@@ -119,7 +119,7 @@ impl Kernel {
 
     /// Ends customer session `sid` of `user` and its refresh family (sign-out on this device).
     pub async fn logout_customer(&self, tenant: Uuid, user: Uuid, sid: Uuid) -> Result<()> {
-        let mut tx = self.db.tenant_tx(tenant).await?;
+        let mut tx = self.db.system_tenant_tx(tenant).await?;
         let mine: bool =
             sqlx::query_scalar("select exists (select 1 from user_session where tenant_id = $1 and id = $2 and user_id = $3 and client is not null)")
                 .bind(tenant)
@@ -137,7 +137,7 @@ impl Kernel {
     /// Ends every customer session of `user` and every refresh family of a publishable key's (A11 2.14.8
     /// `logout_customer_everywhere`): the token version does not move, so the person's screens stay signed in.
     pub async fn logout_customer_everywhere(&self, tenant: Uuid, user: Uuid) -> Result<()> {
-        let mut tx = self.db.tenant_tx(tenant).await?;
+        let mut tx = self.db.system_tenant_tx(tenant).await?;
         sqlx::query("update user_session set revoked_at = now() where tenant_id = $1 and user_id = $2 and client is not null and revoked_at is null")
             .bind(tenant)
             .bind(user)

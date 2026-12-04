@@ -249,7 +249,10 @@ async fn sandbox(w: &World) -> uuid::Uuid {
     tx.commit().await.unwrap();
     while w.k.run_jobs_once(4).await.unwrap() > 0 {}
     let mut tx = w.k.db.system_tx().await.unwrap();
-    let id: uuid::Uuid = sqlx::query_scalar("select id from tenant where slug = 'acme-try'").fetch_one(&mut *tx).await.expect("the sandbox made");
+    let made: Option<uuid::Uuid> = sqlx::query_scalar("select id from tenant where slug = 'acme-try'").fetch_optional(&mut *tx).await.unwrap();
+    let jobs: Vec<(String, String, Option<String>)> =
+        sqlx::query_as("select kind, status, last_error from job where kind = 'sandbox.copy'").fetch_all(&mut *tx).await.unwrap();
+    let id = made.unwrap_or_else(|| panic!("the sandbox made: {jobs:?}"));
     tx.commit().await.unwrap();
     id
 }
