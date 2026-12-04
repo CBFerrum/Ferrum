@@ -1166,6 +1166,16 @@ impl Kernel {
             Operation::Action(name) => crate::receipt::action_def(ctx, cap.entity.as_deref().unwrap_or_default(), name),
             _ => None,
         };
+        // A declared parameter left out or given null is one request (API-0 part B): the digest reads each as null.
+        let filled = match (action, input.get("params")) {
+            (Some(a), Some(params)) => {
+                let mut input = input.clone();
+                input["params"] = crate::doc::given_params(&a.name, &a.params, params)?;
+                Some(input)
+            }
+            _ => None,
+        };
+        let input = filled.as_ref().unwrap_or(input);
         Ok(match (action, input.get("params"), input.get("values")) {
             (Some(a), Some(params), _) if a.params.iter().any(|p| p.secret) => {
                 let mut input = input.clone();
@@ -1442,8 +1452,8 @@ impl Kernel {
     }
 }
 
-/// `input` as the capability is given it (API-0 part B): an action only the parameters it declares, each it declares
-/// there (null when not given), refused for a required one missing, an undeclared one or a wrong shape.
+/// `input` as the capability is given it (API-0 part B): an action only the parameters it declares, as given (its
+/// handler in code gets each it declares, null when not given: `action_body`), refused for a required one missing, an undeclared one or a wrong shape.
 pub(crate) fn checked_input(ctx: &Ctx, cap: &Capability, input: &Value) -> Result<Value> {
     let mut input = input.clone();
     if let Operation::Action(name) = &cap.operation

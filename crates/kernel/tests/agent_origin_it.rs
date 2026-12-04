@@ -887,6 +887,20 @@ fn a_paused_agents_queued_work_waits_and_resumes() {
         k.deliver_webhooks_once().await.unwrap();
         let (_, status, attempts, error) = delivery().await;
         assert!(status == "pending" && attempts == 0 && error.unwrap_or_default().contains("paused"), "a paused agent's delivery waits: {status} {attempts}");
+        // Resumed, but agents turned off in the workspace: the delivery waits as for a pause (AG-9: off by default, and
+        // nothing an agent queued runs while they are off).
+        k.set_agent_state(&admin, agent, "resume").await.expect("resumed");
+        k.update_tenant_settings(&admin, json!({"agents": {"enabled": false}}).as_object().unwrap()).await.expect("agents off");
+        let mut tx = k.db.system_tx().await.unwrap();
+        sqlx::query("update webhook_delivery set next_attempt_at = now() where tenant_id = $1").bind(ws.tenant).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        k.deliver_webhooks_once().await.unwrap();
+        let (_, status, attempts, error) = delivery().await;
+        let error = error.unwrap_or_default();
+        assert!(
+            status == "pending" && attempts == 0 && error.contains("agents are off"),
+            "an agent's delivery waits while agents are off: {status} {attempts} {error}"
+        );
     });
 }
 

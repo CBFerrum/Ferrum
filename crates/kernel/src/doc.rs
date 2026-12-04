@@ -1427,10 +1427,13 @@ impl Kernel {
         if !def.effects.is_empty() {
             return crate::actions::run(self, ctx, tx, &ent, def, id, &doc, params).await;
         }
+        // A handler in code is given each parameter it declares, null when not given (API-0 part B); configured effects and
+        // their expressions above read them as given, so `has(params.x)` stays false for one not sent.
+        let filled = given_params(action, &def.params, params)?;
         let hooks = self.hooks.for_tenant(&ent.def.name, &ctx.schema.packages);
         for h in &hooks {
             let mut hc = HookCtx { kernel: self, ctx, tx: &mut *tx, entity: &ent };
-            if let Some(mut out) = h.action(&mut hc, action, &doc, params).await? {
+            if let Some(mut out) = h.action(&mut hc, action, &doc, &filled).await? {
                 if !def.read_only {
                     let now = self.load_marked(tx, ctx, &ent, id, false).await?.ok_or_else(|| Error::NotFound(ent.def.label.clone()))?;
                     for other in &hooks {
