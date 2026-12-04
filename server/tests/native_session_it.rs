@@ -33,12 +33,16 @@ struct World {
     tv: i32,
     /// The refresh token of the first-party client's grant to the administrator.
     refresh: String,
+    /// The authorization code that grant was redeemed from.
+    code: String,
 }
 
-fn router(base: &AppContext, st: &AppState) -> axum::Router {
+/// The whole server's router and layers over `st`, as the server builds them: the layers read the state too.
+async fn router(base: &AppContext, st: &AppState) -> axum::Router {
     let ctx = AppContext::builder(Environment::Test, base.config.clone()).build();
     ctx.shared_store.insert(st.clone());
-    App::routes(&ctx).to_router::<App>(ctx.clone(), axum::Router::new()).expect("router")
+    let r = App::routes(&ctx).to_router::<App>(ctx.clone(), axum::Router::new()).expect("router");
+    App::after_routes(r, &ctx).await.expect("layers")
 }
 
 async fn world() -> World {
@@ -56,7 +60,7 @@ async fn world() -> World {
     let base = <App as Hooks>::after_context(AppContext::builder(Environment::Test, config).build()).await.expect("boot");
     let st = base.shared_store.get::<AppState>().expect("state");
     let k = st.kernel.clone();
-    let r = App::after_routes(router(&base, &st), &AppContext::builder(Environment::Test, base.config.clone()).build()).await.expect("layers");
+    let r = router(&base, &st).await;
     let tenant = k
         .create_tenant(NewTenant {
             slug: "acme".into(),
@@ -76,9 +80,11 @@ async fn world() -> World {
     let mut tx = k.db.system_tx().await.unwrap();
     sqlx::query("insert into oauth_client (id, name, redirect_uris) values ('app:mobile', 'Ferrum', '{ferrum://callback}')").execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
-    let code = k.oauth_issue_code(&admin, "app:mobile", "ferrum://callback", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "S256").await.expect("a code");
+    // Approved at the consent page: a person at a screen.
+    let at_screen = ferrum_kernel::Ctx { made: ferrum_kernel::Made::Screen, in_person: true, ..admin.clone() };
+    let code = k.oauth_issue_code(&at_screen, "app:mobile", "ferrum://callback", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "S256").await.expect("a code");
     let grant = k.oauth_redeem_code("app:mobile", &code, "ferrum://callback", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk").await.expect("a grant");
-    World { base, r, st, k, tenant, admin, tv: root.token_version, refresh: grant.refresh_token }
+    World { base, r, st, k, tenant, admin, tv: root.token_version, refresh: grant.refresh_token, code }
 }
 
 /// An access token as the token endpoint mints it for `client_id`, with `extra` claims.
@@ -150,7 +156,9 @@ fn an_oauth_token_gets_a_cookie_session_that_opens_home() {
         let (status, me) = get(&w.r, "/api/auth/me", &cookie).await;
         assert_eq!(status, StatusCode::OK, "{me}");
         let (status, _) = get(&w.r, "/", &cookie).await;
-        assert!(status.is_success() || status.is_redirection(), "home opens: {status}");
+        // Signed in: Home answers as the shell does (a test server has no shell interface installed, so its page says
+        // it cannot open, 503), never the sign-in's 401.
+        assert!(status.is_success() || status.is_redirection() || status == StatusCode::SERVICE_UNAVAILABLE, "home opens: {status}");
     });
 }
 
@@ -203,7 +211,7 @@ fn staff_are_refused_where_the_zone_admits_none() {
         let w = world().await;
         let zones = ferrum_kernel::zones::Zones::parse(r#"{"public": {"staff": "none"}, "office": {}}"#, "public", "", "").expect("zones");
         let st = AppState { zones: Arc::new(zones), ..w.st.clone() };
-        let walled = App::after_routes(router(&w.base, &st), &AppContext::builder(Environment::Test, w.base.config.clone()).build()).await.unwrap();
+        let walled = router(&w.base, &st).await;
         let (status, headers, _) = post(&walled, HOST, Some(&token(&w, "app:mobile", &[])), IP).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "answered as a bad token");
         assert!(cookie_of(&headers).is_none());
@@ -340,6 +348,7 @@ fn a_token_of_another_workspace_an_old_version_or_a_setup_token_opens_nothing() 
         // Its administrator holds a grant of the client there: only the host stands between that token and this host.
         let them = w.k.login("other", "admin@other.test", PASSWORD).await.unwrap();
         let their = w.k.load_ctx(other, them.user, None, "it".into()).await.unwrap();
+        let their = ferrum_kernel::Ctx { made: ferrum_kernel::Made::Screen, in_person: true, ..their };
         let code = w.k.oauth_issue_code(&their, "app:mobile", "ferrum://callback", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "S256").await.unwrap();
         w.k.oauth_redeem_code("app:mobile", &code, "ferrum://callback", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk").await.unwrap();
         let mut claims = Map::new();
@@ -359,5 +368,33 @@ fn a_token_of_another_workspace_an_old_version_or_a_setup_token_opens_nothing() 
         let (status, headers, _) = post(&w.r, HOST, Some(&token(&w, "app:mobile", &[("setup_2fa", json!(true))])), IP).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "a_setup_token_opens_nothing");
         assert!(cookie_of(&headers).is_none());
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn a_replayed_code_ends_the_native_sessions() {
+    run(|| async {
+        let w = world().await;
+        let (_, headers, _) = post(&w.r, HOST, Some(&token(&w, "app:mobile", &[])), IP).await;
+        let cookie = cookie_of(&headers).unwrap();
+        // The code used again: it leaked, so the grant and what it opened end.
+        assert!(w.k.oauth_redeem_code("app:mobile", &w.code, "ferrum://callback", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk").await.is_err());
+        let (status, _) = get(&w.r, "/api/auth/me", &cookie).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "a_replayed_code_ends_the_native_sessions");
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn a_reused_refresh_token_ends_the_native_sessions() {
+    run(|| async {
+        let w = world().await;
+        let (_, headers, _) = post(&w.r, HOST, Some(&token(&w, "app:mobile", &[])), IP).await;
+        let cookie = cookie_of(&headers).unwrap();
+        w.k.oauth_refresh("app:mobile", &w.refresh).await.expect("rotated");
+        assert!(w.k.oauth_refresh("app:mobile", &w.refresh).await.is_err(), "the old one again: a leak");
+        let (status, _) = get(&w.r, "/api/auth/me", &cookie).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "a_reused_refresh_token_ends_the_native_sessions");
     });
 }

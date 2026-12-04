@@ -7,11 +7,11 @@
 -- `manager_source`: `admin`, or the package whose entity declares `reporting_line` (HR: `hr`).
 alter table app_user add column if not exists manager_id uuid;
 alter table app_user add column if not exists manager_source text;
-alter table app_user add constraint app_user_manager_source -- window: safe, an older build writes no manager column: its rows hold null
+alter table app_user add constraint app_user_manager_source -- window: safe, an older build writes no manager_source
   check ((manager_source is null) or (length(manager_source) between 1 and 63)) not valid;
-alter table app_user add constraint app_user_manager_not_self -- window: safe, an older build writes no manager column: its rows hold null
+alter table app_user add constraint app_user_manager_not_self -- window: safe, an older build writes no manager_id
   check ((manager_id is null) or (manager_id <> id)) not valid;
-alter table app_user add constraint app_user_manager_fk -- window: safe, an older build writes no manager column: its rows hold null
+alter table app_user add constraint app_user_manager_fk -- window: safe, an older build writes no manager_id
   foreign key (tenant_id, manager_id) references app_user(tenant_id, id)
   on delete set null (manager_id) deferrable initially immediate not valid;
 
@@ -97,7 +97,7 @@ create index manager_change_pending on manager_change (tenant_id, requested_at) 
 -- The verbs of this own-record rule that also reach the records of everyone below its holder (S9 R10). Part of the row,
 -- not of its key: changing it changes this rule and nothing else. Null reads as none.
 alter table role_permission add column if not exists below text[];
-alter table role_permission add constraint role_permission_below -- window: safe, an older build writes no below column: its rows hold null
+alter table role_permission add constraint role_permission_below -- window: safe, an older build writes no below
   check ((below is null) or (below <@ array['read', 'write', 'export']::text[])) not valid;
 
 do $$

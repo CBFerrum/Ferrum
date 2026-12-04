@@ -344,6 +344,7 @@ impl Kernel {
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
+            self.end_native_sessions(&cid, tenant, user).await?;
             return Err(invalid());
         }
         // An agent revoked or expired since the consent: no token (a paused one gets its tokens, every use refused).
@@ -398,6 +399,7 @@ impl Kernel {
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
+            self.end_native_sessions(&cid, tenant, user).await?;
             return Err(invalid());
         }
         if expired {
@@ -446,23 +448,30 @@ impl Kernel {
                 .bind(hash(token))
                 .fetch_optional(&mut *tx)
                 .await?;
-        // The first-party client's grant gone (no token of it left standing): the native sessions it opened end with it
-        // (S13-P2 review M5).
-        let ended: Vec<(Uuid, Uuid)> = match &family {
-            Some((client, tenant, user)) if first_party(client) => {
-                sqlx::query_as(
-                    "select s.tenant_id, s.id from user_session s where s.tenant_id = $2 and s.user_id = $3 and s.native_token is not null \
-                     and s.revoked_at is null and not exists (select 1 from oauth_refresh r where r.client_id = $1 and r.tenant_id = $2 \
-                       and r.user_id = $3 and r.revoked_at is null and r.expires_at > now())",
-                )
-                .bind(client)
-                .bind(tenant)
-                .bind(user)
-                .fetch_all(&mut *tx)
-                .await?
-            }
-            _ => Vec::new(),
-        };
+        tx.commit().await?;
+        if let Some((client, tenant, user)) = family {
+            self.end_native_sessions(&client, tenant, user).await?;
+        }
+        Ok(())
+    }
+
+    /// The first-party client's grant to a person gone (no token of it left standing: revoked, or a leak detected): the
+    /// native sessions it opened end with it (S13-P2 review M5).
+    async fn end_native_sessions(&self, client: &str, tenant: Uuid, user: Uuid) -> Result<()> {
+        if !first_party(client) {
+            return Ok(());
+        }
+        let mut tx = self.db.system_tx().await?;
+        let ended: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "select s.tenant_id, s.id from user_session s where s.tenant_id = $2 and s.user_id = $3 and s.native_token is not null \
+             and s.revoked_at is null and not exists (select 1 from oauth_refresh r where r.client_id = $1 and r.tenant_id = $2 \
+               and r.user_id = $3 and r.revoked_at is null and r.expires_at > now())",
+        )
+        .bind(client)
+        .bind(tenant)
+        .bind(user)
+        .fetch_all(&mut *tx)
+        .await?;
         tx.commit().await?;
         for (tenant, sid) in ended {
             self.end_session(tenant, sid).await?;

@@ -134,7 +134,8 @@ async fn scenario() {
     let r = call(&router, Method::GET, ACME, &css_path, None, None).await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!((r.header(header::CONTENT_TYPE), r.header(header::X_CONTENT_TYPE_OPTIONS)), ("text/css; charset=utf-8", "nosniff"));
-    assert_eq!(r.header(header::CACHE_CONTROL), "public, max-age=31536000, immutable");
+    // Minutes at its version too (S7-lows L2): a brand's files are served by the same route.
+    assert_eq!(r.header(header::CACHE_CONTROL), "public, max-age=300");
     assert!(String::from_utf8_lossy(&r.body).contains("--ferrum-primary:light-dark(#707000, #ffff00)"));
     let r = call(&router, Method::GET, ACME, &format!("/_brand/acme/{id}.css?v=old"), None, None).await;
     assert_eq!((r.status, r.header(header::CACHE_CONTROL)), (StatusCode::OK, "public, max-age=300"));

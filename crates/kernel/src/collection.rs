@@ -51,10 +51,11 @@ impl Kernel {
         let secrets = def.secret_values(params);
         let run = async {
             crate::ctx::action_gate(ctx, &ent, def)?;
-            // No record to narrow to (N5a): with no rule naming the action, a changing one asks the entity-wide right,
-            // never an own-records, conditional, path or shared grant of it.
+            // No record to narrow to (N5a): with no rule naming the action, one asking `write` (or another verb on
+            // records that exist) needs the entity-wide right, never an own-records, conditional, path or shared grant
+            // of it. `create` keeps any create grant: what it makes is the caller's own, as an insert's is.
             let perm = crate::ctx::Action::parse(&def.permission).unwrap_or(crate::ctx::Action::Write);
-            if perm != crate::ctx::Action::Read
+            if !matches!(perm, crate::ctx::Action::Read | crate::ctx::Action::Create)
                 && !ctx.is_admin
                 && !ctx.is_system
                 && ctx.perms.action_grants(&ent.def.name, action).is_none()

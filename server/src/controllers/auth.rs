@@ -750,9 +750,10 @@ async fn native_session(State(app): State<AppContext>, headers: HeaderMap) -> Ap
     let tenant: Uuid = claims.get("tenant").and_then(Value::as_str).and_then(|s| s.parse().ok()).ok_or_else(bad)?;
     let token_version = claims.get("tv").and_then(Value::as_i64).unwrap_or(-1) as i32;
     st.shell.check_host(&headers, tenant).await?;
-    // The token's person as of now: a token minted before a password change or a sign-out everywhere opens nothing.
-    st.kernel.load_ctx(tenant, user, Some(token_version), crate::extract::request_id(&headers)).await.map_err(|_| bad())?;
     let Ok(entry) = crate::zone::sign_in(&st, &headers, tenant, user).await else { return Err(bad()) };
+    // The token's person as of now, in the zone: a token minted before a password change or a sign-out everywhere
+    // opens nothing.
+    st.kernel.request_ctx(tenant, user, Some(token_version), crate::extract::request_id(&headers), &entry).await.map_err(|_| bad())?;
     let s = Session { tenant, user, token_version };
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
     let ttl = st.shell.session_ttl();

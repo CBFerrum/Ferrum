@@ -260,6 +260,9 @@ impl Catalog {
         // Fields added to an entity, and by whom: two packages adding the same one would break
         // every workspace that installs both.
         let mut added: HashMap<(&str, &str), &str> = HashMap::new();
+        // Roles some package marks as held by every member (N1): an install adds every package's rules to a role by its
+        // name, so another package's role of that name must read and name actions only too.
+        let marked: HashSet<&str> = self.packages.values().flat_map(|p| &p.manifest.roles).filter(|r| r.member_default).map(|r| r.name.as_str()).collect();
         for name in &self.order {
             let p = &self.packages[name];
             let deps = self.closure(std::slice::from_ref(name))?;
@@ -383,7 +386,7 @@ impl Catalog {
                 if role.member_default && (role.portal || role.visitor) {
                     return invalid(format!("{name}: role {}: a role every member holds is no portal or visitor role (member_default)", role.name));
                 }
-                if role.member_default
+                if (role.member_default || marked.contains(role.name.as_str()))
                     && let Some((perm, why)) = role.permissions.iter().find_map(|p| p.member_default_problem().map(|why| (p, why)))
                 {
                     return invalid(format!("{name}: role {} on {}: {why}", role.name, perm.entity));
@@ -2070,6 +2073,30 @@ mod tests {
             let e = with_role(&format!("{{name: Board Viewer, member_default: true, {marks}, permissions: []}}")).unwrap_err().to_string();
             assert!(e.contains("boards: role Board Viewer: a role every member holds is no portal or visitor role (member_default)"), "{marks}: {e}");
         }
+    }
+
+    #[test]
+    fn another_package_widens_no_role_every_member_holds() {
+        let boards = "[{name: Board, label: Board, kind: master, fields: [{name: name, type: data}], \
+                      actions: [{name: data, label: Data, collection: true, permission: read, read_only: true}]}]";
+        let with_second = |rule: &str| {
+            Catalog::from_packages(vec![
+                pkg("{package: core, version: '1'}", CORE),
+                pkg(
+                    "{package: boards, version: '0.1.0', depends: [core], roles: [{name: Board Viewer, member_default: true, permissions: [{entity: Board, actions: [data]}]}]}",
+                    boards,
+                ),
+                pkg(
+                    &format!(
+                        "{{package: extra, version: '0.1.0', depends: [boards], roles: [{{name: Board Viewer, permissions: [{{entity: Board, {rule}}}]}}]}}"
+                    ),
+                    "[]",
+                ),
+            ])
+        };
+        with_second("read: true").expect("read is all such a role gives");
+        let e = with_second("read: true, write: true").unwrap_err().to_string();
+        assert!(e.contains("extra: role Board Viewer on Board: a role every member holds grants read and named actions only"), "{e}");
     }
 
     #[test]

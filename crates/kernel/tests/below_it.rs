@@ -272,7 +272,8 @@ fn sparse_reach_lists_use_the_owner_indexes() {
         let p = plan(&l, &l.boss, false).await;
         assert!(p.contains("created_by = ANY"), "bound people: {p}");
         assert!(!p.contains("person_below"), "the line resolved before the statement: {p}");
-        assert!(p.contains("ix_") && p.contains("created_by"), "the owner index: {p}");
+        // An owner index (S9-1's `ixo_` on an owner field or `created_by`), never a scan of the table.
+        assert!(p.contains("ixo_") && !p.contains("Seq Scan"), "the owner index: {p}");
     });
 }
 

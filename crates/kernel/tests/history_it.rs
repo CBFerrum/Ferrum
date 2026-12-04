@@ -305,6 +305,9 @@ fn as_of_follows_a_declared_merge_link_move() {
         let dup = w.deal(&w.admin, "dup", json!({})).await;
         let p = s9w::id_of(&w.k.insert(&w.admin, "S9Person", obj(json!({"full_name": "P"}))).await.unwrap());
         let mut tx = w.k.db.system_tenant_tx(w.tenant).await.unwrap();
+        // `held_deal` is typed a link to S9Person so that only the declared link moves it: its foreign key would refuse a
+        // deal's id, as a package's own column has none.
+        sqlx::query("alter table e_s9_person drop constraint if exists fk_e_s9_person_held_deal").execute(&mut *tx).await.unwrap();
         sqlx::query("update e_s9_person set held_deal = $1 where id = $2").bind(dup).bind(p).execute(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
         let t = tick().await;
