@@ -178,6 +178,14 @@ async fn scenario() {
         assert_eq!(c.get(&bad).send().await.unwrap().status().as_u16(), 404, "{bad}");
     }
     assert_eq!(c.get(&theirs).send().await.unwrap().bytes().await.unwrap().as_ref(), b"OTHER", "each address its own file");
+    // an_infected_file_is_not_in_a_pulled_file (S7-P1's filter): once the scanner holds it back, its address leads nowhere.
+    let mut tx = db.system_tx().await.unwrap();
+    sqlx::query("update file_object set scan_status = 'infected', scan_finding = 'Test.Sig' where id = $1::uuid").bind(&other).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(c.get(&theirs).send().await.unwrap().status().as_u16(), 404, "a pulled file");
+    let mut tx = db.system_tx().await.unwrap();
+    sqlx::query("update file_object set scan_status = 'clean', scan_finding = null where id = $1::uuid").bind(&other).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
     // The same keyed call made again answers what it gave: nothing is sent, no address made.
     let handed_before = HANDED.lock().unwrap().len();
     let made_before = k.connection_addresses(&admin, conn, 50).await.unwrap().len();

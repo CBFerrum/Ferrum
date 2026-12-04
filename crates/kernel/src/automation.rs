@@ -1134,6 +1134,9 @@ async fn run_one(
         let transition = ev.payload.get("transition").cloned().unwrap_or(Value::Null);
         // Where the change came from (`outside`: a record a connection fetched, BD-50); empty for any other.
         let came_from = ev.payload.get("origin").cloned().unwrap_or_else(|| Value::String(String::new()));
+        // A save made through the reporting line or a share: this run's writes to its record keep the record's reach,
+        // whatever they set (S9 R4, `Kernel::update_keeping_reach`); its effects on other records act with their rights.
+        let ctx = if ev.payload.get("widened") == Some(&Value::Bool(true)) { Ctx { keep_reach: record, ..ctx } } else { ctx };
         let pass = match condition {
             Some(c) => {
                 matches!(eval(c, cel_doc, cel_old, &user, &[("links", &links), ("transition", &transition), ("origin", &came_from)])?, Value::Bool(true))
@@ -1836,6 +1839,25 @@ pub async fn save(k: &Kernel, ctx: &Ctx, input: &Map<String, Value>) -> Result<U
                 if let AutomationAction::Invoke { capability, input, .. } = a {
                     check_invoke(k, ctx, capability, input)
                         .map_err(|e| Error::Validation(vec![FieldError::new("actions", e.to_string()).in_row("actions", i)]))?;
+                }
+            }
+        }
+    }
+    // A call carrying an action token goes only on the operation its connection names for it (S14-2b), checked again
+    // as it runs (Kernel::mint_into).
+    if ctx.is_admin
+        && let Ok(list) = validate_actions(input.get("actions").unwrap_or(&Value::Null))
+    {
+        for (i, s) in list.iter().enumerate() {
+            for a in every(std::slice::from_ref(s)) {
+                if let AutomationAction::Call { connection, operation, inputs, token: Some(_), .. } = a {
+                    let refused = |m: String| Error::Validation(vec![FieldError::new("actions", format!("call: {m}")).in_row("actions", i)]);
+                    let conn = k.load_connection(ctx.tenant, connection).await.map_err(|_| refused(format!("{connection} is not a connection here")))?;
+                    let act =
+                        conn.desc.inbound_more.act.as_ref().ok_or_else(|| refused(format!("{connection} takes no answers, so it carries no action token")))?;
+                    if let Some(p) = crate::connections::token_call_problem(act, operation, inputs.keys()) {
+                        return Err(refused(p));
+                    }
                 }
             }
         }

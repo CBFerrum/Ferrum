@@ -373,6 +373,13 @@ const TABLES: &[(&str, &str, &str)] = &[
     ("config/roles", "role", "select to_jsonb(t) - 'tenant_id' from role t where tenant_id = $1 order by name"),
     ("config/role-members", "user_role", "select to_jsonb(t) - 'tenant_id' from user_role t where tenant_id = $1 order by user_id, role"),
     ("config/record-scopes", "user_scope", "select to_jsonb(t) - 'tenant_id' from user_scope t where tenant_id = $1 order by user_id, entity, value"),
+    // Reporting lines (S9-1): whom each person reports to, and the changes waiting.
+    (
+        "config/reporting-lines",
+        "app_user",
+        "select jsonb_build_object('id', id, 'manager', manager_id, 'source', manager_source) from app_user where tenant_id = $1 and manager_id is not null order by id",
+    ),
+    ("config/reporting-line-changes", "manager_change", "select to_jsonb(t) - 'tenant_id' from manager_change t where tenant_id = $1 order by user_id"),
     ("config/permissions", "role_permission", "select to_jsonb(t) - 'tenant_id' from role_permission t where tenant_id = $1 order by role, entity"),
     ("config/customizations", "meta_overlay", "select to_jsonb(t) - 'tenant_id' from meta_overlay t where tenant_id = $1 order by seq"),
     ("config/automations", "automation", "select to_jsonb(t) - 'tenant_id' from automation t where tenant_id = $1 order by id"),
@@ -385,6 +392,7 @@ const TABLES: &[(&str, &str, &str)] = &[
     ("collaboration/comments", "record_comment", "select to_jsonb(t) - 'tenant_id' from record_comment t where tenant_id = $1"),
     ("collaboration/tags", "record_tag", "select to_jsonb(t) - 'tenant_id' from record_tag t where tenant_id = $1"),
     ("collaboration/assignments", "record_assignment", "select to_jsonb(t) - 'tenant_id' from record_assignment t where tenant_id = $1"),
+    ("collaboration/shares", "record_share", "select to_jsonb(t) - 'tenant_id' from record_share t where tenant_id = $1"),
     ("collaboration/followers", "record_follower", "select to_jsonb(t) - 'tenant_id' from record_follower t where tenant_id = $1"),
     ("compliance/legal-holds", "legal_hold", "select to_jsonb(t) - 'tenant_id' from legal_hold t where tenant_id = $1"),
 ];
@@ -393,6 +401,11 @@ struct ExportJob;
 
 #[async_trait]
 impl JobHandler for ExportJob {
+    /// For agents (A2-A3 2.2): An export writes a file its asker downloads: nothing leaves.
+    fn agent_classes(&self) -> &'static [ferrum_meta::agents::Class] {
+        &[ferrum_meta::agents::Class::Transactional]
+    }
+
     fn kind(&self) -> &'static str {
         EXPORT_KIND
     }
@@ -525,7 +538,7 @@ async fn make(k: &Kernel, job: &Job, ctx: &Ctx) -> Result<Value> {
     // entity's name is: crate::files::FileKind), which their apps hand out their own way.
     let files: Vec<(Uuid, String, String, String, Option<String>, Option<Uuid>, i64)> = sqlx::query_as(
         "select id, file_name, content_type, storage_key, entity, record_id, size_bytes from file_object where tenant_id = $1 \
-           and (entity is null or strpos(entity, '.') = 0) order by id",
+           and (entity is null or strpos(entity, '.') = 0) and scan_status <> 'infected' order by id",
     )
     .bind(ctx.tenant)
     .fetch_all(&mut *tx)
@@ -539,6 +552,15 @@ async fn make(k: &Kernel, job: &Job, ctx: &Ctx) -> Result<Value> {
     .bind(EXPORT_ENTITY)
     .fetch_all(&mut *tx)
     .await?;
+    // What a rescan held back goes nowhere, not even in the workspace's own export (S7-P1): named here.
+    let quarantined: Vec<Value> = sqlx::query_scalar(
+        "select jsonb_build_object('file', id, 'file_name', file_name, 'entity', entity, 'record_id', record_id, 'why', 'quarantined') \
+         from file_object where tenant_id = $1 and scan_status = 'infected' order by id",
+    )
+    .bind(ctx.tenant)
+    .fetch_all(&mut *tx)
+    .await?;
+    let kinds_left_out: Vec<Value> = kinds_left_out.into_iter().chain(quarantined).collect();
     let workspace: (String, String) = sqlx::query_as("select slug, name from tenant where id = $1").bind(ctx.tenant).fetch_one(&mut *tx).await?;
     let carried: Vec<&str> = all
         .schema

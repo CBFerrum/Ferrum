@@ -243,7 +243,13 @@ async fn app_usable(st: &crate::state::AppState, ctx: &ferrum_kernel::Ctx, app_i
 /// may use, returning only to that app's origin of its own. Other clients pass untouched.
 async fn app_client(st: &crate::state::AppState, ctx: &ferrum_kernel::Ctx, headers: &HeaderMap, client_id: &str) -> ApiResult<Result<(), &'static str>> {
     let Some(rest) = client_id.strip_prefix("app:") else { return Ok(Ok(())) };
-    let Some((app_id, slug)) = rest.split_once(':') else { return Ok(Err("This app is not registered with Ferrum.")) };
+    let Some((app_id, slug)) = rest.split_once(':') else {
+        // The operator's first-party client (a native shell, S13-P2): one the operator registered, never made here.
+        return Ok(match ferrum_kernel::oauth::first_party(client_id) && st.kernel.oauth_client(client_id).await.is_ok() {
+            true => Ok(()),
+            false => Err("This app is not registered with Ferrum."),
+        });
+    };
     let name = match app_usable(st, ctx, app_id, slug).await? {
         Ok(name) => name,
         Err(problem) => return Ok(Err(problem)),

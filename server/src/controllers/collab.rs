@@ -176,6 +176,54 @@ async fn directory(Auth(ctx): Auth, State(app): State<AppContext>) -> ApiResult<
     Ok(Json(json!({"users": st.kernel.user_directory(&ctx).await?})))
 }
 
+// ───────────── sharing one record (S9-2, §2.8) ─────────────
+
+/// The client's `Idempotency-Key`, or a new one: the upsert makes a repeat harmless.
+fn effect_key(headers: &axum::http::HeaderMap) -> String {
+    headers.get("idempotency-key").and_then(|v| v.to_str().ok()).map(str::to_string).unwrap_or_else(|| Uuid::now_v7().to_string())
+}
+
+async fn shares(Auth(ctx): Auth, State(app): State<AppContext>, Path((entity, id)): RecordPath) -> ApiResult<Json<Value>> {
+    if ctx.outside {
+        return Err(ferrum_kernel::Error::Forbidden("sharing records is for the workspace's members".into()).into());
+    }
+    Ok(Json(app_state(&app)?.kernel.shares(&ctx, &entity, id).await?))
+}
+
+async fn share(
+    Auth(ctx): Auth,
+    State(app): State<AppContext>,
+    headers: axum::http::HeaderMap,
+    Path((entity, id)): RecordPath,
+    Json(mut b): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    b["entity"] = json!(entity);
+    b["id"] = json!(id);
+    let inv = ferrum_kernel::capability::Invocation { effect_key: Some(effect_key(&headers)), ..ferrum_kernel::capability::Invocation::new("ferrum.share", b) };
+    Ok(Json(app_state(&app)?.kernel.invoke(&ctx, inv).await?.result))
+}
+
+async fn unshare(
+    Auth(ctx): Auth,
+    State(app): State<AppContext>,
+    headers: axum::http::HeaderMap,
+    Path((entity, id, share)): Path<(String, Uuid, Uuid)>,
+) -> ApiResult<Json<Value>> {
+    let input = json!({"entity": entity, "id": id, "share": share});
+    let inv =
+        ferrum_kernel::capability::Invocation { effect_key: Some(effect_key(&headers)), ..ferrum_kernel::capability::Invocation::new("ferrum.unshare", input) };
+    Ok(Json(app_state(&app)?.kernel.invoke(&ctx, inv).await?.result))
+}
+
+#[derive(Deserialize)]
+struct Mine {
+    entity: Option<String>,
+}
+
+async fn shared_with_me(Auth(ctx): Auth, State(app): State<AppContext>, Query(q): Query<Mine>) -> ApiResult<Json<Value>> {
+    Ok(Json(app_state(&app)?.kernel.shared_with_me(&ctx, q.entity.as_deref()).await?))
+}
+
 pub fn routes() -> Routes {
     use axum::routing::{delete, get, patch, post, put};
     Routes::new()
@@ -193,4 +241,7 @@ pub fn routes() -> Routes {
         .add("/files/{id}", delete(delete_file))
         .add("/files/{id}/shared", put(share_file))
         .add("/users", get(directory))
+        .add("/v1/{entity}/{id}/shares", get(shares).put(share))
+        .add("/v1/{entity}/{id}/shares/{share}", delete(unshare))
+        .add("/shares/mine", get(shared_with_me))
 }

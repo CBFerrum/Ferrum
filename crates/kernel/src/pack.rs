@@ -422,6 +422,7 @@ struct Rule {
     actions: Vec<String>,
     shared: Option<String>,
     hide: Vec<String>,
+    below: Vec<String>,
 }
 
 impl Rule {
@@ -444,6 +445,7 @@ impl Rule {
             actions: self.actions,
             shared: self.shared,
             hide: self.hide,
+            below: self.below,
         }
     }
 }
@@ -457,7 +459,8 @@ fn as_kept(p: &PermissionDef) -> PermissionDef {
 async fn rules_of(tx: &mut Tx, tenant: Uuid, role: Option<&str>) -> Result<Vec<Rule>> {
     Ok(sqlx::query_as(
         "select role, entity, can_read, can_write, can_create, can_delete, can_submit, can_cancel, can_export, can_import, if_owner, \
-         read_groups, write_groups, match_rule, via, actions, shared, hide from role_permission where tenant_id = $1 and ($2::text is null or role = $2) \
+         read_groups, write_groups, match_rule, via, actions, shared, hide, coalesce(below, '{}') as below from role_permission \
+         where tenant_id = $1 and ($2::text is null or role = $2) \
          order by role, entity, if_owner, rule_key",
     )
     .bind(tenant)
@@ -666,7 +669,7 @@ impl Kernel {
             }
             let permissions = rules.remove(&name).unwrap_or_default();
             match package {
-                None => out.push(RoleDef { name, description, permissions, portal, portal_default, visitor: false }),
+                None => out.push(RoleDef { name, description, permissions, portal, portal_default, member_default: false, visitor: false }),
                 Some(pkg) => {
                     let seeded = catalog.package(&pkg).and_then(|p| p.manifest.roles.iter().find(|r| r.name == name).cloned());
                     let kept: Vec<PermissionDef> = installed
@@ -680,7 +683,7 @@ impl Kernel {
                         continue;
                     }
                     packages.insert(pkg);
-                    out.push(RoleDef { name, description: None, permissions: added, portal, portal_default, visitor: false });
+                    out.push(RoleDef { name, description: None, permissions: added, portal, portal_default, member_default: false, visitor: false });
                 }
             }
         }

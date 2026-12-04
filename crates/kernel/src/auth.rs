@@ -356,6 +356,12 @@ impl Kernel {
     /// The answer says nothing about the address: nobody by that address, someone who is not a
     /// portal person, a disabled one or one sent too many codes lately all get no mail and `Ok`.
     pub async fn send_sign_in_code(&self, tenant_slug: &str, email: &str) -> Result<()> {
+        self.send_sign_in_code_guarded(tenant_slug, email, false).await
+    }
+
+    /// [`Kernel::send_sign_in_code`], where `solved` says the request passed the public guard (crate::guard, scope
+    /// `portal.code`): after five wrong codes for the address within the hour, only such a request is mailed a code.
+    pub async fn send_sign_in_code_guarded(&self, tenant_slug: &str, email: &str, solved: bool) -> Result<()> {
         if self.mailer.is_none() {
             return Err(Error::Unavailable("this server sends no email, so it cannot send sign-in codes".into()));
         }
@@ -386,9 +392,9 @@ impl Kernel {
                 .bind(user)
                 .fetch_one(&mut *tx)
                 .await?;
-        // After five wrong codes for this address within the hour, the next code needs a solved guard (A11 D10): until the
-        // platform's guard is here (S4-P5) none is mailed. Wrong codes never lock the person: a stranger who knows the
-        // address cannot keep its owner out, only from more mail for a while.
+        // After five wrong codes for this address within the hour, the next code needs a solved guard (A11 D10, S4-P5):
+        // none is mailed without one. Wrong codes never lock the person: a stranger who knows the address cannot keep its
+        // owner out, only from more mail unless they solve a page's challenge each time.
         let wrong: i64 = sqlx::query_scalar(
             "select coalesce(sum(attempts), 0)::bigint from sign_in_code where tenant_id = $1 and user_id = $2 and created_at > now() - interval '1 hour'",
         )
@@ -396,7 +402,7 @@ impl Kernel {
         .bind(user)
         .fetch_one(&mut *tx)
         .await?;
-        if lately >= CODES_PER_HOUR || wrong >= CODE_TRIES as i64 {
+        if lately >= CODES_PER_HOUR || (wrong >= CODE_TRIES as i64 && !solved) {
             tx.commit().await?;
             return Ok(());
         }
@@ -452,6 +458,10 @@ impl Kernel {
         let Some((tenant, user, token_version, locked, two_factor, required)) = person else {
             // Someone outside confirming their sign-up: made a portal person now, and signed in.
             let made = crate::portal_signup::confirm(&mut tx, tenant_slug, &email, &code).await?;
+            // The code it answered proved the address (N9).
+            if let Some(s) = &made {
+                self.prove_address(&mut tx, s.tenant, &email, "code_sign_up").await?;
+            }
             let required: bool = match &made {
                 Some(s) => {
                     sqlx::query_scalar("select coalesce(settings->'require_two_factor' = 'true'::jsonb, false) from tenant where id = $1")
@@ -493,6 +503,8 @@ impl Kernel {
             return Err(denied());
         }
         sqlx::query("update sign_in_code set used_at = now() where id = $1").bind(id).execute(&mut *tx).await?;
+        // The code it answered proved the account's address (N9).
+        self.prove_address(&mut tx, tenant, &email, "code_sign_in").await?;
         let session = Session { tenant, user, token_version };
         if two_factor {
             tx.commit().await?;
@@ -736,31 +748,39 @@ impl Kernel {
         let outside = matches!(kind.as_str(), "portal" | "guest");
         let is_admin = is_admin && !outside;
         // (name, until, given): a role every portal person holds and they were not given is held by default only.
-        let roles: Vec<(String, Option<DateTime<Utc>>, bool)> =
-            match kind.as_str() {
-                "guest" => vec![],
-                // The portal roles given, and those every portal person holds (BD-89).
-                "portal" => {
-                    sqlx::query_as(
-                        "select r.name, case when ur.expires_at > now() then ur.expires_at end, \
+        let roles: Vec<(String, Option<DateTime<Utc>>, bool)> = match kind.as_str() {
+            "guest" => vec![],
+            // The portal roles given, and those every portal person holds (BD-89).
+            "portal" => {
+                sqlx::query_as(
+                    "select r.name, case when ur.expires_at > now() then ur.expires_at end, \
                            ur.user_id is not null and (ur.expires_at is null or ur.expires_at > now()) from role r \
                          left join user_role ur on ur.tenant_id = r.tenant_id and ur.role = r.name and ur.user_id = $2 \
                          where r.tenant_id = $1 and r.portal \
                            and (r.portal_default or (ur.user_id is not null and (ur.expires_at is null or ur.expires_at > now()))) order by r.name",
-                    )
-                    .bind(tenant)
-                    .bind(user)
-                    .fetch_all(&mut *tx)
-                    .await?
-                }
-                _ => sqlx::query_as(
-                    "select role, expires_at, true from user_role where tenant_id = $1 and user_id = $2 and (expires_at is null or expires_at > now()) order by role",
                 )
                 .bind(tenant)
                 .bind(user)
                 .fetch_all(&mut *tx)
-                .await?,
-            };
+                .await?
+            }
+            // The roles given, and for a member (not a solution's `service` account, nor a time-boxed `support` grant) those
+            // every member holds (N1, `member_default`) and was not given.
+            _ => {
+                sqlx::query_as(
+                    "select role, expires_at, true from user_role where tenant_id = $1 and user_id = $2 and (expires_at is null or expires_at > now()) \
+                     union all select r.name, null::timestamptz, false from role r where r.tenant_id = $1 and r.member_default and not r.portal \
+                       and $3 and not exists (select 1 from user_role ur where ur.tenant_id = r.tenant_id and ur.role = r.name and ur.user_id = $2 \
+                         and (ur.expires_at is null or ur.expires_at > now())) \
+                     order by 1",
+                )
+                .bind(tenant)
+                .bind(user)
+                .bind(kind == "member")
+                .fetch_all(&mut *tx)
+                .await?
+            }
+        };
         let until = roles.iter().filter_map(|r| r.1).min();
         // Two sets (BD-89, second read): a role held only by default counts for entity rights and a record's action and
         // transition roles ([`Ctx::has_record_role`]), and nowhere else a role is asked for.
@@ -1065,10 +1085,14 @@ impl Kernel {
             zone,
             proof,
             app: None,
+            // The signed-in person with their whole rights at a screen (S9 §2.4 "In person"): a key, an app's screen,
+            // an agent and a guest clear it where they narrow the context; `elevated` and `system_for` keep it.
+            in_person: made == crate::ctx::Made::Screen && !core.outside && core.kind != "service",
             made,
             effect_key: None,
             reads: Default::default(),
             agent: None,
+            keep_reach: None,
         })
     }
 
@@ -1599,6 +1623,10 @@ impl Kernel {
             }
         }
         let p = &PermissionDef { if_owner: p.if_owner || via.is_some(), via, ..p.clone() };
+        // S9 R10: `below` lists read, write or export, among the rule's own verbs, on an own-record rule.
+        if let Some(why) = p.below_problem() {
+            return Err(Error::field("below", why));
+        }
         // A rule naming a collection action reaches no record, so it narrows to none (API-2, as packages are checked).
         let scoped = !p.condition.is_empty() || p.via.is_some() || p.if_owner || p.shared.is_some();
         if scoped
@@ -1609,19 +1637,26 @@ impl Kernel {
         }
         let condition = (!p.condition.is_empty()).then(|| serde_json::to_value(&p.condition).unwrap_or_default());
         sqlx::query("insert into role (tenant_id, name) values ($1, $2) on conflict do nothing").bind(ctx.tenant).bind(role).execute(&mut **tx).await?;
-        let portal: bool =
-            sqlx::query_scalar("select portal from role where tenant_id = $1 and name = $2").bind(ctx.tenant).bind(role).fetch_one(&mut **tx).await?;
+        let (portal, member_default): (bool, bool) = sqlx::query_as("select portal, member_default from role where tenant_id = $1 and name = $2")
+            .bind(ctx.tenant)
+            .bind(role)
+            .fetch_one(&mut **tx)
+            .await?;
         if let Some(why) = portal.then(|| p.portal_problem(holds_personal(ctx, &p.entity))).flatten() {
+            return Err(Error::field("entity", why));
+        }
+        // Every member holds such a role at once (N1): it reads and runs named actions only, as the catalog checks.
+        if let Some(why) = member_default.then(|| p.member_default_problem()).flatten() {
             return Err(Error::field("entity", why));
         }
         sqlx::query(
             "insert into role_permission (tenant_id, role, entity, can_read, can_write, can_create, can_delete, can_submit, can_cancel, \
-             can_export, can_import, if_owner, read_groups, write_groups, match_rule, rule_key, via, actions, shared, hide, packaged) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, false) \
+             can_export, can_import, if_owner, read_groups, write_groups, match_rule, rule_key, via, actions, shared, hide, below, packaged) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, false) \
              on conflict (tenant_id, role, entity, if_owner, rule_key) do update set can_read = excluded.can_read, can_write = excluded.can_write, \
              can_create = excluded.can_create, can_delete = excluded.can_delete, can_submit = excluded.can_submit, can_cancel = excluded.can_cancel, \
              can_export = excluded.can_export, can_import = excluded.can_import, read_groups = excluded.read_groups, write_groups = excluded.write_groups, \
-             via = excluded.via, actions = excluded.actions, shared = excluded.shared, hide = excluded.hide, packaged = false",
+             via = excluded.via, actions = excluded.actions, shared = excluded.shared, hide = excluded.hide, below = excluded.below, packaged = false",
         )
         .bind(ctx.tenant)
         .bind(role)
@@ -1643,6 +1678,7 @@ impl Kernel {
         .bind(&p.actions)
         .bind(&p.shared)
         .bind(&p.hide)
+        .bind((!p.below.is_empty()).then_some(&p.below))
         .execute(&mut **tx)
         .await?;
         notify_users(tx, ctx.tenant, None).await
@@ -1661,13 +1697,15 @@ impl Kernel {
     /// [`Kernel::set_role_portal`] in the caller's transaction (a pack's install).
     pub(crate) async fn set_role_portal_in(&self, ctx: &Ctx, tx: &mut Tx, role: &str, portal: bool) -> Result<()> {
         Self::require_admin(ctx)?;
-        let exists: bool = sqlx::query_scalar("select exists (select 1 from role where tenant_id = $1 and name = $2)")
+        let member_default: Option<bool> = sqlx::query_scalar("select member_default from role where tenant_id = $1 and name = $2")
             .bind(ctx.tenant)
             .bind(role)
-            .fetch_one(&mut **tx)
+            .fetch_optional(&mut **tx)
             .await?;
-        if !exists {
-            return Err(Error::NotFound(format!("role {role}")));
+        match member_default {
+            None => return Err(Error::NotFound(format!("role {role}"))),
+            Some(true) if portal => return Err(Error::field("portal", "a role every member holds is not a portal role")),
+            _ => {}
         }
         if portal {
             #[allow(clippy::type_complexity)]
@@ -1750,14 +1788,15 @@ impl Kernel {
     /// [`Kernel::set_role_portal_default`] in the caller's transaction (a pack's install).
     pub(crate) async fn set_role_portal_default_in(&self, ctx: &Ctx, tx: &mut Tx, role: &str, on: bool) -> Result<()> {
         Self::require_admin(ctx)?;
-        let portal: Option<bool> = sqlx::query_scalar("select portal from role where tenant_id = $1 and name = $2 for update")
+        let marks: Option<(bool, bool)> = sqlx::query_as("select portal, member_default from role where tenant_id = $1 and name = $2 for update")
             .bind(ctx.tenant)
             .bind(role)
             .fetch_optional(&mut **tx)
             .await?;
-        match portal {
+        match marks {
             None => return Err(Error::NotFound(format!("role {role}"))),
-            Some(false) if on => return Err(Error::field("portal_default", "only a portal role is held by every portal person")),
+            Some((_, true)) if on => return Err(Error::field("portal", "a role every member holds is not a portal role")),
+            Some((false, _)) if on => return Err(Error::field("portal_default", "only a portal role is held by every portal person")),
             _ => {}
         }
         let in_conflict: bool = sqlx::query_scalar("select exists (select 1 from role_conflict where tenant_id = $1 and $2 in (role_a, role_b))")
@@ -1804,6 +1843,33 @@ fn sweep_users<V>(users: &dashmap::DashMap<(Uuid, Uuid), (V, Instant)>, over: us
 }
 
 impl Kernel {
+    /// The active members holding `role` now in `ctx`'s workspace (given, not expired; never a role held by default), with
+    /// their addresses lower-cased, ordered by address. Asked as `ctx`: an outside person (portal, guest) is refused, and
+    /// one kept to some legal entities (`Company` scopes) hears only of holders kept to none or sharing one of them.
+    /// Role-membership changes are already events: an app that caches holders re-reads them on use.
+    pub async fn role_holders(&self, ctx: &Ctx, tx: &mut Tx, role: &str) -> Result<Vec<(Uuid, String)>> {
+        if ctx.outside && !ctx.is_system {
+            return Err(Error::Forbidden("who holds a role is for the workspace's members".into()));
+        }
+        let walls: Vec<Uuid> = match ctx.is_admin || ctx.is_system {
+            true => Vec::new(),
+            false => ctx.scopes.get("Company").cloned().unwrap_or_default(),
+        };
+        Ok(sqlx::query_as(
+            "select u.id, lower(u.email::text) from user_role ur join app_user u on u.tenant_id = ur.tenant_id and u.id = ur.user_id \
+             where ur.tenant_id = $1 and ur.role = $2 and u.is_active and u.kind = 'member' \
+             and (ur.expires_at is null or ur.expires_at > now()) \
+             and (cardinality($3::uuid[]) = 0 or not exists (select 1 from user_scope s where s.tenant_id = u.tenant_id and s.user_id = u.id and s.entity = 'Company') \
+               or exists (select 1 from user_scope s where s.tenant_id = u.tenant_id and s.user_id = u.id and s.entity = 'Company' and s.value = any($3))) \
+             order by 2",
+        )
+        .bind(ctx.tenant)
+        .bind(role)
+        .bind(&walls)
+        .fetch_all(&mut **tx)
+        .await?)
+    }
+
     /// Tells each workspace's administrators, once per role and entity, of a role whose field groups now show less
     /// than before (S9 R13): its group-only rows on an entity it reads nothing of grant nothing, and on one it reads only
     /// some records of they show only on those. Run with the hourly upkeep; how many notices went out.
@@ -1854,13 +1920,20 @@ impl Kernel {
     }
 }
 
-/// Refused when `role` is one every portal person holds (BD-89): `what` (a conflict rule, a recipient) never names one,
-/// since who holds it is never written down person by person.
+/// Refused when `role` is one every portal person holds (BD-89) or every member holds (N1, `member_default`): `what` (a
+/// conflict rule, a recipient) never names one, since who holds it is never written down person by person.
 pub(crate) async fn not_held_by_every_portal_person(tx: &mut Tx, tenant: Uuid, role: &str, what: &str) -> Result<()> {
-    let default: Option<bool> =
-        sqlx::query_scalar("select portal_default from role where tenant_id = $1 and name = $2").bind(tenant).bind(role).fetch_optional(&mut **tx).await?;
-    match default {
-        Some(true) => Err(Error::invalid(format!("{what} may not name {role}: it is held by every portal person"))),
+    let marks: Option<(bool, bool)> = sqlx::query_as("select portal_default, member_default from role where tenant_id = $1 and name = $2")
+        .bind(tenant)
+        .bind(role)
+        .fetch_optional(&mut **tx)
+        .await?;
+    match marks {
+        Some((true, _)) => Err(Error::invalid(format!("{what} may not name {role}: it is held by every portal person"))),
+        Some((_, true)) if what == "a conflict rule" => {
+            Err(Error::invalid("a conflict rule names this role, and no conflict rule names one every member holds"))
+        }
+        Some((_, true)) => Err(Error::invalid(format!("role {role} is held by every member: name people or another role"))),
         _ => Ok(()),
     }
 }

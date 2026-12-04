@@ -195,6 +195,149 @@ pub async fn append(tx: &mut Tx, tenant: Uuid, package: &str, id: Uuid, initial:
     store(tx, tenant, package, id, &change, &[author], "kernel").await?.ok_or_else(|| Error::NotFound("document".into()))
 }
 
+/// Puts `to` (a whole document's state: an earlier version's) in place of a live document's content, as one change of
+/// its own: stored in its sequence and announced, so everyone who has it open sees the version come back where they
+/// are, and nothing they typed since is lost from its history. A document nobody has opened live yet starts from
+/// `initial`. The body, the headers and footers ([`format::REGIONS`]), the page setup and the named styles become
+/// `to`'s; the stored format is never lowered. The document's row is locked before it is read, so a change stored just
+/// before is in what it replaces. `seen`: the last change the person was shown (0 for a document nobody opened live);
+/// a later one refuses it (`Conflict`).
+/// Returns the change's number and the document's state just before it. Apps call [`crate::Kernel::replace_document`].
+#[allow(clippy::too_many_arguments)]
+async fn replace(tx: &mut Tx, tenant: Uuid, package: &str, id: Uuid, initial: Option<&[u8]>, to: &[u8], author: Uuid, seen: i64) -> Result<(i64, Vec<u8>)> {
+    if !to.is_empty() && !is_update(to) {
+        return Err(Error::field("to", "is not a document's state"));
+    }
+    sqlx::query("insert into coedit_doc (tenant_id, package, id, snapshot) values ($1, $2, $3, $4) on conflict do nothing")
+        .bind(tenant)
+        .bind(package)
+        .bind(id)
+        .bind(initial.filter(|b| !b.is_empty() && is_update(b)))
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("select 1 from coedit_doc where tenant_id = $1 and package = $2 and id = $3 for update")
+        .bind(tenant)
+        .bind(package)
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    let loaded = load(tx, tenant, package, id).await?.ok_or_else(|| Error::NotFound("document".into()))?;
+    if loaded.seen > seen {
+        return Err(Error::Conflict(format!(
+            "the document changed since you looked at it (change {} is newer than {seen}): look at it again before putting a version back",
+            loaded.seen
+        )));
+    }
+    let before = encode(&loaded.doc);
+    let change = replace_change(&loaded.doc, &decode(to));
+    if to.len().max(loaded.size) + change.len() > MAX_DOC {
+        return Err(Error::invalid("the document is too large to grow further"));
+    }
+    let seq = store(tx, tenant, package, id, &change, &[author], "kernel").await?.ok_or_else(|| Error::NotFound("document".into()))?;
+    Ok((seq, before))
+}
+
+impl crate::Kernel {
+    /// Puts `to` (an earlier version's state) in place of live document `id` of `package`, as `ctx`, in the caller's
+    /// transaction (see [`replace`]): only for someone the package's live editor lets write it
+    /// ([`crate::DocHost::access_in`], asked in `tx`), in a package their workspace has and they see. `seen`: the last
+    /// change the caller showed the person ([`Loaded::seen`]; 0 for a document nobody opened live): a later one refuses
+    /// it. Returns the change's number, which editors that have the document open receive and an app may name to them,
+    /// and the document's state just before it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn replace_document(
+        &self,
+        ctx: &crate::Ctx,
+        tx: &mut Tx,
+        package: &str,
+        id: Uuid,
+        initial: Option<&[u8]>,
+        to: &[u8],
+        seen: i64,
+    ) -> Result<(i64, Vec<u8>)> {
+        let missing = || Error::NotFound("document".into());
+        let host = self
+            .hooks
+            .doc_host(package)
+            .filter(|_| ctx.schema.packages.iter().any(|p| p == package) && ctx.sees_package(package))
+            .cloned()
+            .ok_or_else(missing)?;
+        match host.access_in(self, ctx, tx, id).await? {
+            crate::DocAccess::Write => replace(tx, ctx.tenant, package, id, initial, to, ctx.user, seen).await,
+            crate::DocAccess::Read => Err(Error::Forbidden("you may read this document, not put a version of it back".into())),
+            crate::DocAccess::None => Err(missing()),
+        }
+    }
+}
+
+/// The change that makes `doc`'s content `to`'s (see [`replace`]).
+fn replace_change(doc: &Doc, to: &Doc) -> Vec<u8> {
+    fn copy<T: ReadTxn, P: XmlFragment>(src: &T, node: &XmlOut, parent: &P, txn: &mut TransactionMut, at: u32) {
+        match node {
+            XmlOut::Element(e) => {
+                let new = parent.insert(txn, at, yrs::XmlElementPrelim::empty(e.tag().clone()));
+                for (k, v) in e.attributes(src) {
+                    new.insert_attribute(txn, k, v.to_json(src));
+                }
+                for (i, c) in e.children(src).enumerate() {
+                    copy(src, &c, &new, txn, i as u32);
+                }
+            }
+            XmlOut::Text(t) => {
+                let new = parent.insert(txn, at, yrs::XmlTextPrelim::new(""));
+                let mut i = 0u32;
+                // Each run with exactly its marks, none taken from the run before.
+                for chunk in t.diff(src, YChange::identity) {
+                    if let Out::Any(Any::String(s)) = &chunk.insert {
+                        new.insert_with_attributes(txn, i, s, chunk.attributes.map(|a| *a).unwrap_or_default());
+                        i += s.encode_utf16().count() as u32;
+                    }
+                }
+            }
+            XmlOut::Fragment(f) => {
+                for (i, c) in f.children(src).enumerate() {
+                    copy(src, &c, parent, txn, at + i as u32);
+                }
+            }
+        }
+    }
+    use yrs::Map;
+    use yrs::types::ToJson;
+    let names: Vec<&str> = std::iter::once(FRAGMENT).chain(format::REGIONS).collect();
+    let fragments: Vec<_> = names.iter().map(|n| doc.get_or_insert_xml_fragment(*n)).collect();
+    let maps = [doc.get_or_insert_map("page"), doc.get_or_insert_map("styles")];
+    let src = to.transact();
+    let mut txn = doc.transact_mut();
+    for (name, dst) in names.iter().zip(&fragments) {
+        let n = dst.len(&txn);
+        if n > 0 {
+            dst.remove_range(&mut txn, 0, n);
+        }
+        if let Some(f) = src.get_xml_fragment(*name) {
+            for (i, c) in f.children(&src).enumerate() {
+                copy(&src, &c, dst, &mut txn, i as u32);
+            }
+        }
+    }
+    let had = format::page(&txn).format;
+    for (name, dst) in ["page", "styles"].into_iter().zip(&maps) {
+        let keys: Vec<String> = dst.keys(&txn).map(str::to_string).collect();
+        for k in keys {
+            dst.remove(&mut txn, &k);
+        }
+        if let Some(m) = src.get_map(name) {
+            for (k, v) in m.iter(&src) {
+                dst.insert(&mut txn, k, v.to_json(&src));
+            }
+        }
+    }
+    // A version from before a format the document has since used still opens in today's editor.
+    if format::page(&txn).format < had {
+        maps[0].insert(&mut txn, "format", Any::from(had as f64));
+    }
+    txn.encode_update_v1()
+}
+
 /// Forgets documents their package deleted. Anyone still editing one is refused at the next change.
 pub async fn forget(tx: &mut Tx, tenant: Uuid, package: &str, ids: &[Uuid]) -> Result<()> {
     sqlx::query("delete from coedit_doc where tenant_id = $1 and package = $2 and id = any($3)")
@@ -225,6 +368,27 @@ pub fn plain_text(doc: &Doc) -> String {
                 let tag = e.tag().clone();
                 if &*tag == "hardBreak" {
                     out.push('\n');
+                    return;
+                }
+                if &*tag == "dateChip" {
+                    out.push_str(&format::chip_date(&e, txn).unwrap_or_default());
+                    return;
+                }
+                // An equation is its source: `$tex$` in a line, `$$tex$$` as a block of its own.
+                if &*tag == "mathInline" {
+                    if let Some(tex) = format::math_tex(&e, txn) {
+                        out.push('$');
+                        out.push_str(&tex);
+                        out.push('$');
+                    }
+                    return;
+                }
+                if &*tag == "mathBlock" {
+                    if let Some(tex) = format::math_tex(&e, txn) {
+                        out.push_str("$$");
+                        out.push_str(&tex);
+                        out.push_str("$$\n");
+                    }
                     return;
                 }
                 // An image's description and caption are among the document's words.
@@ -415,6 +579,120 @@ fn not_carried(doc: &Doc, cannot: &[&str], lost: std::collections::BTreeSet<Stri
 mod tests {
     use super::*;
     use yrs::{XmlElementPrelim, XmlTextPrelim};
+
+    #[test]
+    fn a_date_chip_is_in_every_export() {
+        let doc = new_doc();
+        let fragment = doc.get_or_insert_xml_fragment(FRAGMENT);
+        {
+            let mut txn = doc.transact_mut();
+            let p = fragment.push_back(&mut txn, XmlElementPrelim::empty("paragraph"));
+            p.push_back(&mut txn, XmlTextPrelim::new("Due "));
+            let chip = p.push_back(&mut txn, XmlElementPrelim::empty("dateChip"));
+            chip.insert_attribute(&mut txn, "date", "2026-12-24");
+            let bad = p.push_back(&mut txn, XmlElementPrelim::empty("dateChip"));
+            bad.insert_attribute(&mut txn, "date", "2026-02-30\"><script>");
+        }
+        assert_eq!(plain_text(&doc), "Due 2026-12-24");
+        assert!(html(&doc).contains("Due <time datetime=\"2026-12-24\">2026-12-24</time>") && !html(&doc).contains("script"), "{}", html(&doc));
+        assert!(markdown(&doc).contains("Due 2026-12-24"), "{}", markdown(&doc));
+        assert!(!format::features(&doc.transact()).iter().any(|f| f.starts_with("unknown")), "a node the exporters know");
+    }
+
+    /// A paragraph `E = ` with `tex` inline, and `tex` as a block of its own, in a document of `format`.
+    fn equations(tex: &str, format: f64) -> Doc {
+        use yrs::Map;
+        let doc = new_doc();
+        let fragment = doc.get_or_insert_xml_fragment(FRAGMENT);
+        let page = doc.get_or_insert_map("page");
+        let mut txn = doc.transact_mut();
+        page.insert(&mut txn, "format", Any::from(format));
+        let p = fragment.push_back(&mut txn, XmlElementPrelim::empty("paragraph"));
+        p.push_back(&mut txn, XmlTextPrelim::new("Energy "));
+        p.push_back(&mut txn, XmlElementPrelim::empty("mathInline")).insert_attribute(&mut txn, "tex", tex);
+        fragment.push_back(&mut txn, XmlElementPrelim::empty("mathBlock")).insert_attribute(&mut txn, "tex", tex);
+        drop(txn);
+        doc
+    }
+
+    /// The text of a Word file's body.
+    fn word_body(doc: &Doc) -> String {
+        use std::io::Read;
+        let (file, _) = docx_export(doc, "t", None, &|_| None).unwrap();
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(file)).unwrap();
+        let mut s = String::new();
+        z.by_name("word/document.xml").unwrap().read_to_string(&mut s).unwrap();
+        s
+    }
+
+    #[test]
+    fn equations_are_exported_as_their_source_in_every_format() {
+        let doc = equations("E = mc^2", 6.0);
+        assert_eq!(plain_text(&doc), "Energy $E = mc^2$\n$$E = mc^2$$", "plain and search text");
+        let html = html(&doc);
+        assert!(html.contains("<span class=\"math\" data-tex=\"E = mc^2\">\\(E = mc^2\\)</span>"), "{html}");
+        assert!(html.contains("<div class=\"math\" data-tex=\"E = mc^2\">\\[E = mc^2\\]</div>"), "{html}");
+        let md = markdown(&doc);
+        assert!(md.contains("Energy $E = mc^2$") && md.contains("\n\n$$E = mc^2$$"), "{md}");
+        let word = word_body(&doc);
+        assert!(word.contains("<w:rStyle w:val=\"Math\"/>") && word.contains(">$E = mc^2$<"), "{word}");
+        assert!(word.contains("<w:jc w:val=\"center\"/>") && word.contains(">$$E = mc^2$$<"), "{word}");
+    }
+
+    #[test]
+    fn an_equations_source_is_escaped() {
+        let doc = equations("x</span><script>alert(1)</script>\" onclick=\"y", 6.0);
+        let html = html(&doc);
+        assert!(!html.contains("<script") && !html.contains("\" onclick"), "{html}");
+        assert!(html.contains("data-tex=\"x&lt;/span&gt;&lt;script&gt;"), "{html}");
+        let md = markdown(&doc);
+        assert!(!md.contains('<') && md.contains("\\lt script\\gt "), "no tag a Markdown reader passes through: {md}");
+        assert!(!word_body(&doc).contains("<script"), "Word holds it as text");
+        let md = markdown(&equations("|x|", 6.0));
+        assert!(!md.contains('|') && md.contains("\\vert x\\vert "), "a_bar_does_not_end_a_table_cell: {md}");
+    }
+
+    #[test]
+    fn an_invalid_equation_is_left_out() {
+        for bad in ["y".repeat(2001), "a\u{7}b".to_string(), String::new()] {
+            let doc = equations(&bad, 6.0);
+            assert_eq!(plain_text(&doc), "Energy", "{bad:?}");
+            assert!(!html(&doc).contains("math"), "{bad:?}");
+            assert!(!markdown(&doc).contains('$'), "{bad:?}");
+            assert!(!word_body(&doc).contains("Math\"/>"), "{bad:?}");
+        }
+        assert!(plain_text(&equations(&"y".repeat(2000), 6.0)).contains("$$"), "2,000 characters is the most");
+    }
+
+    #[test]
+    fn format_six_is_known() {
+        let newer = |d: &Doc| format::features(&d.transact()).into_iter().any(|f| f.starts_with("content from a newer version of Docs"));
+        assert!(!newer(&equations("x", 6.0)), "format 6 is this version's");
+        assert!(newer(&equations("x", 7.0)), "format 7 is not");
+        assert!(!format::features(&equations("x", 6.0).transact()).iter().any(|f| f.starts_with("unknown")), "nodes the exporters know");
+    }
+
+    #[test]
+    fn a_replaced_document_is_the_version_it_was_given() {
+        use yrs::Map;
+        let to = format::fixtures::everything();
+        let doc = sample();
+        // A later format the document already uses.
+        doc.get_or_insert_map("page").insert(&mut doc.transact_mut(), "format", Any::from(4.0));
+        let before = encode(&doc);
+        let change = replace_change(&doc, &to);
+        // Carried by the change alone, as every open copy receives it.
+        let copy = decode(&before);
+        apply_stored(&mut copy.transact_mut(), Uuid::nil(), &[(1, Some(change))]);
+        for d in [&doc, &copy] {
+            assert_eq!(html(d), html(&to), "the body, its marks, tables and images");
+            assert_eq!(markdown(d), markdown(&to));
+            assert_eq!(html_page("t", d), html_page("t", &to), "headers, footers and the page");
+            let page = |d: &Doc| format::Page { format: 0, ..format::page(&d.transact()) };
+            assert_eq!(page(d), page(&to), "the page setup");
+            assert_eq!(format::page(&d.transact()).format, 4, "the format is never lowered");
+        }
+    }
 
     fn sample() -> Doc {
         let doc = new_doc();

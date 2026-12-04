@@ -23,6 +23,15 @@ roles:
   - name: Tally Bumper
     permissions:
       - {entity: Tally, read: true, actions: [bump]}
+  - name: Tally Stamper
+    permissions:
+      - {entity: Tally, read: true, actions: [stamp]}
+  - name: Tally Writer
+    permissions:
+      - {entity: Tally, read: true, write: true}
+  - name: Tally Own Writer
+    permissions:
+      - {entity: Tally, read: true, write: true, if_owner: true}
 "#;
 
 const ENTITY: &str = r#"name: Tally
@@ -37,6 +46,12 @@ actions:
     permission: create
     params: [{name: note, label: Note, type: data}]
     contract: {effect: transactional_action, completion: A tally is made}
+  - name: stamp
+    label: Stamp
+    collection: true
+    permission: write
+    params: [{name: note, label: Note, type: data}]
+    contract: {effect: transactional_action, completion: A tally is stamped}
   - name: count
     label: Count
     collection: true
@@ -64,7 +79,7 @@ impl DocHook for Tallies {
     async fn collection(&self, hc: &mut HookCtx<'_>, name: &str, params: &Value) -> Result<Option<Value>> {
         let note = params.get("note").cloned().unwrap_or(Value::Null);
         Ok(Some(match name {
-            "bump" => {
+            "bump" | "stamp" => {
                 // The app writes for whoever may run the action, as itself: running it is the right (a rule naming it).
                 let made = hc.kernel.insert_tx(&ferrum_kernel::Ctx::system_for(hc.ctx), &mut *hc.tx, "Tally", obj(json!({"note": note}))).await?;
                 json!({"entity": "Tally", "id": made["id"], "params": params})
@@ -180,5 +195,52 @@ fn the_screen_route_takes_an_idempotency_key() {
         assert_eq!(tallies(&ws).await, 1);
         kit.k.run_collection(&ws.admin, "Tally", "bump", json!({}), None).await.unwrap();
         assert_eq!(tallies(&ws).await, 2, "without a key it runs each time");
+    });
+}
+
+#[test]
+fn a_rule_naming_a_writing_collection_action_gives_it_alone() {
+    run(async {
+        let (kit, ws) = workspace("stamp").await;
+        let stamp = |key: &str| Invocation::new("colltest.tally.stamp", json!({"params": {"note": "s"}})).key(key.to_string());
+        // N5a: the holder of a rule naming it runs it with no create or write on the entity.
+        let stamper = ws.user("stamper@stamp.test", &["Tally Stamper"]).await;
+        kit.k.invoke(&stamper, stamp("stamp-1")).await.expect("a_rule_naming_a_writing_collection_action_gives_it_alone");
+        assert_eq!(tallies(&ws).await, 1);
+        let made = kit.k.insert(&stamper, "Tally", obj(json!({"note": "mine"}))).await;
+        assert!(matches!(&made, Err(Error::Forbidden(_))), "the holder creating a record: {made:?}");
+        let id = kit.k.list(&ws.admin, "Tally", &Default::default()).await.unwrap().rows[0]["id"].as_str().unwrap().parse().unwrap();
+        let changed = kit.k.update(&stamper, "Tally", id, obj(json!({"note": "changed"})), None).await;
+        assert!(matches!(&changed, Err(Error::Forbidden(_))), "the holder updating a record: {changed:?}");
+        // A member with neither the rule nor write: refused.
+        let reader = ws.user("reader@stamp.test", &["Tally Reader"]).await;
+        let refused = kit.k.invoke(&reader, stamp("stamp-2")).await;
+        assert!(matches!(&refused, Err(Error::Forbidden(_)) | Err(Error::Refused { .. })), "{refused:?}");
+        assert_eq!(tallies(&ws).await, 1);
+    });
+}
+
+#[test]
+fn entity_wide_write_runs_it_too() {
+    run(async {
+        let (kit, ws) = workspace("stampw").await;
+        let writer = ws.user("writer@stampw.test", &["Tally Writer"]).await;
+        kit.k.invoke(&writer, Invocation::new("colltest.tally.stamp", json!({"params": {}})).key("stampw-1")).await.expect("entity_wide_write_runs_it_too");
+        assert_eq!(tallies(&ws).await, 1);
+    });
+}
+
+#[test]
+fn a_writer_of_their_own_records_only_is_refused() {
+    run(async {
+        let (kit, ws) = workspace("stampo").await;
+        // N5a: no rule names it, and write on one's own records reaches no record of a collection action.
+        let own = ws.user("own@stampo.test", &["Tally Own Writer"]).await;
+        let refused = kit.k.invoke(&own, Invocation::new("colltest.tally.stamp", json!({"params": {}})).key("stampo-1")).await;
+        assert!(
+            matches!(&refused, Err(Error::Forbidden(m)) if m.contains("needs write on every Tally")),
+            "a_writer_of_their_own_records_only_is_refused: {refused:?}"
+        );
+        assert_eq!(tallies(&ws).await, 0);
     });
 }

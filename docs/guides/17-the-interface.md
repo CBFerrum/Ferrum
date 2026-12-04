@@ -352,6 +352,19 @@ Only some apps work offline (Point of Sale, Field Service, Logistics, Docs). Wha
   example to copy; its header says exactly this.
 - `StatePanel kind="offline"` claims work is kept only when your code keeps it; `SaveStatus state="local"` says "kept
   on this device", never "saved".
+- An app's worker (`/{route}/sw.js`) follows four rules: never answer `/api/` or `/ws/`; navigations network-first,
+  the kept page only when the network fails; `/_ui/{app}/{digest}/…` and `/_shell/theme/{hash}.css` cache-first, other
+  `/_shell/` files network-first; caches named `ferrum:{route}:page` (personal: forgotten at sign-out) and
+  `ferrum:{route}:files` (public), with files of releases the kept page no longer names pruned.
+- A write sent from an older release of the interface is refused `409 ui_outdated` (S13 P1); the runtime shows the
+  reload notice once and the outbox keeps the step, unsent.
+- Signing out on a device with work not sent asks first: send now, keep it for the person, discard it (asked again:
+  it cannot be undone), or cancel. Cached reads and kept pages are forgotten in every case, pending work only when
+  discarded; a sign-out in another tab forgets the same.
+- `shell().device.scan({formats?})` → `{text, format}` or `null`, `shell().device.share({title?, text?, url?})` →
+  whether it was shared: through the native shell's bridge, else `BarcodeDetector` and `navigator.share`. Ask
+  `shell().supports("device.scan")` first and keep typed entry where it is false (iOS Safari, desktop Firefox).
+  Inside the native shell, push goes through its bridge and no passkey step-up way is offered.
 - Not in the kit yet: an online/offline hook (`useOnline` lives in a module that acts on load; EVIDENCE.md,
   *Backlog*). Apps infer offline from a status of 0, as `failureKind` does.
 

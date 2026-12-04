@@ -48,6 +48,8 @@ const ENTITIES: &str = r#"
   fields:
     - {name: label, type: data}
     - {name: pin, type: secret}
+  actions:
+    - {name: forecast, label: Forecast, collection: true, read_only: true, outside: true, permission: read, contract: {effect: query, completion: What the outside engine forecasts}}
 - name: StockLine
   label: Stock Line
   kind: ledger
@@ -102,6 +104,32 @@ impl DocHook for Stock {
             }
             _ => None,
         })
+    }
+}
+
+/// The outside engine's side of `Safe.forecast` (N3): the read counts the safes; the answer, asked after it, records how
+/// many of the pool's connections are in use while it waits.
+#[derive(Default)]
+struct Outside {
+    in_use: std::sync::Mutex<Vec<u32>>,
+}
+
+#[async_trait]
+impl DocHook for Outside {
+    async fn collection(&self, hc: &mut HookCtx<'_>, name: &str, _params: &Value) -> Result<Option<Value>> {
+        if name != "forecast" {
+            return Ok(None);
+        }
+        let n: i64 = sqlx::query_scalar("select count(*) from e_safe where tenant_id = $1").bind(hc.ctx.tenant).fetch_one(&mut **hc.tx).await?;
+        Ok(Some(json!({"safes": n})))
+    }
+    async fn answer_outside(&self, k: &Kernel, _ctx: &Ctx, name: &str, prepared: &Value) -> Result<Option<Value>> {
+        if name != "forecast" {
+            return Ok(None);
+        }
+        self.in_use.lock().unwrap().push(k.db.pool.size() - k.db.pool.num_idle() as u32);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        Ok(Some(json!({"forecast": prepared["safes"].as_i64().unwrap_or_default() + 1})))
     }
 }
 
@@ -168,6 +196,8 @@ async fn scenario() {
     let stock = Arc::new(Stock::default());
     let mut hooks = HookRegistry::default();
     hooks.register("Hold", stock.clone());
+    let outside = Arc::new(Outside::default());
+    hooks.register("Safe", outside.clone());
     let k = Kernel::boot(db, Catalog::from_packages(vec![core, pkg, plus]).unwrap(), hooks, KernelSettings::default(), None).await.expect("boot");
     let (admin, clerk) = workspace(&k, "acme").await;
     let viewer = k.create_user(&admin, "viewer@acme.test", "Viewer", Some("Correct-Horse-9"), &["Viewer".to_string()], false).await.unwrap();
@@ -472,4 +502,28 @@ async fn scenario() {
     assert!(again.repeated, "{again:?}");
     assert_eq!((again.result["id"].clone(), again.result["label"].clone()), (first.result["id"].clone(), json!("From a hold")), "{again:?}");
     assert_eq!(count(&k, &clerk, "select count(*) from e_safe where label = 'From a hold'").await, 1, "made once");
+
+    // ── N3: an_outside_answer_holds_no_connection, in_a_callers_transaction_it_answers_in_place ──
+    let safes = count(&k, &clerk, "select count(*) from e_safe").await;
+    outside.in_use.lock().unwrap().clear();
+    // What the pool lends before the call (a listener of the kernel's own may hold one): the call adds none while it waits.
+    let lent = k.db.pool.size() - k.db.pool.num_idle() as u32;
+    let got = k.invoke(&clerk, Invocation::new("stockcap.safe.forecast", json!({"params": {}}))).await.expect("an_outside_answer_holds_no_connection");
+    assert_eq!(got.result, json!({"forecast": safes + 1}), "an_outside_answer_holds_no_connection: the outside answer is the result");
+    let seen = outside.in_use.lock().unwrap().clone();
+    assert!(
+        !seen.is_empty() && seen.iter().all(|n| *n <= lent),
+        "an_outside_answer_holds_no_connection: no connection held while it waits, {seen:?} (lent before {lent})"
+    );
+    // A screen's run without a key is answered the same way, never with the hook's prepared read (N3, review 5).
+    let (screen, _) = k.run_collection(&clerk, "Safe", "forecast", json!({}), None).await.expect("a_screen_run_gets_the_outside_answer");
+    assert_eq!(screen, json!({"forecast": safes + 1}), "a_screen_run_gets_the_outside_answer");
+    let mut tx = k.db.tenant_tx(clerk.tenant).await.unwrap();
+    let in_place = k.invoke_tx(&clerk, &mut tx, &Invocation::new("stockcap.safe.forecast", json!({"params": {}}))).await;
+    tx.commit().await.unwrap();
+    assert_eq!(
+        in_place.expect("in_a_callers_transaction_it_answers_in_place").result,
+        json!({"forecast": safes + 1}),
+        "in_a_callers_transaction_it_answers_in_place"
+    );
 }

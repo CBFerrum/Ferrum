@@ -91,6 +91,16 @@ the key still answers which record it was, as it may be seen now. What a receipt
 with the workspace's key for receipts, at the gate and at the records door alike, so a receipt kept for months cannot
 be used to try values (TP-S2).
 
+**A read that asks an outside engine (N3).** An action declared `outside: true` (only with `read_only`) is a query in
+two steps: the app's `action`/`collection` hook reads what it needs from the database and returns it; the kernel then
+calls the hook's `answer_outside(k, ctx, name, prepared)`, whose `Some` result is the operation's. Through
+`Kernel::invoke` (HTTP, MCP, an agent) that second step runs after the gate's read-only transaction has ended, so no
+database connection is held while the engine answers. Inside a caller's transaction (`invoke_tx`, `call_tx`, a
+Studio tile) it runs in place, and the app keeps its own per-workspace bound. No hook answering: `not_found`. A
+screen's routes (a record action, a collection action with or without a key, a bulk row) run such an action through
+the gate too, so they answer the outside answer, never the prepared read, and keep no receipt of it. Inside an
+agent's request the app's outbound call is refused (`agent_outside`): an outside query fails there, closed.
+
 ## Refusals
 
 | Code | When | HTTP |

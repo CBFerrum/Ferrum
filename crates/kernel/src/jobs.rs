@@ -21,6 +21,7 @@ use crate::db::{Trace, Tx};
 use crate::error::{Error, Result};
 use crate::{Kernel, notify};
 use async_trait::async_trait;
+use ferrum_meta::agents::Class;
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,6 +55,44 @@ pub trait JobHandler: Send + Sync {
     /// The longest one attempt may take.
     fn timeout(&self) -> Duration {
         Duration::from_secs(3600)
+    }
+
+    /// What a job of this kind does, as far as an agent is concerned (A2-A3 2.2): asked when an agent's work queues one
+    /// (2.4 row 7) and when one runs for an agent (2.7.7). Undeclared: it may reach outside and do anything.
+    fn agent_classes(&self) -> &'static [Class] {
+        &[Class::External, Class::Unclassified]
+    }
+}
+
+/// What apps' job kinds declare for agents, kept as their handlers are registered ([`crate::HookRegistry::add_job_handler`]):
+/// what [`enqueue`] asks, which holds no kernel.
+// ponytail: one map per process, as apps' code is one per process; per kernel if two kernels ever load different apps.
+static DECLARED: std::sync::LazyLock<std::sync::RwLock<std::collections::HashMap<&'static str, &'static [Class]>>> = std::sync::LazyLock::new(Default::default);
+
+/// Kept for [`enqueue`]: what a registered kind declares.
+pub(crate) fn declare(handler: &dyn JobHandler) {
+    if let Ok(mut d) = DECLARED.write() {
+        d.insert(handler.kind(), handler.agent_classes());
+    }
+}
+
+/// The kernel's own kinds' handlers.
+fn builtin_handler(kind: &str) -> Option<Arc<dyn JobHandler>> {
+    crate::export::handler(kind)
+        .or_else(|| crate::scan::handler(kind))
+        .or_else(|| crate::connect::handler(kind))
+        .or_else(|| crate::backfill::handler(kind))
+        .or_else(|| crate::messages::handler(kind))
+        .or_else(|| crate::connections::handler(kind))
+        .or_else(|| crate::documents::handler(kind))
+        .or_else(|| crate::vault::handler(kind))
+}
+
+/// What a job of `kind` declares for agents; a kind nothing here declares may reach outside and do anything.
+pub(crate) fn kind_classes(kind: &str) -> Vec<Class> {
+    match builtin_handler(kind) {
+        Some(h) => h.agent_classes().to_vec(),
+        None => DECLARED.read().ok().and_then(|d| d.get(kind).map(|c| c.to_vec())).unwrap_or_else(|| vec![Class::External, Class::Unclassified]),
     }
 }
 
@@ -98,6 +137,11 @@ pub struct Job {
     pub undo_on_cancel: bool,
     /// The zone of the request that queued it, when that zone narrows staff (crate::zones, level 2).
     pub zone: Option<String>,
+    /// The agent whose work queued it, and its run (`<run>;<classes>;<request or ->`), by the columns' defaults (A2-A3 2.4).
+    #[sqlx(default)]
+    pub agent_id: Option<Uuid>,
+    #[sqlx(default)]
+    pub agent_run: Option<String>,
     /// Whether the request that queued it had stepped up (crate::controls::Proof::mark).
     pub step_up: Option<String>,
 }
@@ -139,7 +183,12 @@ impl Job {
         })?;
         // As the request stood: a person who had not stepped up has not, however long the job waited (crate::controls).
         let staff = !ctx.outside && !ctx.is_system;
-        Ok(crate::Ctx { proof: crate::controls::Proof::of_mark(self.step_up.as_deref(), staff), made: crate::ctx::Made::Job, ..ctx })
+        let ctx = crate::Ctx { proof: crate::controls::Proof::of_mark(self.step_up.as_deref(), staff), made: crate::ctx::Made::Job, ..ctx };
+        // An agent's queued job acts as the agent: its owner narrowed by its grants as they stand now (A2-A3 2.7.7).
+        match self.agent_id {
+            Some(agent) => k.agent_work_ctx(&ctx, agent).await,
+            None => Ok(ctx),
+        }
     }
 
     /// The system, for this job: within the zone of the request that queued it (crate::zones, level 2).
@@ -150,8 +199,10 @@ impl Job {
 
 /// Queues a job in the caller's transaction: it exists only if that commits. Returns its id.
 pub async fn enqueue(tx: &mut Tx, tenant: Uuid, created_by: Option<Uuid>, job: NewJob) -> Result<Uuid> {
+    // Inside an agent's run only a kind the run allows (A2-A3 2.4 row 7).
+    crate::agent::on_job(&job.kind)?;
     let inserted: Option<Uuid> = sqlx::query_scalar(
-        "insert into job (tenant_id, id, kind, payload, priority, max_attempts, dedupe_key, created_by, undo_on_cancel, build_date) \
+        "/* ferrum:write */ insert into job (tenant_id, id, kind, payload, priority, max_attempts, dedupe_key, created_by, undo_on_cancel, build_date) \
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
          on conflict (tenant_id, kind, dedupe_key) where dedupe_key is not null and status in ('queued', 'running') do nothing returning id",
     )
@@ -220,14 +271,7 @@ const VIEW: &str = "select jsonb_build_object('id', id, 'kind', kind, 'status', 
 
 impl Kernel {
     fn job_handler(&self, kind: &str) -> Option<Arc<dyn JobHandler>> {
-        crate::export::handler(kind)
-            .or_else(|| crate::connect::handler(kind))
-            .or_else(|| crate::backfill::handler(kind))
-            .or_else(|| crate::messages::handler(kind))
-            .or_else(|| crate::connections::handler(kind))
-            .or_else(|| crate::documents::handler(kind))
-            .or_else(|| crate::vault::handler(kind))
-            .or_else(|| self.hooks.job_handler(kind).cloned())
+        builtin_handler(kind).or_else(|| self.hooks.job_handler(kind).cloned())
     }
 
     /// Settles jobs nobody will come back for, then claims up to `slots`, fairly: see the module
@@ -283,7 +327,8 @@ impl Kernel {
              update job j set status = 'running', attempts = j.attempts + 1, lease_token = $1, lease_until = now() + make_interval(secs => $2), \
                started_at = coalesce(j.started_at, now()) \
              from picked p where j.tenant_id = p.tenant_id and j.id = p.id \
-             returning j.tenant_id, j.id, j.kind, j.payload, j.priority, j.attempts, j.max_attempts, j.created_by, j.correlation_id, j.depth, j.lease_token, j.progress as resumed, j.undo_on_cancel, j.zone, j.step_up",
+             returning j.tenant_id, j.id, j.kind, j.payload, j.priority, j.attempts, j.max_attempts, j.created_by, j.correlation_id, j.depth, j.lease_token, j.progress as resumed, j.undo_on_cancel, j.zone, j.step_up, \
+             j.agent_id, j.agent_run",
         )
         .bind(Uuid::now_v7())
         .bind(LEASE.as_secs_f64())
@@ -416,7 +461,7 @@ impl Kernel {
 
     /// Runs one claimed job to its end.
     pub async fn run_job(&self, job: Job, mut stopping: watch::Receiver<bool>) -> Result<()> {
-        let trace = Trace {
+        let mut trace = Trace {
             correlation: job.correlation_id.clone().unwrap_or_else(|| format!("job-{}", job.id)),
             priority: Some(job.priority),
             depth: job.depth,
@@ -429,6 +474,22 @@ impl Kernel {
                 .finish_job(&job, &job.kind, Ended::Failed(Error::Invalid(format!("nothing here runs {} jobs; is its app installed?", job.kind))))
                 .await;
         };
+        // An agent's queued job runs as its queued work, after the stop rule (A2-A3 2.7.7 `restore`): ended saying why, or
+        // put off five minutes, costing no attempt.
+        if let (Some(agent), Some(frozen)) = (job.agent_id, job.agent_run.as_deref()) {
+            let declared = handler.agent_classes().iter().copied().collect();
+            let mut tx = self.db.tenant_tx(job.tenant_id).await?;
+            let stop = crate::agent::stop_rule(&mut tx, job.tenant_id, agent, frozen, &declared).await?;
+            tx.commit().await?;
+            match stop {
+                crate::agent::Stop::End(why) => return self.finish_job(&job, handler.title(), Ended::Failed(Error::Forbidden(why))).await,
+                crate::agent::Stop::Wait(why) => return self.finish_job(&job, handler.title(), Ended::Failed(Error::Wait(why, 300))).await,
+                crate::agent::Stop::Go(run) => {
+                    trace.agent = Arc::new(std::sync::OnceLock::from(agent));
+                    trace.run = Some(run);
+                }
+            }
+        }
         let ended = trace.scope(self.attempt(handler.as_ref(), &job, &mut stopping)).await;
         self.finish_job(&job, handler.title(), ended).await
     }

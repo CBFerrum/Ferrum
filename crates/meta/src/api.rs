@@ -244,12 +244,15 @@ fn link_of(a: &ActionDef, field: &str) -> Option<String> {
 }
 
 fn action(all: &Loaded, package: &str, e: &EntityDef, a: &ActionDef, granted: &BTreeSet<(String, String)>) -> Result<(), String> {
+    if a.outside && !a.read_only {
+        return Err("an action that asks an outside service after its read is read_only".into());
+    }
     if a.collection {
         if !a.docstatus.is_empty() || a.condition.is_some() || !a.effects.is_empty() {
             return Err("a collection action takes no docstatus, condition or effects: there is no record".into());
         }
-        if !(a.permission == "create" || a.permission == "read" && a.read_only) {
-            return Err("a collection action's permission is create, or read with read_only".into());
+        if !(a.permission == "create" || a.permission == "write" || a.permission == "read" && a.read_only) {
+            return Err("a collection action's permission is create or write, or read with read_only".into());
         }
     }
     let Some(c) = &a.contract else { return Ok(()) };

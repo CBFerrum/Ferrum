@@ -87,6 +87,12 @@ sent, a code checked):
 k.rate_limit(&format!("bookings|{tenant}|{}", req.client_ip), Duration::from_secs(3600), 20, "too many bookings from here; try again later").await?;
 ```
 
+A public write from someone outside (a request form, a sign-up) takes the platform's guard instead of a captcha: give the
+page `k.guard_challenge(tenant, "<app>.<what>")`, solve it in the page with `/_shell/v1/guard.js`, and check the write
+with `k.guard_check(tenant, "<app>.<what>", &Submission { token, nonce, honeypot, client_ip, address })` before doing
+anything: one use per challenge, a proof of work, a honeypot (`Verdict::Spam`: answer as if done, do nothing) and hourly
+limits per network and per address ([docs/api.md](../api.md), *The public guard*).
+
 It counts across every replica in the database and answers `TooManyRequests` (`429`) with your message past the limit.
 When the database cannot be reached it returns the database's error: it fails closed, where the server's own
 limiters fall back to the replica's own count ([docs/security.md](../security.md), *Availability*; `Db::count_hit`,

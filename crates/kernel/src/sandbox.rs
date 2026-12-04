@@ -207,8 +207,31 @@ pub enum Halt {
 
 impl Kernel {
     /// Whether `tenant` may reach outside: refused for a sandbox, and for a workspace this cannot find. Every place that
-    /// sends something out of the installation for a workspace asks this first.
+    /// sends something out of the installation for a workspace asks this first. An agent's call reaches nothing outside
+    /// (what leaves is queued, and goes after it commits); its queued work only while the stop rule lets it on and its run
+    /// allows `external`, asked now (A2-A3 2.4 row 12, 2.7.7 `outward`).
     pub async fn outward(&self, tenant: Uuid) -> Result<()> {
+        self.sandbox_outward(tenant).await?;
+        let Some(run) = crate::db::Trace::run() else { return Ok(()) };
+        if !run.queued {
+            return Err(Error::Refused {
+                code: "agent_outside",
+                status: 403,
+                message: "outside work is queued and sent after the change commits".into(),
+                pointer: None,
+            });
+        }
+        let mut tx = self.db.tenant_tx(tenant).await?;
+        let stop = crate::agent::stop_rule(&mut tx, tenant, run.agent, &run.setting(), &BTreeSet::from([ferrum_meta::agents::Class::External])).await?;
+        tx.commit().await?;
+        match stop {
+            crate::agent::Stop::Go(_) => Ok(()),
+            crate::agent::Stop::Wait(why) => Err(Error::Wait(why, 300)),
+            crate::agent::Stop::End(why) => Err(Error::Forbidden(why)),
+        }
+    }
+
+    async fn sandbox_outward(&self, tenant: Uuid) -> Result<()> {
         let known = KNOWN.read().ok().and_then(|k| k.get(&tenant).copied());
         let live = match known {
             Some(live) => Some(live),
@@ -241,7 +264,7 @@ impl Kernel {
     /// Sets an event aside, dead, saying why, where administrators look (`dead_events`); a replay is asked again.
     pub(crate) async fn set_event_aside(&self, id: i64, lease: chrono::DateTime<chrono::Utc>, why: &str) -> Result<()> {
         let mut tx = self.db.system_tx().await?;
-        sqlx::query("update outbox set dead = true, last_error = $2 where id = $1 and available_at = $3")
+        sqlx::query("update outbox set dead = true, last_error = $2, available_at = now() where id = $1 and available_at = $3")
             .bind(id)
             .bind(why)
             .bind(lease)

@@ -164,6 +164,28 @@ pub struct Act {
     /// leaves open, never for a fixed one.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, String>,
+    /// The one operation that carries a token (S14-2b): it declares `inputs` with `account` (where it goes: the person's
+    /// own account, set by the platform) and `token` (set by the platform); an automation fills only its other declared
+    /// inputs, and a call with a token to any other operation is refused.
+    #[serde(default)]
+    pub send: String,
+    /// How a person links their own account (S14-2b): a sign-in that only says who they are at the provider, never the
+    /// connection's own (which, at some providers, installs it), and keeps nothing but the account's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identify: Option<Identify>,
+}
+
+/// An identity-only sign-in (OpenID Connect's `openid` scope, Slack's "Sign in with Slack"), with the connection's own
+/// client.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Identify {
+    pub authorize_url: String,
+    pub token_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// Where the token answer names the account: a pointer, `/id_token/<claim>` reading the id token's claims.
+    pub account_at: String,
 }
 
 /// What an inbound says besides [`Inbound`]'s fields (S14-2): written on `inbound` in a description, kept apart here (as
@@ -828,7 +850,6 @@ impl Kernel {
     /// sign-in to `act.accounts`, who must be the token's person; then its capability as them, with their rights now,
     /// through the gate under the key `chat:{token}`. Any refusal rolls `tx` back, the use with it.
     async fn act_inbound(&self, tx: &mut Tx, conn: &Loaded, act: &Act, payload: &Value, delivery: &str) -> Result<Value> {
-        self.chat_answers_on()?;
         let tenant = conn.tenant;
         let digest = at(payload, Some(&act.token_at))
             .and_then(|t| t.strip_prefix(DIGEST).map(str::to_string))

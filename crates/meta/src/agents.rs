@@ -35,6 +35,11 @@ impl Class {
         }
     }
 
+    /// The class `as_str` names.
+    pub fn parse(s: &str) -> Option<Class> {
+        Class::ALL.into_iter().find(|c| c.as_str() == s)
+    }
+
     /// The least a decision of this class may be: a decision only a person makes, and what has not been classified,
     /// always wait for a person (or are refused).
     pub fn floor(self) -> Decision {
@@ -169,6 +174,9 @@ pub struct ActionAgent {
     pub destructive: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decides: Option<bool>,
+    /// Something leaves the installation later because of it (N12): classed `external`, so a person is asked first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external: bool,
 }
 
 /// One of a package's own tables that records money (`money_tables`): its amount column and where its currency is.
@@ -194,6 +202,14 @@ struct Block<'a> {
     decides: &'a Decides,
     sends: Option<&'a Sends>,
     external: &'a [String],
+}
+
+/// The states `e`'s records wait in to be sent, as its block gives them (§2.2 `sends`): what the stamp and the claim read.
+pub fn sends_of(e: &EntityDef) -> Option<&Sends> {
+    match e.agent.as_ref()?.sends.as_ref()? {
+        SendsDecl::States(s) => Some(s),
+        SendsDecl::Flag(_) => None,
+    }
 }
 
 fn block(e: &EntityDef) -> Option<Block<'_>> {
@@ -297,7 +313,8 @@ pub fn entity_problem(e: &EntityDef, wf: Option<&WorkflowDef>) -> Option<String>
     };
     let mut seen = BTreeSet::new();
     for (name, list) in [("waiting", &s.waiting), ("sending", &s.sending), ("done", &s.done), ("ended", &s.ended)] {
-        if list.is_empty() {
+        // A sender that claims and finishes in one step has no sending state (N12).
+        if list.is_empty() && name != "sending" {
             return Some(format!("agent: sends.{name} names at least one value"));
         }
         for v in list {
@@ -324,8 +341,8 @@ pub fn contract_problem(e: &EntityDef, a: &ActionDef, agent: &ActionAgent) -> Op
         return Some("agent: give money, destructive and decides".into());
     };
     match money {
-        MoneyDecl::Flag(true) => Some("agent: money is false or {amount: ...}".into()),
-        MoneyDecl::Flag(false) => None,
+        // It moves money through an operation it calls (N12): the amount is counted there; here it is unknown.
+        MoneyDecl::Flag(_) => None,
         MoneyDecl::Moves(m) if !m.on.is_empty() => Some("agent: an action's money moves when it runs: no on".into()),
         MoneyDecl::Moves(m) => money_problem(m, e, Some(a.params.as_slice())).map(|p| format!("agent: money: {p}")),
     }
@@ -438,6 +455,9 @@ impl Consumers for Alone {
 /// How deep classes are followed through effects, invocations and consumers before what is left is unclassified.
 pub const MAX_DEPTH: u8 = 8;
 
+/// The platform's capabilities that change who reaches a record or who reports to whom (S9 §2.8): `decides`.
+pub const PERSON_DECIDES: &[&str] = &["ferrum.share", "ferrum.unshare", "ferrum.manager.set", "ferrum.manager.apply", "ferrum.manager.refuse"];
+
 /// The classes of a call of `cap` with `input` (§2.3, §2.7.2): its effect's, its entity's block for a record operation
 /// (unclassified without a complete one), its contract's for an app action (unclassified without `agent`), its
 /// effects', and its events' consumers'.
@@ -453,6 +473,10 @@ fn classes_at(schema: &Schema, cap: &Capability, input: &Value, consumers: &dyn 
         return BTreeSet::new();
     }
     let mut out = BTreeSet::from([if cap.effect == Effect::TransactionalAction { Class::Transactional } else { Class::External }]);
+    // Who reaches a record and who reports to whom are a person's decisions (S9 §2.8): never an agent's alone.
+    if PERSON_DECIDES.contains(&cap.id.as_str()) {
+        out.insert(Class::Decides);
+    }
     let Some(e) = cap.entity.as_deref().and_then(|n| schema.entity(n)) else { return out };
     match &cap.operation {
         Operation::Action(name) => match e.def.actions.iter().find(|a| &a.name == name) {
@@ -472,15 +496,37 @@ fn action_classes(a: &ActionDef) -> BTreeSet<Class> {
     let declared = a.contract.as_ref().and_then(|c| c.agent.as_ref()).and_then(|g| Some((g.money.as_ref()?, g.destructive?, g.decides?)));
     match declared {
         None => BTreeSet::from([Class::Unclassified]),
-        Some((money, destructive, decides)) => [(money.mark().is_some(), Class::Money), (destructive, Class::Destructive), (decides, Class::Decides)]
-            .into_iter()
-            .filter_map(|(on, c)| on.then_some(c))
-            .collect(),
+        // `money: true` (N12): money moved through a call, the amount unknown here; `external`: something leaves later.
+        Some((money, destructive, decides)) => [
+            (money.mark().is_some() || matches!(money, MoneyDecl::Flag(true)), Class::Money),
+            (destructive, Class::Destructive),
+            (decides, Class::Decides),
+            (a.contract.as_ref().and_then(|c| c.agent.as_ref()).is_some_and(|g| g.external), Class::External),
+        ]
+        .into_iter()
+        .filter_map(|(on, c)| on.then_some(c))
+        .collect(),
     }
 }
 
 /// A record operation's classes on `e` (§2.3's rows), its transitions' effects' and its events' consumers'.
 fn record_classes(schema: &Schema, e: &EffEntity, op: &Operation, input: &Value, consumers: &dyn Consumers, depth: u8) -> BTreeSet<Class> {
+    let Some((mut out, transitions, events)) = own_classes(e, op, input) else { return BTreeSet::new() };
+    for t in &transitions {
+        if !t.effects.is_empty() {
+            out.extend(effects_classes(schema, e, &t.effects, consumers, depth + 1));
+        }
+    }
+    for ev in events {
+        out.extend(consumers.of(schema, e.name(), ev, depth + 1));
+    }
+    out
+}
+
+/// What a record operation on `e` is by its entity alone (its block, its workflow's transitions), with the transitions it
+/// takes and the events it raises; none for an operation that is no record operation.
+#[allow(clippy::type_complexity)]
+fn own_classes<'a>(e: &'a EffEntity, op: &Operation, input: &Value) -> Option<(BTreeSet<Class>, Vec<&'a crate::types::WorkflowTransition>, Vec<&'static str>)> {
     let mut out = BTreeSet::new();
     let submit = input.get("submit") == Some(&Value::Bool(true));
     let (name, events): (String, Vec<&str>) = match op {
@@ -491,7 +537,7 @@ fn record_classes(schema: &Schema, e: &EffEntity, op: &Operation, input: &Value,
         Operation::Submit => ("submit".into(), vec!["submitted"]),
         Operation::Cancel => ("cancel".into(), vec!["cancelled"]),
         Operation::Transition(t) => (format!("transition.{t}"), vec!["transitioned"]),
-        _ => return out,
+        _ => return None,
     };
     let wf = e.workflow.as_ref().map(|w| &w.def);
     let transitions: Vec<&crate::types::WorkflowTransition> = match op {
@@ -537,15 +583,28 @@ fn record_classes(schema: &Schema, e: &EffEntity, op: &Operation, input: &Value,
             }
         }
     }
-    for t in &transitions {
-        if !t.effects.is_empty() {
-            out.extend(effects_classes(schema, e, &t.effects, consumers, depth + 1));
-        }
-    }
-    for ev in events {
-        out.extend(consumers.of(schema, e.name(), ev, depth + 1));
+    Some((out, transitions, events))
+}
+
+/// The classes of a kernel writer's write of a row of `e` as operation `op` setting `values` (`submit`: inserted
+/// submitted), §2.7.4 `guard_row`: a change, of its entity's block and workflow alone (the call's gate has asked its
+/// effects and consumers before it ran); unclassified without a complete block.
+pub fn row_classes(e: &EffEntity, op: &Operation, values: &serde_json::Map<String, Value>, submit: bool) -> BTreeSet<Class> {
+    let mut out = BTreeSet::from([Class::Transactional]);
+    if let Some((own, _, _)) = own_classes(e, op, &serde_json::json!({"values": values, "submit": submit})) {
+        out.extend(own);
     }
     out
+}
+
+/// The classes of a write that moves `e`'s workflow state to `to` naming no transition (§2.7.4): those of every transition
+/// into it, or a decision when none leads there.
+pub fn state_classes(e: &EffEntity, to: &str) -> BTreeSet<Class> {
+    let into: Vec<&str> = e.workflow.iter().flat_map(|w| w.def.transitions.iter()).filter(|t| t.to == to).map(|t| t.action.as_str()).collect();
+    if into.is_empty() {
+        return BTreeSet::from([Class::Transactional, Class::Decides]);
+    }
+    into.into_iter().flat_map(|a| row_classes(e, &Operation::Transition(a.to_string()), &serde_json::Map::new(), false)).collect()
 }
 
 /// The classes of `effects` (a configured action's, a transition's, an automation's actions) run on a record of `e`
@@ -842,6 +901,46 @@ plain_tables: [agt_note]
         let unlisted = ENTITIES.replacen("external: [transition.Queue]", "external: [transition.Start]", 1);
         let s2 = crate::effective::build(&loaded(MANIFEST, &unlisted).unwrap(), &["agt".into()], &[], 1).unwrap();
         assert_eq!(of(&s2, "Ticket", json!({"op": "transition", "name": "Queue"}), json!({})), set(&[T, E]), "its target waits, listed or not");
+    }
+
+    #[test]
+    fn a_one_step_sender_declares_no_sending_state() {
+        let with = |sends: &str| {
+            loaded(MANIFEST, &ENTITIES.replacen("{field: status, waiting: [Queued], sending: [Sending], done: [Sent, Failed], ended: [Withheld]}", sends, 1))
+        };
+        with("{field: status, waiting: [Queued], sending: [], done: [Sent], ended: [Withheld]}").expect("a sender that claims and finishes in one step");
+        assert!(with("{field: status, waiting: [], sending: [], done: [Sent], ended: [Withheld]}").unwrap_err().contains("sends.waiting names at least one"));
+        assert!(with("{field: status, waiting: [Queued], sending: [], done: [], ended: [Withheld]}").unwrap_err().contains("sends.done names at least one"));
+    }
+
+    /// The `note` action's contract with `agent` as given.
+    fn note_with(agent: &str) -> Result<Catalog, String> {
+        loaded(
+            MANIFEST,
+            &ENTITIES.replacen(
+                "contract: {effect: transactional_action, completion: Noted}",
+                &format!("contract: {{effect: transactional_action, completion: Noted, agent: {agent}}}"),
+                1,
+            ),
+        )
+    }
+
+    fn note_classes(agent: &str) -> BTreeSet<Class> {
+        let s = crate::effective::build(&note_with(agent).unwrap(), &["agt".into()], &[], 1).unwrap();
+        of(&s, "Invoice", json!({"op": "action", "name": "note"}), json!({}))
+    }
+
+    #[test]
+    fn an_action_may_say_something_leaves_later() {
+        assert!(note_classes("{money: false, destructive: false, decides: false, external: true}").contains(&E), "an_action_may_say_something_leaves_later");
+        assert!(!note_classes("{money: false, destructive: false, decides: false}").contains(&E), "not unless it says so");
+    }
+
+    #[test]
+    fn an_action_may_say_it_moves_money_through_a_call() {
+        assert!(note_classes("{money: true, destructive: false, decides: false}").contains(&M), "an_action_may_say_it_moves_money_through_a_call");
+        let block = loaded(MANIFEST, &ENTITIES.replacen("money: {amount: total}", "money: true", 1));
+        assert!(block.unwrap_err().contains("money is false or"), "an entity block still refuses money: true");
     }
 
     #[test]

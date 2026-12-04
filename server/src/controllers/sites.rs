@@ -115,7 +115,11 @@ pub async fn named_file(
     let id: uuid::Uuid = id.parse().map_err(|_| Error::internal("a site named a file that is no file id"))?;
     let mut tx = kernel.db.tenant_tx(tenant).await?;
     let row: Option<(String, Option<String>)> =
-        sqlx::query_as("select storage_key, entity from file_object where tenant_id = $1 and id = $2").bind(tenant).bind(id).fetch_optional(&mut *tx).await?;
+        sqlx::query_as("select storage_key, entity from file_object where tenant_id = $1 and id = $2 and scan_status <> 'infected'")
+            .bind(tenant)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
     tx.commit().await?;
     let key = row.filter(|(_, entity)| kernel.site_may_send(package, entity.as_deref())).map(|r| r.0).ok_or_else(|| Error::NotFound("file".into()))?;
     Ok(Some(objects.stream(&key, range).await?))

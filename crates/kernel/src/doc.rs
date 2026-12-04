@@ -6,7 +6,7 @@
 //! transaction and is retried on serialization conflicts; `*_tx` variants compose inside hooks.
 
 use crate::audit;
-use crate::ctx::{Action, Ctx, row_scope};
+use crate::ctx::{Action, Ctx, RowScope, edit_scope, export_scope, row_scope, view_scope};
 use crate::db::{Tx, with_retry};
 use crate::error::{Error, FieldError, Result};
 use crate::hooks::HookCtx;
@@ -101,6 +101,34 @@ impl Kernel {
         self.mask_record(ctx, tx, &ent, doc).await
     }
 
+    /// Record `id` of `entity` as `ctx` sees it (S9 §2.4): reached by the Read rules, a rule's line `read`, or a share;
+    /// not found otherwise. Only the call sites §2.4 lists read through this; everything else keyed by a record keeps
+    /// [`Kernel::get_tx`] (rules alone). Masked as the rules reaching it say: the line and a share lift no field group.
+    pub async fn view_tx(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, titles: bool) -> Result<Doc> {
+        let ent = self.entity(ctx, entity)?;
+        guard_kind(&ent)?;
+        let scope = view_scope(ctx, &ent, true)?;
+        let id = if ent.def.mergeable { crate::merge::canonical(tx, ctx.tenant, entity, id).await?.unwrap_or(id) } else { id };
+        let doc = self.load_marked(tx, ctx, &ent, id, false).await?.ok_or_else(|| Error::NotFound(ent.def.label.clone()))?;
+        if !scope.admits(tx, ctx.tenant, &doc).await? {
+            return Err(Error::NotFound(ent.def.label.clone()));
+        }
+        crate::controls::record_read(tx, ctx, &ent.def.name, crate::controls::Read::One(id)).await?;
+        let mut doc = self.mask_record(ctx, tx, &ent, doc).await?;
+        if titles {
+            self.add_titles(ctx, tx, &ent, std::slice::from_mut(&mut doc)).await?;
+        }
+        Ok(doc)
+    }
+
+    /// [`Kernel::view_tx`] in a transaction of its own.
+    pub async fn view(&self, ctx: &Ctx, entity: &str, id: Uuid, titles: bool) -> Result<Doc> {
+        let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        let doc = self.view_tx(ctx, &mut tx, entity, id, titles).await?;
+        tx.commit().await?;
+        Ok(doc)
+    }
+
     /// [`Kernel::mask`] for one record the caller reached: a field a rule hides (BD-40) is left out unless another
     /// rule reaching this record shows it.
     pub async fn mask_record(&self, ctx: &Ctx, tx: &mut Tx, ent: &EffEntity, doc: Doc) -> Result<Doc> {
@@ -132,14 +160,15 @@ impl Kernel {
 
     /// [`Kernel::may_attach`] in the caller's transaction.
     pub async fn may_attach_tx(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid) -> Result<()> {
-        self.get_tx(ctx, tx, entity, id, false).await?;
+        self.view_tx(ctx, tx, entity, id, false).await?;
         let ent = self.entity(ctx, entity)?;
         // An outside person whose portal rule lets them add to a record's conversation attaches to one they read
         // (BD-22): what they upload is shared by nature.
         if ctx.outside && ctx.perms.shared(entity) == Some(true) {
             return Ok(());
         }
-        let scope = row_scope(ctx, &ent, Action::Write)?;
+        // The rules that write it, a rule's line `write`, or a write share (S9 §2.2).
+        let scope = edit_scope(ctx, &ent)?;
         let doc = self.load_marked(tx, ctx, &ent, id, false).await?.ok_or_else(|| Error::NotFound(ent.def.label.clone()))?;
         if !scope.admits(tx, ctx.tenant, &doc).await? {
             return Err(Error::Forbidden(format!("only someone who may change this {} attaches files to it", ent.def.label.to_lowercase())));
@@ -215,7 +244,38 @@ impl Kernel {
     pub async fn list_tx(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, q: &ListQuery, action: Action) -> Result<Page> {
         let ent = self.entity(ctx, entity)?;
         guard_kind(&ent)?;
-        let scope = row_scope(ctx, &ent, action)?;
+        // What leaves the workspace: the Export rules and their line `export` (S9 §2.4), never a share.
+        let scope = if action == Action::Export { export_scope(ctx, &ent)? } else { row_scope(ctx, &ent, action)? };
+        self.list_scoped(ctx, tx, &ent, q, action, scope).await
+    }
+
+    /// A page of what `ctx` sees of `entity` (S9 §2.4): the Read rules, their line `read` and the records shared with the
+    /// person. The list route and its counts and search, the `.list` capability and MCP's lists read through this.
+    pub async fn view_list_tx(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, q: &ListQuery) -> Result<Page> {
+        let ent = self.entity(ctx, entity)?;
+        guard_kind(&ent)?;
+        let scope = view_scope(ctx, &ent, true)?;
+        self.list_scoped(ctx, tx, &ent, q, Action::Read, scope).await
+    }
+
+    /// [`Kernel::view_list_tx`] in a transaction of its own, under the ordinary statement timeout.
+    pub async fn view_list(&self, ctx: &Ctx, entity: &str, q: &ListQuery) -> Result<Page> {
+        self.view_list_with_timeout(ctx, entity, q, self.db.config.statement_timeout_ms).await
+    }
+
+    /// [`Kernel::view_list`] under the caller's statement timeout (workspace search).
+    pub async fn view_list_with_timeout(&self, ctx: &Ctx, entity: &str, q: &ListQuery, timeout_ms: u64) -> Result<Page> {
+        let mut tx = self.db.tenant_tx_with_timeout(ctx.tenant, timeout_ms).await?;
+        let page = self.view_list_tx(ctx, &mut tx, entity, q).await?;
+        tx.commit().await?;
+        Ok(page)
+    }
+
+    async fn list_scoped(&self, ctx: &Ctx, tx: &mut Tx, ent: &Arc<EffEntity>, q: &ListQuery, action: Action, mut scope: RowScope) -> Result<Page> {
+        let entity = ent.def.name.as_str();
+        // The person's arms are looked up once, before any statement (S9 §2.4).
+        scope.resolve(tx).await?;
+        let ent = ent.clone();
         let limit = q.limit.unwrap_or(20).clamp(1, MAX_LIMIT) as i64;
         let offset = q.offset.unwrap_or(0);
         if offset > MAX_OFFSET {
@@ -230,6 +290,7 @@ impl Kernel {
             (sort_field, desc) = ("created_at".to_string(), true);
         }
         let keyset_ok = matches!(sort_field.as_str(), "created_at" | "updated_at");
+        let counted = child_counts_asked(ctx, &ent, &q.with_child_counts)?;
         if let Some(fields) = &q.fields {
             for f in fields {
                 if !SYSTEM_KEYS.contains(&f.as_str()) && ent.field(f).is_none() {
@@ -277,6 +338,31 @@ impl Kernel {
         if q.with_titles {
             self.add_titles(ctx, tx, &ent, &mut docs).await?;
         }
+        if !counted.is_empty() {
+            let ids: Vec<Uuid> = docs.iter().filter_map(|d| d.get("id")?.as_str()?.parse().ok()).collect();
+            let mut counts: HashMap<Uuid, Map<String, Value>> = HashMap::new();
+            for (field, child) in &counted {
+                let rows: Vec<(Uuid, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+                    "select c.parent_id, count(*) from {} c where c.tenant_id = $1 and c.parent_id = any($2){} group by c.parent_id",
+                    child.table,
+                    child.predicate("c")
+                )))
+                .bind(ctx.tenant)
+                .bind(&ids)
+                .fetch_all(&mut **tx)
+                .await?;
+                for id in &ids {
+                    let n = rows.iter().find(|r| r.0 == *id).map_or(0, |r| r.1);
+                    counts.entry(*id).or_default().insert(field.clone(), json!(n));
+                }
+            }
+            for d in docs.iter_mut() {
+                let id = d.get("id").and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok());
+                if let Some(c) = id.and_then(|id| counts.remove(&id)) {
+                    d.insert("_counts".into(), Value::Object(c));
+                }
+            }
+        }
         let read = crate::controls::Read::Many {
             how: if q.search.is_some() { "search" } else { "list" },
             filters: &q.filters,
@@ -290,7 +376,7 @@ impl Kernel {
         }
         if let Some(fields) = &q.fields {
             for d in docs.iter_mut() {
-                d.retain(|k, _| k == "id" || k == "_titles" || fields.iter().any(|f| f == k));
+                d.retain(|k, _| k == "id" || k == "_titles" || k == "_counts" || fields.iter().any(|f| f == k));
             }
         }
         Ok(Page { rows: docs, next_cursor, total })
@@ -304,8 +390,9 @@ impl Kernel {
             return Ok(());
         }
         let ent = self.entity(ctx, entity)?;
-        let scope = row_scope(ctx, &ent, Action::Export)?;
+        let mut scope = export_scope(ctx, &ent)?;
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+        scope.resolve(&mut tx).await?;
         let mut cq = QueryBuilder::new("select count(*)");
         query::push_from_where_for(&mut cq, ctx, &ent, &scope, &q.filters, q.search.as_deref())?;
         let rows = cq.build_query_scalar::<i64>().fetch_one(&mut *tx).await?;
@@ -320,9 +407,9 @@ impl Kernel {
     pub async fn get_for_export(&self, ctx: &Ctx, entity: &str, id: Uuid) -> Result<Doc> {
         ctx.require(entity, Action::Export)?;
         let ent = self.entity(ctx, entity)?;
-        let scope = row_scope(ctx, &ent, Action::Export)?;
+        let scope = export_scope(ctx, &ent)?;
         let mut tx = self.db.tenant_tx(ctx.tenant).await?;
-        let doc = self.get_tx(ctx, &mut tx, entity, id, false).await?;
+        let doc = self.view_tx(ctx, &mut tx, entity, id, false).await?;
         let reached = scope.admits(&mut tx, ctx.tenant, &doc).await?;
         tx.commit().await?;
         if reached { Ok(doc) } else { Err(Error::NotFound(ent.def.label.clone())) }
@@ -374,8 +461,11 @@ impl Kernel {
             // A restricted entity names itself only to those who may read that very record.
             let scope = match tent.def.reference {
                 Reference::Open => None,
-                Reference::Restricted => match row_scope(ctx, tent, Action::Read) {
-                    Ok(scope) => Some(scope),
+                Reference::Restricted => match view_scope(ctx, tent, true) {
+                    Ok(mut scope) => {
+                        scope.resolve(tx).await?;
+                        Some(scope)
+                    }
                     Err(_) => continue,
                 },
             };
@@ -489,7 +579,7 @@ impl Kernel {
         // A stored record previewed is one the caller reads: one outside their reach is not found, as when reading it.
         let existing = match uuid_of(input.get("id")) {
             Some(id) => match self.load_marked(&mut tx, ctx, &ent, id, false).await? {
-                Some(d) if row_scope(ctx, &ent, Action::Read)?.admits(&mut tx, ctx.tenant, &d).await? => Some(d),
+                Some(d) if view_scope(ctx, &ent, true)?.admits(&mut tx, ctx.tenant, &d).await? => Some(d),
                 Some(_) => return Err(Error::NotFound(ent.def.label.clone())),
                 None => None,
             },
@@ -562,6 +652,9 @@ impl Kernel {
         self.write_secrets(ctx, tx, &ent, id, &secrets).await?;
         let stored = self.load_marked(tx, ctx, &ent, id, false).await?.ok_or_else(|| Error::internal("insert vanished"))?;
         self.hook_after_save(ctx, tx, &ent, &stored, None).await?;
+        if ent.def.reporting_line.is_some() {
+            crate::reporting::follow(ctx, tx, &ent, None, Some(&stored)).await?;
+        }
         self.emit(ctx, tx, &ent, id, "created", "create", Some(1), None, Some(&stored)).await?;
         Ok(self.mask(ctx, &ent, stored))
     }
@@ -582,11 +675,39 @@ impl Kernel {
         let held = crate::settings::with(self, ctx, tx, ctx.schema.settings_read(&ent)).await?;
         let ctx: &Ctx = &held;
         guard_kind(&ent)?;
+        // The rules alone decide where a save by rules may take the record; the line's `write` and write shares reach it
+        // too, but such a save keeps its reach (S9 R3, R4).
         let scope = row_scope(ctx, &ent, Action::Write)?;
+        let mut reaching = edit_scope(ctx, &ent)?;
         let old = self.load_marked(tx, ctx, &ent, id, true).await?.ok_or_else(|| Error::NotFound(ent.def.label.clone()))?;
-        if !scope.admits(tx, ctx.tenant, &old).await? {
-            return Err(Error::NotFound(ent.def.label.clone()));
+        let reach = if reaching.matches(&old) {
+            Some(crate::ctx::Reach::Rule(0))
+        } else {
+            reaching.resolve(tx).await?;
+            reaching.reached_by(tx, ctx.tenant, &old).await?
+        };
+        let Some(reach) = reach else { return Err(Error::NotFound(ent.def.label.clone())) };
+        // An automation reacting to a save made through the line or a share keeps that record's reach too (R4).
+        let automation = ctx.keep_reach == Some(id);
+        let widened = !reach.by_rule() || automation;
+        let moved_words = if automation {
+            "this record was last changed through a share or the reporting line: an automation does not move it".to_string()
+        } else {
+            "a record reached through a share or the reporting line keeps its owner and reach".to_string()
+        };
+        let reach_fields = if widened { crate::reach::fields(ctx, tx, &ent).await? } else { BTreeSet::new() };
+        if widened {
+            // R3: no field that decides who reaches the record, whatever value is sent, unless it is the value it holds.
+            let named: Vec<FieldError> = patch
+                .iter()
+                .filter(|(k, v)| reach_fields.contains(*k) && old.get(*k).is_none_or(|o| !same_value(o, v)))
+                .map(|(k, _)| FieldError::new(k, &moved_words))
+                .collect();
+            if !named.is_empty() {
+                return Err(Error::Validation(named));
+            }
         }
+        let key0 = crate::reach::key(&reach_fields, &old);
         check_version(&old, expected_version)?;
         // A field, or a line's, this record does not show the writer (no rule reaching it grants its group, S9 R13) is
         // not written here, whatever their other rules grant elsewhere.
@@ -630,7 +751,21 @@ impl Kernel {
         self.validate(ctx, tx, &ent, &doc, Some(&old), RuleOn::Save).await?;
         self.hook_validate(ctx, tx, &ent, &doc, Some(&old)).await?;
         crate::targets::keep(self, ctx, tx, &ent, id, &mut doc).await?;
-        if !scope.admits(tx, ctx.tenant, &doc).await? {
+        let moved = || Error::Forbidden(format!("this change would change who reaches the {}", ent.def.label.to_lowercase()));
+        let key1 = crate::reach::key(&reach_fields, &doc);
+        if widened {
+            // R4, in memory: the record about to be written keeps its reach key, or the key the app's own rules give the
+            // unchanged record on any save (CRM's `follow_team`), worked out only when the key moved.
+            if key1 != key0 {
+                let mut derived = old.clone();
+                self.fetch_links(ctx, tx, &ent, &mut derived, Some(&old)).await?;
+                self.hook_before_validate(ctx, tx, &ent, &mut derived).await?;
+                self.compute(ctx, &ent, &mut derived)?;
+                if key1 != crate::reach::key(&reach_fields, &derived) {
+                    return Err(if automation { Error::Forbidden(moved_words.clone()) } else { moved() });
+                }
+            }
+        } else if !scope.admits(tx, ctx.tenant, &doc).await? {
             return Err(Error::Forbidden("you cannot move this record outside your permitted scope".into()));
         }
         let version = version_of(&old) + 1;
@@ -641,10 +776,29 @@ impl Kernel {
         self.write_secrets(ctx, tx, &ent, id, &secrets).await?;
         let stored = self.load_marked(tx, ctx, &ent, id, false).await?.ok_or_else(|| Error::internal("update vanished"))?;
         self.hook_after_save(ctx, tx, &ent, &stored, Some(&old)).await?;
+        if widened {
+            // R4, after every hook, in this transaction: the stored row's key, read again.
+            let after = self.load_marked(tx, ctx, &ent, id, false).await?.ok_or_else(|| Error::internal("update vanished"))?;
+            if crate::reach::key(&reach_fields, &after) != key1 {
+                return Err(if automation { Error::Forbidden(moved_words) } else { moved() });
+            }
+        }
+        if ent.def.reporting_line.is_some() {
+            crate::reporting::follow(ctx, tx, &ent, Some(&old), Some(&stored)).await?;
+        }
         crate::retention::carry_contact_choices(tx, ctx, &ent, id, &old, &stored).await?;
         self.approval_record_changed(ctx, tx, &ent, id, &old, &stored).await?;
-        self.emit(ctx, tx, &ent, id, "updated", "update", Some(version), Some(&old), Some(&stored)).await?;
+        // A save through the line or a share says so: automations reacting to it keep the record's reach (R4).
+        let mark = (!reach.by_rule()).then_some(("widened", json!(true)));
+        self.emit_marked(ctx, tx, &ent, id, "updated", "update", Some(version), Some(&old), Some(&stored), mark).await?;
         Ok(self.mask(ctx, &ent, stored))
+    }
+
+    /// [`Kernel::update_tx`] holding R4 whoever runs it (S9 §2.4 "After commit"): a change to `id`'s reach fields, or one
+    /// that moves its reach key, is refused. Automations write the record of an event marked `widened` through this.
+    pub async fn update_keeping_reach(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, patch: Doc) -> Result<Doc> {
+        let keeping = Ctx { keep_reach: Some(id), ..ctx.clone() };
+        self.update_tx(&keeping, tx, entity, id, patch, None).await
     }
 
     pub async fn delete(&self, ctx: &Ctx, entity: &str, id: Uuid, expected_version: Option<i64>) -> Result<()> {
@@ -684,13 +838,31 @@ impl Kernel {
             crate::vault::kept::forget(tx, &crate::vault::kept::Place::field(ctx.tenant, &owner, &ent.def.name, id, &f.name)).await?;
         }
         // Collaboration on the record goes with it (followers are told by the deleted event first).
-        for table in ["record_comment", "record_assignment", "record_tag", "record_secret", "record_target"] {
+        // Its shares go with it (S9-2).
+        for table in ["record_comment", "record_assignment", "record_tag", "record_secret", "record_target", "record_share"] {
             sqlx::query(AssertSqlSafe(format!("delete from {table} where tenant_id = $1 and entity = $2 and record_id = $3")))
                 .bind(ctx.tenant)
                 .bind(&ent.def.name)
                 .bind(id)
                 .execute(&mut **tx)
                 .await?;
+        }
+        // Its files go with it: the rows now, the bytes after the deletion lag once this commits. Files of a kind its app
+        // keeps for its own work (`<app>.<name>`), tied to the record, too. (A held record never reaches here.)
+        let kinds = self.hooks.package_owner(&ent.package).map(|app| format!("{app}."));
+        let keys: Vec<String> = sqlx::query_scalar(
+            "delete from file_object where tenant_id = $1 and record_id = $3 and (entity = $2 or ($4::text is not null and left(entity, length($4)) = $4)) \
+             returning storage_key",
+        )
+        .bind(ctx.tenant)
+        .bind(&ent.def.name)
+        .bind(id)
+        .bind(kinds)
+        .fetch_all(&mut **tx)
+        .await?;
+        crate::outbox::release_objects(tx, ctx.tenant, &keys).await?;
+        if ent.def.reporting_line.is_some() {
+            crate::reporting::follow(ctx, tx, &ent, Some(&old), None).await?;
         }
         self.emit(ctx, tx, &ent, id, "deleted", "delete", None, Some(&old), None).await
     }
@@ -956,6 +1128,21 @@ impl Kernel {
             }
             let input = copy_for_new(&ent, &ctx.schema, &src);
             let doc = self.insert_inner(ctx, &mut tx, entity, input, Some(id)).await?;
+            // The original's live shares follow the amended record (S9-2): the amender reached it by a rule.
+            if ent.def.shareable {
+                sqlx::query(
+                    "insert into record_share (tenant_id, id, entity, record_id, user_id, team_entity, team_id, access, expires_at, created_by, created_at) \
+                     select tenant_id, gen_random_uuid(), entity, $4, user_id, team_entity, team_id, access, expires_at, created_by, created_at \
+                     from record_share where tenant_id = $1 and entity = $2 and record_id = $3 and (expires_at is null or expires_at > now()) \
+                     on conflict do nothing",
+                )
+                .bind(ctx.tenant)
+                .bind(entity)
+                .bind(id)
+                .bind(uuid_of(doc.get("id")))
+                .execute(&mut *tx)
+                .await?;
+            }
             tx.commit().await?;
             Ok(doc)
         })
@@ -964,6 +1151,9 @@ impl Kernel {
 
     /// Runs a custom action declared in metadata: implemented by a hook, or set up by configuration (actions.rs).
     pub async fn run_action(&self, ctx: &Ctx, entity: &str, id: Uuid, action: &str, params: Value) -> Result<Value> {
+        if let Some(answer) = self.outside_from_screen(ctx, entity, Some(id), action, &params).await? {
+            return Ok(answer);
+        }
         let read_only = self.entity(ctx, entity).is_ok_and(|e| e.def.actions.iter().any(|a| a.name == action && a.read_only));
         with_retry(|| async {
             let mut tx = self.db.tenant_tx(ctx.tenant).await?;
@@ -1166,6 +1356,11 @@ impl Kernel {
     /// its targets kept, a new version, the history entry `audit_action` and the `transitioned` event. Masked for `ctx`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn write_state(&self, ctx: &Ctx, tx: &mut Tx, ent: &EffEntity, id: Uuid, doc: &Doc, to: &str, audit_action: &str) -> Result<Doc> {
+        // The transition it is, or (an approval's rejection) every transition into the state (A2-A3 §2.7.4).
+        match audit_action.strip_prefix("workflow:") {
+            Some(action) => crate::agent::guard_write(ent, ferrum_logic::capability::Operation::Transition(action.to_string()), &Doc::new(), false)?,
+            None => crate::agent::guard_update(ent, &Doc::from_iter([("workflow_state".to_string(), json!(to))]))?,
+        }
         let version = version_of(doc);
         // The record's targets see it in its new state; what they keep is written with it.
         let mut next = doc.clone();
@@ -1174,7 +1369,7 @@ impl Kernel {
         let kept: Doc =
             ent.def.targets.iter().flat_map(|t| [&t.due_field, &t.state_field]).map(|f| (f.clone(), next.get(f).cloned().unwrap_or_default())).collect();
         sqlx::query(AssertSqlSafe(format!(
-            "update {} a set workflow_state = $3, version = version + 1, updated_at = now(), updated_by = $4 where a.tenant_id = $1 and a.id = $2{}",
+            "/* ferrum:write */ update {} a set workflow_state = $3, version = version + 1, updated_at = now(), updated_by = $4 where a.tenant_id = $1 and a.id = $2{}",
             crate::ddl::q(&ent.table),
             store::entity_predicate(ent, "a")
         )))
@@ -1241,7 +1436,7 @@ impl Kernel {
             return Ok(false);
         }
         sqlx::query(AssertSqlSafe(format!(
-            "update {} a set version = version + 1, updated_at = now(), updated_by = null where a.tenant_id = $1 and a.id = $2{}",
+            "/* ferrum:write */ update {} a set version = version + 1, updated_at = now(), updated_by = null where a.tenant_id = $1 and a.id = $2{}",
             crate::ddl::q(&ent.table),
             store::entity_predicate(&ent, "a")
         )))
@@ -1264,13 +1459,47 @@ impl Kernel {
             let f = ent.field(&k).ok_or_else(|| Error::Internal(format!("set_values: unknown field {k}")))?;
             normalized.insert(k.clone(), normalize(f, &v).map_err(|m| Error::Internal(format!("set_values {k}: {m}")))?);
         }
+        // An engine's write on a `history` entity is on its trail too (S9 R20).
+        let old = if ent.def.history { self.load_marked(tx, ctx, &ent, id, false).await? } else { None };
         store::set_values(tx, &ent, ctx.tenant, id, &normalized).await?;
+        if let Some(old) = old
+            && let Some(new) = self.load_marked(tx, ctx, &ent, id, false).await?
+        {
+            self.record_derived(ctx, tx, &ent, id, &old, &new).await?;
+        }
         self.follow_targets(ctx, tx, &ent, id).await
     }
 
+    /// Engine-level write of `values` that IS a new version (a provider's change, N4): no validation, hooks or event, as
+    /// [`Kernel::set_values_tx`]; the row locked, the version raised by one. The new version; the old one when nothing
+    /// differs. Only its own app (or the system) makes one.
+    pub async fn set_values_versioned_tx(&self, ctx: &Ctx, tx: &mut Tx, entity: &str, id: Uuid, values: Doc) -> Result<i64> {
+        let ent = self.entity(ctx, entity)?;
+        if !ctx.is_system && (ctx.app.is_none() || ctx.app.as_deref() != self.hooks.package_owner(&ent.package)) {
+            return Err(Error::Forbidden(format!("{entity}: a versioned engine write is its own app's")));
+        }
+        let mut normalized = Doc::new();
+        for (k, v) in values {
+            let f = ent.field(&k).ok_or_else(|| Error::Internal(format!("set_values: unknown field {k}")))?;
+            normalized.insert(k.clone(), normalize(f, &v).map_err(|m| Error::Internal(format!("set_values {k}: {m}")))?);
+        }
+        let (version, stored) = store::lock_version(tx, &ctx.schema, &ent, ctx.tenant, id).await?.ok_or_else(|| Error::NotFound(format!("{entity} {id}")))?;
+        let kept: Doc = normalized.into_iter().filter(|(k, v)| stored.get(k) != Some(v)).collect();
+        if kept.is_empty() {
+            return Ok(version);
+        }
+        store::set_values(tx, &ent, ctx.tenant, id, &kept).await?;
+        let version = store::bump_version(tx, &ent, ctx.tenant, id).await?;
+        // A `history` entity's trail gets the write as its own version (S9-3): readable as of before and after.
+        self.record_derived_kept(ctx, tx, &ent, id, &stored, &kept, Some(version)).await?;
+        self.follow_targets(ctx, tx, &ent, id).await?;
+        Ok(version)
+    }
+
     /// A record's service targets after an engine's write that is not a save (BD-45): worked out on the record as it
-    /// now stands, their due and state fields written as the write was, with no new version and no event. Every write
-    /// path keeps targets: a save in the pipeline, a breach, and these.
+    /// now stands, their due and state fields written as the write was, with no new version and no `updated` event (a
+    /// `history` entity's trail gets its `derived` event, S9 R20). Every write path keeps targets: a save in the
+    /// pipeline, a breach, and these.
     async fn follow_targets(&self, ctx: &Ctx, tx: &mut Tx, ent: &EffEntity, id: Uuid) -> Result<()> {
         if ent.def.targets.is_empty() {
             return Ok(());
@@ -1291,12 +1520,15 @@ impl Kernel {
         if kept.is_empty() {
             return Ok(());
         }
-        store::set_values(tx, ent, ctx.tenant, id, &kept).await
+        store::set_values(tx, ent, ctx.tenant, id, &kept).await?;
+        self.record_derived_kept(ctx, tx, ent, id, &old, &kept, None).await
     }
 
     /// Derived-field update on one child row (e.g. delivered/billed quantities on order lines).
     pub async fn set_child_values_tx(&self, ctx: &Ctx, tx: &mut Tx, parent: &str, table_field: &str, row_id: Uuid, values: Doc) -> Result<()> {
         let ent = self.entity(ctx, parent)?;
+        // A child row's change is its parent's update (A2-A3 §2.7.4).
+        crate::agent::guard_update(&ent, &Doc::from_iter([(table_field.to_string(), json!([]))]))?;
         let info = ent.children.get(table_field).ok_or_else(|| Error::Internal(format!("{parent} has no table {table_field}")))?;
         let cent = self.entity(ctx, &info.entity)?;
         let mut normalized = Doc::new();
@@ -1304,7 +1536,7 @@ impl Kernel {
             let f = cent.field(&k).ok_or_else(|| Error::Internal(format!("set_child_values: unknown field {k}")))?;
             normalized.insert(k.clone(), normalize(f, &v).map_err(|m| Error::Internal(format!("set_child_values {k}: {m}")))?);
         }
-        store::set_values_in(tx, &info.table, &cent, ctx.tenant, row_id, &normalized).await?;
+        store::write_values_in(tx, &info.table, &cent, ctx.tenant, row_id, &normalized).await?;
         if !ent.def.targets.is_empty() {
             let parent_id: Option<Uuid> =
                 sqlx::query_scalar(AssertSqlSafe(format!("select parent_id from {} where tenant_id = $1 and id = $2", crate::ddl::q(&info.table))))
@@ -1324,6 +1556,8 @@ impl Kernel {
     /// without the parent's hooks or a new version.
     pub async fn set_child_rows_tx(&self, ctx: &Ctx, tx: &mut Tx, parent: &str, table_field: &str, parent_id: Uuid, rows: Vec<Doc>) -> Result<()> {
         let ent = self.entity(ctx, parent)?;
+        // A child row's change is its parent's update (A2-A3 §2.7.4).
+        crate::agent::guard_update(&ent, &Doc::from_iter([(table_field.to_string(), json!([]))]))?;
         let info = ent.children.get(table_field).ok_or_else(|| Error::Internal(format!("{parent} has no table {table_field}")))?;
         let cent = self.entity(ctx, &info.entity)?;
         let mut out = Vec::with_capacity(rows.len());
@@ -1342,12 +1576,12 @@ impl Kernel {
             row.insert("idx".into(), json!(i));
             out.push(Value::Object(row));
         }
-        store::set_child_rows(tx, &info.table, &cent, ctx.tenant, parent_id, out).await?;
+        store::write_child_rows(tx, &info.table, &cent, ctx.tenant, parent_id, out).await?;
         self.follow_targets(ctx, tx, &ent, parent_id).await
     }
 
     /// Loads a stored record and marks which of its secret fields are set.
-    async fn load_marked(&self, tx: &mut Tx, ctx: &Ctx, ent: &EffEntity, id: Uuid, lock: bool) -> Result<Option<Doc>> {
+    pub(crate) async fn load_marked(&self, tx: &mut Tx, ctx: &Ctx, ent: &EffEntity, id: Uuid, lock: bool) -> Result<Option<Doc>> {
         // To change or delete one, as opposed to reading it: it is gone, and says where.
         if lock && ent.def.mergeable && crate::merge::canonical(tx, ctx.tenant, &ent.def.name, id).await?.is_some() {
             return Err(Error::Conflict(format!("this {} was merged into another", ent.def.label.to_lowercase())));
@@ -1826,6 +2060,25 @@ impl Kernel {
         old: Option<&Doc>,
         new: Option<&Doc>,
     ) -> Result<()> {
+        self.emit_marked(ctx, tx, ent, id, event, audit_action, version, old, new, None).await
+    }
+
+    /// [`Kernel::emit`] with `mark` (a key and its value) on the event's payload: `widened` for a save made through the
+    /// reporting line or a share (S9 R4).
+    #[allow(clippy::too_many_arguments)]
+    async fn emit_marked(
+        &self,
+        ctx: &Ctx,
+        tx: &mut Tx,
+        ent: &EffEntity,
+        id: Uuid,
+        event: &str,
+        audit_action: &str,
+        version: Option<i64>,
+        old: Option<&Doc>,
+        new: Option<&Doc>,
+        mark: Option<(&str, Value)>,
+    ) -> Result<()> {
         audit::record(tx, ctx, &ent.def.name, id, audit_action, version.map(|v| v as i32), audit::diff(old, new)).await?;
         let mut payload = json!({
             "entity": ent.def.name,
@@ -1837,6 +2090,9 @@ impl Kernel {
         });
         if let Some(o) = &ctx.origin {
             payload["origin"] = json!(o);
+        }
+        if let Some((k, v)) = mark {
+            payload[k] = v;
         }
         // A transition says which, from and to (BD-19): what an automation on `transitioned` reads as `transition`.
         if let (Some(a), Some(o), Some(n)) = (audit_action.strip_prefix("workflow:"), old, new) {
@@ -1952,7 +2208,7 @@ fn refusal<'a>(f: &'a FieldDef, sent: &Value, stored: Option<&Value>) -> Option<
 }
 
 /// Whether `field` of `ent` is a counter a published list keeps (BD-42): what is sent for it is ignored, as for a total.
-fn counted(ctx: &Ctx, ent: &EffEntity, field: &str) -> bool {
+pub(crate) fn counted(ctx: &Ctx, ent: &EffEntity, field: &str) -> bool {
     ctx.schema.published_lists.iter().any(|l| l.entity == ent.def.name && l.list.counters().any(|c| c == field))
 }
 
@@ -2161,7 +2417,8 @@ impl Linked {
             // A restricted entity's record the caller does not read is held as found but empty: the link stands, and
             // nothing of it is fetched or named (a link filter's refusal included).
             if target.def.reference == Reference::Restricted {
-                let scope = row_scope(ctx, target, Action::Read).ok();
+                // What the person sees of a restricted target (S9 §2.4): the rules, the line's `read`, shares.
+                let scope = view_scope(ctx, target, true).ok();
                 for (id, d) in found.iter_mut() {
                     let reached = match &scope {
                         Some(s) => s.admits(tx, ctx.tenant, d).await?,
@@ -2305,6 +2562,33 @@ fn check_state_needs(ent: &EffEntity, doc: &Doc, to: Option<(&ferrum_meta::Workf
         })
         .collect();
     if errors.is_empty() { Ok(()) } else { Err(Error::Validation(errors)) }
+}
+
+/// The table fields a list counts rows of ([`ListQuery::with_child_counts`]), each with its table: at most
+/// [`query::MAX_CHILD_COUNTS`], each a table field of `ent` the caller reads whole: not hidden by a field group or a rule,
+/// and no rule hiding anything of its lines (a count of rows the caller may not see whole tells of them).
+fn child_counts_asked(ctx: &Ctx, ent: &EffEntity, names: &[String]) -> Result<Vec<(String, ferrum_meta::ChildInfo)>> {
+    if names.len() > query::MAX_CHILD_COUNTS {
+        return Err(Error::field("child_counts", format!("at most {} table fields are counted in one list", query::MAX_CHILD_COUNTS)));
+    }
+    let mut out: Vec<(String, ferrum_meta::ChildInfo)> = Vec::new();
+    for name in names {
+        let Some(child) = ent.field(name).filter(|f| f.ftype == FieldType::Table).and_then(|_| ent.children.get(name)) else {
+            return Err(Error::field(name, "not a table field of this record"));
+        };
+        let hidden_by_rule = ctx.perms.hidden(&ent.def.name).is_some_and(|h| h.contains(name))
+            || ctx.perms.entities.get(&ent.def.name).is_some_and(|e| !ctx.perms.admin && e.read_rules.iter().any(|r| r.hide.contains(name)));
+        let lines_hidden = !ctx.perms.admin
+            && (ctx.perms.write_hidden(&child.entity).is_some()
+                || ctx.perms.entities.get(&ent.def.name).is_some_and(|e| e.read_rules.iter().any(|r| r.line_hide.contains_key(&child.entity))));
+        if !query::readable(ctx, ent, name) || hidden_by_rule || lines_hidden {
+            return Err(Error::field(name, "you cannot read this field"));
+        }
+        if !out.iter().any(|(n, _)| n == name) {
+            out.push((name.clone(), child.clone()));
+        }
+    }
+    Ok(out)
 }
 
 /// A copy of a document suitable for creating a new record (amend/duplicate).

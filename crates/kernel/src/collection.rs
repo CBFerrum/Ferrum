@@ -23,6 +23,9 @@ impl Kernel {
             let done = self.invoke(ctx, Invocation::new(id, json!({"params": params})).key(key)).await?;
             return Ok((done.result, done.repeated));
         }
+        if let Some(answer) = self.outside_from_screen(ctx, entity, None, action, &params).await? {
+            return Ok((answer, false));
+        }
         let read_only = def.read_only;
         let out = with_retry(|| async {
             let mut tx = self.db.tenant_tx(ctx.tenant).await?;
@@ -48,6 +51,18 @@ impl Kernel {
         let secrets = def.secret_values(params);
         let run = async {
             crate::ctx::action_gate(ctx, &ent, def)?;
+            // No record to narrow to (N5a): with no rule naming the action, one asking `write` (or another verb on
+            // records that exist) needs the entity-wide right, never an own-records, conditional, path or shared grant
+            // of it. `create` keeps any create grant: what it makes is the caller's own, as an insert's is.
+            let perm = crate::ctx::Action::parse(&def.permission).unwrap_or(crate::ctx::Action::Write);
+            if !matches!(perm, crate::ctx::Action::Read | crate::ctx::Action::Create)
+                && !ctx.is_admin
+                && !ctx.is_system
+                && ctx.perms.action_grants(&ent.def.name, action).is_none()
+                && ctx.perms.access(&ent.def.name, perm) != crate::ctx::Access::All
+            {
+                return Err(Error::Forbidden(format!("'{}' needs {} on every {}", def.label, def.permission, ent.def.name)));
+            }
             let params = crate::doc::given_params(action, &def.params, params)?;
             for h in &self.hooks.for_tenant(&ent.def.name, &ctx.schema.packages) {
                 let mut hc = HookCtx { kernel: self, ctx, tx: &mut *tx, entity: &ent };

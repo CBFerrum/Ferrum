@@ -435,7 +435,44 @@ async fn caller_with_app(
         Some(agent) => st.kernel.agent_ctx(&ctx, agent).await?,
         None => ctx,
     };
+    // A browser page's write is from the installed release of its app's interface (S13 P1): bearer calls never are.
+    if from_cookie && !matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS) {
+        ui_current(st, &ctx, headers).await?;
+    }
     Ok((ctx, t.device(), t.app, t.records))
+}
+
+/// `X-Ferrum-UI: {app}@{version}` as a page sends it: the app (`[a-z][a-z0-9_-]{0,63}`) and its version (at most 64
+/// characters); `None` for anything else, which is ignored.
+fn ui_header(headers: &HeaderMap) -> Option<(&str, &str)> {
+    let (app, version) = headers.get("x-ferrum-ui")?.to_str().ok()?.trim().split_once('@')?;
+    let app_ok = app.len() <= 64
+        && app.starts_with(|c: char| c.is_ascii_lowercase())
+        && app.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    let version_ok = (1..=64).contains(&version.len()) && !version.chars().any(|c| c.is_control() || c.is_whitespace());
+    (app_ok && version_ok).then_some((app, version))
+}
+
+/// Refuses a write from a page of an older release of an installed app's interface (409 `ui_outdated`, naming the app,
+/// the version the page has and the one it needs): the platform's own pages, an app not installed, an app whose pages
+/// come from a development server and a `dev` interface pass; reads are never asked.
+async fn ui_current(st: &crate::state::AppState, ctx: &Ctx, headers: &HeaderMap) -> Result<(), ApiError> {
+    let Some((app, have)) = ui_header(headers) else { return Ok(()) };
+    if app == crate::shell::SHELL_APP || have == "dev" {
+        return Ok(());
+    }
+    let Some(installed) = st.apps.shell_apps(ctx.tenant).await?.into_iter().find(|a| a.id == app) else { return Ok(()) };
+    // Only an OLDER page is refused: one newer than this replica's (a rolling deploy) or not a version number passes.
+    let older = matches!((semver::Version::parse(have), semver::Version::parse(&installed.version)), (Ok(h), Ok(n)) if h < n);
+    if st.shell.dev_ui(ctx.tenant, app).is_some() || !older {
+        return Ok(());
+    }
+    Err(ApiError(Error::Refused {
+        code: "ui_outdated",
+        status: 409,
+        message: format!("This page is from an older version of {app}. Reload it."),
+        pointer: Some(serde_json::json!({"app": app, "have": have, "need": installed.version}).to_string()),
+    }))
 }
 
 /// The caller and the browser session behind its credential (`None` for tokens of API clients
@@ -515,6 +552,8 @@ impl FromRequestParts<AppContext> for Auth {
             }
             ctx.perms = Arc::new(ctx.perms.limited_to(&grants, &BTreeSet::new(), &ctx.schema));
             ctx.is_admin = false;
+            // A records key is a program with a narrowed credential, never the person in person (S9 R12, R19).
+            ctx.in_person = false;
         }
         // Support access is seen by the customer, request by request (crates/kernel/src/support.rs).
         if ctx.email.ends_with(ferrum_kernel::support::SUPPORT_DOMAIN) {
@@ -570,6 +609,8 @@ async fn screen_ctx(st: &crate::state::AppState, mut ctx: Ctx, app: &HeaderValue
     };
     ctx.perms = Arc::new(ctx.perms.limited_to(&entities, &own_entities, &ctx.schema));
     ctx.is_admin = false;
+    // An app's screen acts within its declaration, not with the person's whole rights (S9 R12, R19).
+    ctx.in_person = false;
     Ok(ctx)
 }
 
@@ -848,6 +889,9 @@ mod tests {
             (M::POST, format!("/api/webhooks/{id}/deliveries/{id}/replay")),
             (M::POST, "/api/capabilities".into()),
             (M::GET, "/api/capabilities/x/invoke".into()),
+            // Files held back by the malware scanner are an administrator's at a screen (S7-P1).
+            (M::GET, "/api/admin/files/quarantined".into()),
+            (M::POST, format!("/api/admin/files/{id}/release")),
         ] {
             assert!(!agent_may_call(&m, &p), "{m} {p}");
         }

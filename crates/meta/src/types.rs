@@ -122,6 +122,11 @@ pub struct UseDef {
     pub capability: String,
     /// The versions of it the app was built for, a semver range (`^0.6`): another installed version is not called.
     pub version: String,
+    /// The app works without it: the package need not depend on the provider, and a call where the provider is not
+    /// installed answers `capability_unavailable` ("{capability} is not installed here"), which the caller reads as
+    /// "absent". Where it is installed, everything is as a plain use.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
 }
 
 /// A package's approval policy on submitting or cancelling its documents, or on one of its entities' actions
@@ -680,7 +685,7 @@ pub struct HandoverDef {
 }
 
 /// Field types erasure can blank (text, contact details, dates and JSON such as form answers); a
-/// child table loses its rows.
+/// child table loses its rows; a secret field's stored secret is deleted (the record shows none set).
 pub const ERASABLE_TYPES: &[FieldType] = &[
     FieldType::Data,
     FieldType::Text,
@@ -691,6 +696,12 @@ pub const ERASABLE_TYPES: &[FieldType] = &[
     FieldType::Date,
     FieldType::Json,
     FieldType::Table,
+    // Coordinates and other figures about a person (N7): erased to null, a required one to 0.
+    FieldType::Decimal,
+    FieldType::Currency,
+    FieldType::Percent,
+    FieldType::Int,
+    FieldType::Secret,
 ];
 
 /// A fully loaded package: manifest + entity files + SQL + print templates.
@@ -834,6 +845,19 @@ pub struct EntityDef {
     /// moves them is an administrator's (docs/guides/05; crates/kernel/src/reach.rs).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reach_links: Vec<String>,
+    /// One record may be shared with a person or a team (S9 §2.6, docs/guides/05 "Sharing one record").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shareable: bool,
+    /// Its records are teams: who they list, when they are off, and the entities they may be shared on (S9 §2.3.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<TeamDef>,
+    /// Its field history is complete from the moment this is turned on, and it is read "as of" a moment (S9 §2.7).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history: bool,
+    /// Its records name a person's email and a link to their manager's record of the same entity: the workspace's
+    /// reporting line follows them (S9 §2.5, docs/guides/05 "Reporting lines").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reporting_line: Option<ReportingLineDef>,
     /// Fields that, equal apart from case and spaces, suggest two records are one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub duplicate_fields: Vec<String>,
@@ -1006,7 +1030,13 @@ pub struct ActionDef {
     /// writing an audit entry, in a read-only transaction when run on its own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
-    /// Bound to no record (A11 2.3.1): input `{params}`, permission `read` (then `read_only`) or `create`.
+    /// A query that asks an outside service after its read (N3): the app's `action`/`collection` hook reads what it
+    /// needs and returns it; the kernel's `DocHook::answer_outside` asks
+    /// the service after the gate's read-only transaction ended, holding no database connection. Only with `read_only`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
+    /// Bound to no record (A11 2.3.1): input `{params}`, permission `read` (then `read_only`), `create`, or `write` (N5a:
+    /// given by name to people who cannot create records; anyone else needs entity-wide `write`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub collection: bool,
     /// What the action asks for before it runs (the UI shows a dialog; the API takes them as the
@@ -1207,6 +1237,20 @@ pub struct ActionParam {
 
 /// The types a `list`'s items and a row's fields may have: one value each, never a file, a list or a row.
 pub const ITEM_TYPES: &[&str] = &["data", "text", "select", "int", "decimal", "date", "check", "link"];
+/// Every type an action's or a transition's parameter may have: one value ([`ITEM_TYPES`] and the strings apps declare,
+/// `datetime`, `email`, `currency`, `json`), a `list`, a `row` or `files`. Anything else is refused when a package loads.
+pub const PARAM_TYPES: &[&str] =
+    &["data", "text", "select", "int", "decimal", "date", "check", "link", "datetime", "email", "currency", "json", "list", "row", "files"];
+
+/// Refused unless `p` has a type the platform knows: a parameter of an unknown type would be taken as text with none of
+/// what its author meant (2 Dec: `type: secret` left a private key unmasked; a parameter's secrecy is `secret: true`).
+pub fn param_type_problem(p: &ActionParam) -> Option<String> {
+    if PARAM_TYPES.contains(&p.ptype.as_str()) {
+        return None;
+    }
+    let hint = if p.ptype == "secret" { "; a secret parameter is data or text with secret: true" } else { "" };
+    Some(format!("parameter '{}': unknown type {}{hint} (one of {})", p.name, p.ptype, PARAM_TYPES.join(", ")))
+}
 /// The most items a `list` parameter takes.
 pub const MAX_LIST_ITEMS: u32 = 500;
 
@@ -1518,6 +1562,9 @@ pub struct RoleDef {
     /// whose rules reach only the person's own records. Only a portal role may be one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub portal_default: bool,
+    /// Held by every member without being given it: read and named actions only. Never with `portal` or `visitor`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub member_default: bool,
     /// Held by anyone on the customer door, an anonymous visitor included (A11 2.3.1): only what
     /// [`PermissionDef::visitor_problem`] lets through. Never with `portal`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1590,10 +1637,37 @@ pub struct PermissionDef {
     /// through rules hiding a field does not read it, and nobody holding such a rule writes it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hide: Vec<String>,
+    /// The verbs of this own-record rule (`read`, `write`, `export`) that also reach the records of everyone below its
+    /// holder in the reporting line (S9 R10, docs/guides/05). Not part of [`PermissionDef::condition_key`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub below: Vec<String>,
 }
 
 /// What a rule's `shared` may say.
 pub const SHARED_REACH: &[&str] = &["read", "add"];
+
+/// The verbs a rule's `below` may list (S9 R10).
+pub const BELOW_VERBS: &[&str] = &["read", "write", "export"];
+
+/// A team entity (S9 §2.3.2): paths from the team record to its members' emails, a check field that turns it off, and the
+/// entities it may be shared on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeamDef {
+    pub members: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off: Option<String>,
+    #[serde(rename = "for")]
+    pub entities: Vec<String>,
+}
+
+/// A declared reporting line (S9 §2.5): the field holding the person's email and the link to their manager's record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReportingLineDef {
+    pub person: String,
+    pub manager: String,
+}
 
 /// Whether records of `e` hold personal data: a package declares them its people's (`declared`), or
 /// they keep an email or a phone number. A portal role reads such records only as its holders' own.
@@ -1814,7 +1888,52 @@ impl PermissionDef {
         self.actions.iter().find(|a| !runs(a)).map(|a| format!("a visitor rule names only collection or read-only actions: {a} of {} is neither", self.entity))
     }
 
+    /// Why a role every member holds (`member_default`) may not carry this rule: such a role reads named entities and
+    /// runs named actions, nothing else (N1). Asked by the catalog, by an administrator's rule and by an upgrade.
+    pub fn member_default_problem(&self) -> Option<&'static str> {
+        let more = self.write
+            || self.create
+            || self.delete
+            || self.submit
+            || self.cancel
+            || self.export
+            || self.import
+            || !self.read_groups.is_empty()
+            || !self.write_groups.is_empty()
+            || !self.hide.is_empty()
+            || self.if_owner
+            || self.via.is_some()
+            || self.shared.is_some()
+            || !self.condition.is_empty()
+            || !self.below.is_empty();
+        if self.entity == "*" {
+            Some("a role every member holds names each entity it reaches, never every entity")
+        } else {
+            more.then_some("a role every member holds grants read and named actions only")
+        }
+    }
+
+    /// Why this rule's `below` cannot stand (S9 §2.3.2), if it cannot: only `read`, `write` and `export`, each a verb the
+    /// rule grants, on an own-record rule.
+    pub fn below_problem(&self) -> Option<String> {
+        if self.below.is_empty() {
+            return None;
+        }
+        let grants = |v: &str| match v {
+            "read" => self.read,
+            "write" => self.write,
+            "export" => self.export,
+            _ => false,
+        };
+        let owner = self.if_owner || self.via.is_some();
+        (!owner || self.below.iter().any(|v| !BELOW_VERBS.contains(&v.as_str()) || !grants(v)))
+            .then(|| "below lists read, write or export, among the rule's own verbs, on an own-record rule".to_string())
+    }
+
     pub fn portal_problem(&self, personal: bool) -> Option<String> {
+        if !self.below.is_empty() {
+            return Some("a portal role never reaches those below its holders".into());
+        }
         if self.entity == "*" {
             return Some("a portal role names each entity it reaches, never every entity".into());
         }

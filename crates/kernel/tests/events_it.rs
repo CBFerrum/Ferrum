@@ -486,4 +486,45 @@ async fn scenario() {
     tx.commit().await.unwrap();
     let error = error.expect("the failure is kept");
     assert!(!error.contains("T0K3N") && !error.contains("/services") && !error.contains("127.0.0.1"), "{error}");
+
+    // ── N11: an_event_offered_again_is_taken_by_the_next_dispatch ──
+    emit(&k, quiet, "again", 1).await;
+    drain(&k).await;
+    let again = last(&k, "again").await;
+    assert_eq!(tally.times(again), 1);
+    // The sent row offered again by resetting `processed_at` alone: a finished event keeps no lease in the future.
+    let mut tx = k.db.system_tx().await.unwrap();
+    sqlx::query("update outbox set processed_at = null where id = $1").bind(again).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(k.dispatch_outbox_once().await.unwrap() >= 1, "an_event_offered_again_is_taken_by_the_next_dispatch");
+    assert_eq!(tally.times(again), 2, "an_event_offered_again_is_taken_by_the_next_dispatch");
+    // The supported way, for apps' tests.
+    let ws = ferrum_testkit::Workspace {
+        k: k.clone(),
+        tenant: quiet,
+        slug: "quiet".into(),
+        admin: ferrum_kernel::Ctx::system(quiet, k.registry.schema(quiet).await.unwrap()),
+    };
+    ws.offer_again(again).await;
+    assert!(k.dispatch_outbox_once().await.unwrap() >= 1, "offer_again: taken by the next dispatch");
+    assert_eq!(tally.times(again), 3);
+
+    // ── N11: a_copy_of_a_sent_event_is_delivered_at_once ──
+    let mut tx = k.db.system_tx().await.unwrap();
+    let copy: i64 = sqlx::query_scalar(
+        "insert into outbox (tenant_id, topic, entity, record_id, payload) select tenant_id, topic, entity, record_id, payload from outbox where id = $1 returning id",
+    )
+    .bind(again)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    // Due at once: the next rounds take it, though other workspaces' events left from earlier may come first.
+    for _ in 0..10 {
+        if tally.times(copy) > 0 {
+            break;
+        }
+        k.dispatch_outbox_once().await.unwrap();
+    }
+    assert_eq!(tally.times(copy), 1, "a_copy_of_a_sent_event_is_delivered_at_once");
 }

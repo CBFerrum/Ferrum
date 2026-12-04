@@ -1791,9 +1791,16 @@ async fn enabled_other(tx: &mut Tx, tenant: Uuid, kind: &str, id: Uuid) -> Resul
         .await?)
 }
 
-/// Enabling a channel where `other` is enabled, without `replace`.
-fn refused_by(kind: &str, other: &str) -> Error {
-    Error::Conflict(format!("the {kind} channel \"{other}\" is enabled: turn it off first, or save this one with replace to turn it off"))
+/// Enabling a channel where `other` (id, name) is enabled, without `replace`: a 409 `conflict` whose `pointer` carries
+/// `{"id", "name"}` of the other, which the server answers as `other` (channel-conflict-field).
+fn refused_by(kind: &str, other: Option<(Uuid, String)>) -> Error {
+    let name = other.as_ref().map_or("another", |o| o.1.as_str());
+    Error::Refused {
+        code: "conflict",
+        status: 409,
+        message: format!("the {kind} channel \"{name}\" is enabled: turn it off first, or save this one with replace to turn it off"),
+        pointer: other.as_ref().map(|(id, name)| json!({"id": id, "name": name}).to_string()),
+    }
 }
 
 /// Where a channel's secrets are kept: the platform's, in the workspace.
@@ -1860,6 +1867,11 @@ struct Deliver;
 
 #[async_trait]
 impl JobHandler for Deliver {
+    /// For agents (A2-A3 2.2): It delivers messages out of the installation.
+    fn agent_classes(&self) -> &'static [ferrum_meta::agents::Class] {
+        &[ferrum_meta::agents::Class::External]
+    }
+
     fn kind(&self) -> &'static str {
         DELIVER_KIND
     }
@@ -2178,7 +2190,7 @@ impl Kernel {
             && let Some((other, other_name)) = enabled_other(&mut tx, ctx.tenant, &input.kind, id).await?
         {
             if !input.replace {
-                return Err(refused_by(&input.kind, &other_name));
+                return Err(refused_by(&input.kind, Some((other, other_name))));
             }
             sqlx::query("update message_channel set enabled = false where tenant_id = $1 and id = $2").bind(ctx.tenant).bind(other).execute(&mut *tx).await?;
             replaced = Some(json!({"id": other, "name": other_name}));
@@ -2204,7 +2216,7 @@ impl Kernel {
                 let mut tx = self.db.tenant_tx(ctx.tenant).await?;
                 let other = enabled_other(&mut tx, ctx.tenant, &input.kind, id).await?;
                 tx.commit().await?;
-                return Err(refused_by(&input.kind, other.map(|o| o.1).as_deref().unwrap_or("another")));
+                return Err(refused_by(&input.kind, other));
             }
             return Err(e.into());
         }
@@ -2815,7 +2827,37 @@ impl Kernel {
             .bind(right)
             .execute(&mut **tx)
             .await?;
+        // An e-mail address that answered its code proved itself (N9); a number never counts as one. A code to a person
+        // (`user`) may have gone in the app or by push, never reaching the address typed beside it: only a code to the
+        // address alone, which only e-mail reaches, proves it.
+        if right && to.phone.is_none() && to.user.is_none() {
+            self.prove_address(tx, ctx.tenant, &key, "message_code").await?;
+        }
         Ok(right)
+    }
+
+    /// Records that `email` proved itself in workspace `tenant` (N9): it answered a code sent to it. Only the kernel's
+    /// three code writers call it (a code sign-in, a code sign-up, a verified message code), in the transaction that
+    /// accepted the code.
+    pub(crate) async fn prove_address(&self, tx: &mut Tx, tenant: Uuid, email: &str, how: &str) -> Result<()> {
+        sqlx::query("insert into proven_address (tenant_id, address, how) values ($1, lower(trim($2)), $3) on conflict (tenant_id, address) do nothing")
+            .bind(tenant)
+            .bind(email)
+            .bind(how)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
+    /// Whether `email` proved itself in this workspace: it answered a code sent to it (code sign-in, code sign-up, a
+    /// verified message code). Lower-cased and trimmed here. Asked in the sender's transaction (N9): a sender of later
+    /// mail skips an address for which this is false.
+    pub async fn address_proven(&self, tx: &mut Tx, tenant: Uuid, email: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar("select exists (select 1 from proven_address where tenant_id = $1 and address = lower(trim($2)))")
+            .bind(tenant)
+            .bind(email)
+            .fetch_one(&mut **tx)
+            .await?)
     }
 }
 

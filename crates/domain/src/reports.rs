@@ -4,7 +4,7 @@
 //! such source, in ferrum-app-erp.
 
 use chrono::{Datelike, NaiveDate};
-use ferrum_kernel::{Action, Ctx, Error, Kernel, Result, Tx};
+use ferrum_kernel::{Ctx, Error, Kernel, Result, Tx};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -139,7 +139,9 @@ fn narrows(entry: &Value) -> Narrows {
 /// when the report narrows to the caller's records; any other scope never.
 fn may_run(ctx: &Ctx, entity: &str, narrows: Narrows) -> Result<()> {
     let Some(ent) = ctx.schema.entity(entity) else { return Err(Error::NotFound(format!("{entity} is not installed"))) };
-    let scope = ferrum_kernel::row_scope(ctx, ent, Action::Read)?;
+    // What the person sees (S9 §2.4): a grant whose line reaches those below counts as an own grant; shares count only
+    // where the report applies the scope itself.
+    let scope = ferrum_kernel::view_scope(ctx, ent, true)?;
     if narrows == Narrows::RowScope {
         return Ok(());
     }

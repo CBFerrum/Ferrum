@@ -21,6 +21,10 @@ static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder().connect_timeout(Duration::from_secs(5)).timeout(crate::db::IDLE_IN_TRANSACTION / 2).build().unwrap_or_default()
 });
 
+/// The renderer's office route (S7-P2): never inside a transaction, so it gets its minute.
+static OFFICE: LazyLock<reqwest::Client> =
+    LazyLock::new(|| reqwest::Client::builder().connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(60)).build().unwrap_or_default());
+
 /// A `multipart/form-data` body: the page as `index.html` (with `header.html` and `footer.html` when there are some),
 /// then form fields.
 fn form(boundary: &str, files: &[(&str, &str)], fields: &[(&str, &str)]) -> Vec<u8> {
@@ -128,23 +132,67 @@ impl Kernel {
             &[Some(("index.html", html)), header.map(|h| ("header.html", h)), footer.map(|f| ("footer.html", f))].into_iter().flatten().collect::<Vec<_>>(),
             &fields,
         );
-        convert(url, boundary, body).await
+        convert(&CLIENT, url, boundary, body).await
     }
+
+    /// An office file (a document, sheet or deck) as a PDF, through the renderer's LibreOffice route
+    /// (`{FERRUM_PDF_URL}/forms/libreoffice/convert`). `Invalid("{ext} files cannot be converted")` for a file whose
+    /// extension is not an office one ([`OFFICE_TYPES`]) or that the converter refuses; `Unavailable` without a
+    /// renderer (the caller leaves a draft and says why). Never inside a transaction: it may take up to a minute.
+    pub async fn convert_to_pdf(&self, file_name: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+        let live = self.live();
+        let base = live.pdf_url.as_deref().ok_or_else(|| Error::Unavailable("no document converter: FERRUM_PDF_URL is not set".into()))?;
+        let (url, boundary, body) = office_request(base, file_name, bytes)?;
+        convert(&OFFICE, url, boundary, body).await
+    }
+}
+
+/// The extensions the LibreOffice route is given (lower-cased): documents, sheets, decks, drawings and plain text, with
+/// their templates and macro-enabled forms, and CSV (Sheets converts it), as the route took them before the list.
+pub const OFFICE_TYPES: [&str; 31] = [
+    "doc", "docx", "docm", "dot", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "txt", "xls", "xlsx", "xlsm", "xlsb", "xlt", "xltx", "ods", "ots", "fods",
+    "csv", "ppt", "pptx", "pptm", "pps", "ppsx", "pot", "potx", "odp", "otp", "odg",
+];
+
+/// The renderer's office request for `file_name`: (url, boundary, body), the file one `files` part named by its base
+/// name, kept to letters, digits, `.`, `-` and `_` so nothing can end the part's header. Refused for an extension not
+/// in [`OFFICE_TYPES`].
+fn office_request(base: &str, file_name: &str, bytes: &[u8]) -> Result<(String, String, Vec<u8>)> {
+    let base_name = file_name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let (stem, ext) = base_name.rsplit_once('.').map(|(s, e)| (s, e.to_ascii_lowercase())).unwrap_or((base_name, String::new()));
+    if !OFFICE_TYPES.contains(&ext.as_str()) {
+        let shown: String = ext.chars().filter(char::is_ascii_alphanumeric).take(20).collect();
+        return Err(Error::invalid(format!("{shown} files cannot be converted")));
+    }
+    let stem: String = stem.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')).take(90).collect();
+    let name = format!("{}.{ext}", if stem.is_empty() { "file" } else { &stem });
+    let boundary = format!("ferrum-office-{}", Uuid::now_v7().simple());
+    let mut body = Vec::with_capacity(bytes.len() + 512);
+    body.extend_from_slice(
+        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+            .as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    Ok((format!("{}/forms/libreoffice/convert", base.trim_end_matches('/')), boundary, body))
 }
 
 /// Posts a page to the renderer and reads back the PDF. Boxed as a trait object on purpose: the HTTP client's request and
 /// response types nest some fifty deep, and every future that awaits this one must be proved `Send` through them. Since
 /// the `generate` effect (BD-21) put this call inside automations run under the capability gate, reached from MCP and
 /// Studio, that proof passed the compiler's recursion limit (E0275); behind the box it stops here, for every caller.
-fn convert(url: String, boundary: String, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<Vec<u8>>> {
+fn convert(client: &'static reqwest::Client, url: String, boundary: String, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<Vec<u8>>> {
     Box::pin(async move {
-        let mut res = CLIENT
+        let mut res = client
             .post(url)
             .header("content-type", format!("multipart/form-data; boundary={boundary}"))
             .body(body)
             .send()
             .await
             .map_err(|e| Error::Unavailable(format!("PDF renderer unreachable: {e}")))?;
+        if matches!(res.status().as_u16(), 400 | 415 | 422) {
+            return Err(Error::invalid(format!("this file cannot be made into a PDF (the converter answered {})", res.status())));
+        }
         if !res.status().is_success() {
             return Err(Error::Unavailable(format!("PDF renderer answered {}", res.status())));
         }
@@ -164,7 +212,36 @@ fn convert(url: String, boundary: String, body: Vec<u8>) -> futures::future::Box
 
 #[cfg(test)]
 mod tests {
-    use super::{PdfPage, form};
+    use super::{PdfPage, form, office_request};
+
+    #[test]
+    fn office_files_take_the_libreoffice_route() {
+        for name in ["Q3 report.docx", "budget.XLSX", "deck.odp", "notes.txt"] {
+            let (url, ..) = office_request("http://gotenberg:3000/", name, b"x").expect(name);
+            assert!(url.ends_with("/forms/libreoffice/convert") && url.starts_with("http://gotenberg:3000/forms"), "{url}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_office_extension_is_refused() {
+        for name in ["prices.csv", "slides.pps", "drawing.odg"] {
+            assert!(office_request("http://gotenberg:3000", name, b"x").is_ok(), "what the route took before: {name}");
+        }
+        for (name, ext) in [("setup.exe", "exe"), ("page.html", "html"), ("noextension", ""), ("evil.docx.exe", "exe")] {
+            let refused = office_request("http://gotenberg:3000", name, b"MZ").unwrap_err();
+            assert!(matches!(&refused, crate::Error::Invalid(m) if m == &format!("{ext} files cannot be converted")), "{name}: {refused:?}");
+        }
+    }
+
+    #[test]
+    fn the_file_part_carries_its_name_and_bytes() {
+        let (_, boundary, body) = office_request("http://g", "../../etc/My \"Plan\"\r\nX: y.docx", b"PK\x03\x04bytes").unwrap();
+        let body = String::from_utf8_lossy(&body).to_string();
+        assert!(body.starts_with(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"MyPlanXy.docx\"\r\n")), "{body}");
+        assert!(body.contains("\r\n\r\nPK\x03\x04bytes\r\n") && body.ends_with(&format!("--{boundary}--\r\n")), "{body}");
+        let (_, _, path) = office_request("http://g", "C:\\Users\\ann\\Budget 2026.xlsx", b"").unwrap();
+        assert!(String::from_utf8_lossy(&path).contains("filename=\"Budget2026.xlsx\""), "the base name only");
+    }
 
     /// T11: A5 landscape with a 20 mm header repeated: the sheet turned, the top margin grown by the header.
     #[test]

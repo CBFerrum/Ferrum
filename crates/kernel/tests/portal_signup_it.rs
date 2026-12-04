@@ -120,6 +120,15 @@ async fn scenario() {
     let ann = k.load_ctx(tenant, s.user, None, "it".into()).await.unwrap();
     assert_eq!((ann.roles.clone(), ann.outside), (vec!["Learners".to_string()], true), "a portal person holding the role");
     assert!(k.sign_in_with_code("school", "ann@learn.test", &code).await.is_err(), "a code works once");
+    // The code it answered proved the address (N9, the code sign-up's writer).
+    let mut tx = k.db.tenant_tx(tenant).await.unwrap();
+    let how: Option<String> = sqlx::query_scalar("select how from proven_address where tenant_id = $1 and address = 'ann@learn.test'")
+        .bind(tenant)
+        .fetch_optional(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(how.as_deref(), Some("code_sign_up"), "a_code_sign_up_proves_the_address");
     let mut tx = k.db.system_tx().await.unwrap();
     let event: Value =
         sqlx::query_scalar("select payload from outbox where tenant_id = $1 and topic = $2").bind(tenant).bind(SIGNED_UP).fetch_one(&mut *tx).await.unwrap();

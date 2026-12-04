@@ -47,6 +47,11 @@ pub(crate) fn random_secret(prefix: &str) -> String {
     format!("{prefix}{}", URL_SAFE_NO_PAD.encode(bytes))
 }
 
+/// The operator's first-party client (a native shell): `app:{name}`, one colon; an app page's client has two.
+pub fn first_party(client_id: &str) -> bool {
+    client_id.strip_prefix("app:").is_some_and(|name| !name.is_empty() && !name.contains(':'))
+}
+
 pub(crate) fn hash(secret: &str) -> String {
     hex::encode(Sha256::digest(secret.as_bytes()))
 }
@@ -269,6 +274,7 @@ impl Kernel {
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
+            self.end_native_sessions(&cid, tenant, user).await?;
             return Err(invalid());
         }
         // An agent revoked or expired since the consent: no token (a paused one gets its tokens, every use refused).
@@ -322,6 +328,7 @@ impl Kernel {
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
+            self.end_native_sessions(&cid, tenant, user).await?;
             return Err(invalid());
         }
         if expired {
@@ -365,8 +372,39 @@ impl Kernel {
     /// RFC 7009: revoking an unknown token is not an error.
     pub async fn oauth_revoke(&self, token: &str) -> Result<()> {
         let mut tx = self.db.system_tx().await?;
-        sqlx::query("update oauth_refresh set revoked_at = now() where token_hash = $1 and revoked_at is null").bind(hash(token)).execute(&mut *tx).await?;
+        let family: Option<(String, Uuid, Uuid)> =
+            sqlx::query_as("update oauth_refresh set revoked_at = now() where token_hash = $1 and revoked_at is null returning client_id, tenant_id, user_id")
+                .bind(hash(token))
+                .fetch_optional(&mut *tx)
+                .await?;
         tx.commit().await?;
+        if let Some((client, tenant, user)) = family {
+            self.end_native_sessions(&client, tenant, user).await?;
+        }
+        Ok(())
+    }
+
+    /// The first-party client's grant to a person gone (no token of it left standing: revoked, or a leak detected): the
+    /// native sessions it opened end with it (S13-P2 review M5).
+    async fn end_native_sessions(&self, client: &str, tenant: Uuid, user: Uuid) -> Result<()> {
+        if !first_party(client) {
+            return Ok(());
+        }
+        let mut tx = self.db.system_tx().await?;
+        let ended: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "select s.tenant_id, s.id from user_session s where s.tenant_id = $2 and s.user_id = $3 and s.native_token is not null \
+             and s.revoked_at is null and not exists (select 1 from oauth_refresh r where r.client_id = $1 and r.tenant_id = $2 \
+               and r.user_id = $3 and r.revoked_at is null and r.expires_at > now())",
+        )
+        .bind(client)
+        .bind(tenant)
+        .bind(user)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        for (tenant, sid) in ended {
+            self.end_session(tenant, sid).await?;
+        }
         Ok(())
     }
 
@@ -376,7 +414,14 @@ impl Kernel {
             .purge(&[
                 ("oauth_code", "expires_at < now() - interval '1 day'".into()),
                 ("oauth_refresh", "expires_at < now() or revoked_at < now() - interval '30 days'".into()),
-                ("oauth_client", format!("coalesce(last_used_at, created_at) < now() - make_interval(days => {IDLE_CLIENT_DAYS})")),
+                // The operator's first-party client (`app:{name}`) is theirs to remove, however long it is idle.
+                (
+                    "oauth_client",
+                    format!(
+                        "coalesce(last_used_at, created_at) < now() - make_interval(days => {IDLE_CLIENT_DAYS}) \
+                         and not (id like 'app:%' and strpos(substr(id, 5), ':') = 0)"
+                    ),
+                ),
             ])
             .await
     }

@@ -1286,9 +1286,36 @@ fn rescheme(headers: &mut [(String, String)], scheme: Option<&str>) {
 pub(crate) fn answers_problem(name: &str, desc: &Description, act: &inbound::Act) -> Option<String> {
     // Sent with the workspace's own sign-in; members' sign-ins only say which account is theirs (S14-review M5).
     let own = matches!(&desc.auth, Auth::Oauth { owner: oauth::Owner::Workspace, .. });
-    (act.accounts != name || !own).then(|| {
-        "inbound.act takes answers only from accounts people connected to this same connection themselves: accounts names this connection, which sends with the workspace's own sign-in (oauth, owner: workspace)".into()
-    })
+    if act.accounts != name || !own {
+        return Some("inbound.act takes answers only from accounts people connected to this same connection themselves: accounts names this connection, which sends with the workspace's own sign-in (oauth, owner: workspace)".into());
+    }
+    // The one operation a token goes out on, its destination the platform's (S14-2b).
+    if !desc.operations.get(&act.send).is_some_and(|op| ["account", "token"].iter().all(|i| op.inputs.iter().any(|n| n == i))) {
+        return Some(
+            "inbound.act.send names the one operation that carries a token, which declares inputs account and token (both set by the platform)".into(),
+        );
+    }
+    // Members link with a sign-in that only says who they are (S14-2b).
+    let Some(i) = &act.identify else {
+        return Some("inbound.act.identify is the sign-in members link their own accounts with: {authorize_url, token_url, scopes, account_at}".into());
+    };
+    let https = |u: &str| reqwest::Url::parse(u).is_ok_and(|u| matches!(u.scheme(), "https" | "http") && u.host_str().is_some() && u.username().is_empty());
+    if !https(&i.authorize_url) || !https(&i.token_url) {
+        return Some("inbound.act.identify's authorize_url and token_url are addresses".into());
+    }
+    if i.scopes.iter().any(|s| s.is_empty() || s.contains(char::is_whitespace)) {
+        return Some("inbound.act.identify.scopes are words without spaces".into());
+    }
+    pointer_problem(&i.account_at).map(|p| format!("inbound.act.identify.account_at: {p}"))
+}
+
+/// Why an automation's `call` with a token to `operation`, given `inputs`, may not go on a connection taking answers as
+/// `act` says (S14-2b): only `act.send` carries a token, and its `account` and `token` are the platform's.
+pub(crate) fn token_call_problem<'a>(act: &inbound::Act, operation: &str, mut inputs: impl Iterator<Item = &'a String>) -> Option<String> {
+    if operation != act.send {
+        return Some(format!("a token goes out only on {}, the operation the connection names for it (inbound.act.send)", act.send));
+    }
+    inputs.any(|n| n == "account" || n == "token").then(|| "account and token are set by the platform, never by the automation".into())
 }
 
 /// Every live action token of connection `conn` used up and its members' account links removed, in `tx` (S14-review
@@ -1371,6 +1398,14 @@ pub(crate) fn reach_hosts(desc: &Description) -> Vec<String> {
 /// a marker per app and one for `exclusive`, names under `.invalid` that no request can ever reach (conn-owned).
 pub(crate) fn kept_for(desc: &Description) -> Vec<String> {
     let mut hosts = reach_hosts(desc);
+    // Where a sign-in sends them outside the reach (conn-secrets-provider-hosts): the token, registration and
+    // revocation addresses' hosts, as markers no request reaches, so a change of any of them asks for them again.
+    if let Auth::Oauth { provider, .. } = &desc.auth {
+        for url in std::iter::once(&provider.token_url).chain(&provider.registration_url).chain(&provider.revoke_url) {
+            let host = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase()));
+            hosts.push(format!("{}.oauth.invalid", host.unwrap_or_default()));
+        }
+    }
     if desc.exclusive {
         hosts.push("exclusive.invalid".into());
         hosts.extend(desc.apps.iter().map(|a| format!("{a}.app.invalid")));
@@ -1590,7 +1625,13 @@ pub struct CallAnswer {
 /// [`call`], answered as [`CallAnswer`]: `Err` only for the platform's own failures (its database), never for what the
 /// service or the connection's checks said.
 pub async fn call_answer(k: &Kernel, ctx: &Ctx, app: Option<&str>, c: &Call) -> Result<CallAnswer> {
-    k.call_answered(ctx, app, c, None).await
+    k.call_answered(ctx, app, c, None, &[]).await
+}
+
+/// [`call_answer`] with secret input values, masked as [`call_with_secrets`] masks them (N8): `sent == false` is a
+/// refusal before a byte left (safe to send again); `sent && later` an outcome unknown.
+pub async fn call_answer_with_secrets(k: &Kernel, ctx: &Ctx, app: Option<&str>, c: &Call, secrets: &[String]) -> Result<CallAnswer> {
+    k.call_answered(ctx, app, c, None, secrets).await
 }
 
 /// The digest of a connection's whole description (as `connection_defs` lists it, or as an app wrote it): what a caller
@@ -1608,7 +1649,7 @@ pub async fn call_expecting(k: &Kernel, ctx: &Ctx, app: Option<&str>, c: &Call, 
 
 /// [`call_answer`], pinned as [`call_expecting`] is.
 pub async fn call_answer_expecting(k: &Kernel, ctx: &Ctx, app: Option<&str>, c: &Call, expect: &str) -> Result<CallAnswer> {
-    k.call_answered(ctx, app, c, Some(expect)).await
+    k.call_answered(ctx, app, c, Some(expect), &[]).await
 }
 
 /// `app` holds connection `connection_id` for `reason`: deleting it is refused, naming both, until [`release`].
@@ -1669,8 +1710,8 @@ impl Kernel {
         }
     }
 
-    async fn call_answered(&self, ctx: &Ctx, app: Option<&str>, c: &Call, expect: Option<&str>) -> Result<CallAnswer> {
-        let (outcome, status, sent, exists) = match Box::pin(self.call_outcome(ctx, app, c, expect, &[])).await {
+    async fn call_answered(&self, ctx: &Ctx, app: Option<&str>, c: &Call, expect: Option<&str>, secrets: &[String]) -> Result<CallAnswer> {
+        let (outcome, status, sent, exists) = match Box::pin(self.call_outcome(ctx, app, c, expect, secrets)).await {
             Ok(o) => o,
             // Refused before anything was sent: the connection's checks, its inputs, its rights, a key in use.
             Err(e @ (Error::Db(_) | Error::Internal(_))) => return Err(e),
@@ -2535,9 +2576,6 @@ impl Kernel {
         if let Some(p) = self.description_problem(&ctx.schema, &input.description) {
             return Err(Error::field("description", p));
         }
-        if input.description.inbound_more.act.is_some() {
-            self.chat_answers_on().map_err(|e| Error::field("description", e.to_string()))?;
-        }
         if let Some(p) = input.description.inbound_more.act.as_ref().and_then(|a| answers_problem(&input.name, &input.description, a)) {
             return Err(Error::field("description", p));
         }
@@ -2619,11 +2657,12 @@ impl Kernel {
             other => other?,
         };
         self.after_save(&mut tx, ctx.tenant, id, &input.description).await?;
-        // A connection that takes answers, moved (its hosts, address, verification, signing secret or provider): what
-        // was sent and linked before is no one's now (S14-review M2).
+        // A connection that takes answers, moved (its hosts, address, verification, signing secret, provider, or its
+        // operations, the one that sends a token among them): what was sent and linked before is no one's now (S14-review
+        // M2, S14-2b).
         let new_desc = serde_json::to_value(&input.description).map_err(Error::internal)?;
         if let Some((_, was)) = &before {
-            let moved = ["base", "allowed_hosts", "auth", "inbound"].iter().any(|k| was.get(*k) != new_desc.get(*k)) || input.secrets.is_some();
+            let moved = ["base", "allowed_hosts", "auth", "inbound", "operations"].iter().any(|k| was.get(*k) != new_desc.get(*k)) || input.secrets.is_some();
             let answers = was.pointer("/inbound/act").is_some() || input.description.inbound_more.act.is_some();
             if answers && moved {
                 reset_answers(&mut tx, ctx.tenant, id).await?;
@@ -2974,6 +3013,11 @@ struct Queued;
 
 #[async_trait]
 impl JobHandler for Queued {
+    /// For agents (A2-A3 2.2): It calls a connected service.
+    fn agent_classes(&self) -> &'static [ferrum_meta::agents::Class] {
+        &[ferrum_meta::agents::Class::External]
+    }
+
     fn kind(&self) -> &'static str {
         CALL_KIND
     }

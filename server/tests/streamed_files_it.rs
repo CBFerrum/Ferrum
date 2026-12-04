@@ -22,6 +22,54 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// A stand-in ClamAV daemon that finds malware in every stream it is sent; its address.
+async fn finds_everything() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((mut conn, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut command = [0u8; 10];
+                if conn.read_exact(&mut command[..6]).await.is_err() {
+                    return;
+                }
+                match &command[..6] {
+                    b"zPING\0" => {
+                        let _ = conn.write_all(b"PONG\0").await;
+                        return;
+                    }
+                    b"zVERSI" => {
+                        let _ = conn.read_exact(&mut command[6..9]).await;
+                        let _ = conn.write_all(b"ClamAV 1.4.1/27000/Mon Nov 18 09:25:43 2026\0").await;
+                        return;
+                    }
+                    _ => {}
+                }
+                if conn.read_exact(&mut command[6..]).await.is_err() {
+                    return;
+                }
+                loop {
+                    let mut size = [0u8; 4];
+                    if conn.read_exact(&mut size).await.is_err() {
+                        return;
+                    }
+                    let size = u32::from_be_bytes(size) as usize;
+                    if size == 0 {
+                        break;
+                    }
+                    let mut chunk = vec![0u8; size];
+                    if conn.read_exact(&mut chunk).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = conn.write_all(b"stream: Win.Test.EICAR_HDB-1 FOUND\0").await;
+            });
+        }
+    });
+    addr
+}
+
 /// Files under a directory, at their keys, as the server's local storage keeps them.
 struct Dir(PathBuf);
 
@@ -115,6 +163,13 @@ async fn scenario() {
         assert!(matches!(named_file(&k, &objects, tenants[0], site, &mut theirs, None).await, Err(Error::NotFound(_))), "{site}'s site");
     }
 
+    // A file a rescan held back goes out from no site (S7-P1).
+    let mut tx = k.db.system_tx().await.unwrap();
+    sqlx::query("update file_object set scan_status = 'infected', scan_finding = 'Test.Sig' where id = $1").bind(id).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut held = SiteResponse::file(200, "application/octet-stream", vec![], id);
+    assert!(matches!(named_file(&k, &objects, tenants[0], "contacts", &mut held, None).await, Err(Error::NotFound(_))), "held back");
+
     // An answer that names no file is sent as it is.
     let mut plain = SiteResponse::json(200, &json!({"ok": true}));
     assert!(named_file(&k, &objects, tenants[0], "contacts", &mut plain, None).await.unwrap().is_none());
@@ -183,6 +238,19 @@ async fn scenario() {
     up::cancel(&k, &objects, &admin, gone).await.expect("cancelling again changes nothing");
     up::cancel(&k, &objects, &admin, upload).await.expect("a completed upload: nothing to cancel");
     assert!(std::fs::read(root.join(format!("tenants/{}/{upload}", tenants[0]))).unwrap() == big, "and its file stays");
+
+    // ── a_completed_upload_the_scanner_refuses_leaves_no_bytes (S7 review L1) ──
+    let was = (*k.live()).clone();
+    k.set_live(KernelSettings { clamd: Some(finds_everything().await), ..was.clone() });
+    let bad = up::start(&k, &objects, &admin, 3 * PART_BYTES, NewUpload { size: 1000, ..new(true) }).await.unwrap();
+    let bad: uuid::Uuid = bad["upload_id"].as_str().unwrap().parse().unwrap();
+    up::append(&k, &objects, &admin, bad, 0, part(0, 1000)).await.unwrap();
+    let refused = up::complete(&k, &objects, &admin, bad).await;
+    k.set_live(was);
+    assert!(matches!(refused, Err(Error::Refused { code: "malware_found", .. })), "{refused:?}");
+    assert!(!root.join(format!("tenants/{}/{bad}", tenants[0])).exists(), "its joined bytes are deleted");
+    assert!(parts_left(&root.join(format!("uploads/{}/{bad}.parts", tenants[0]))), "and its parts");
+    assert!(matches!(up::status(&k, &admin, bad).await, Err(Error::NotFound(_))), "and the upload is forgotten");
 
     // ───────────── who ties an upload to a record ─────────────
     // Only whoever may change the record: a member or an outside person who may only read it may not.
@@ -260,6 +328,24 @@ async fn scenario() {
         let (size, _, body) = s3.stream(&format!("tenants/{}/{id}", tenants[0]), None).await.unwrap();
         assert_eq!(size, big.len() as u64);
         assert!(axum::body::to_bytes(body, usize::MAX).await.unwrap().as_ref() == big.as_slice(), "copied to the file's key");
+        // a_staged_copy_is_swept_when_its_upload_is_forgotten (S7 F6): sent straight to the bucket, never completed;
+        // once the upload expires, the sweep deletes its staged bytes and any copy at the file's key.
+        let forgotten = up::start(&k, &s3, &admin, 3 * PART_BYTES, new(false)).await.unwrap();
+        let id: uuid::Uuid = forgotten["upload_id"].as_str().unwrap().parse().unwrap();
+        let mut put = reqwest::Client::new()
+            .request(reqwest::Method::from_bytes(forgotten["method"].as_str().unwrap().as_bytes()).unwrap(), forgotten["url"].as_str().unwrap());
+        for (name, value) in forgotten["headers"].as_object().unwrap() {
+            put = put.header(name.as_str(), value.as_str().unwrap());
+        }
+        assert!(put.body(big.clone()).send().await.unwrap().status().is_success());
+        let staged = format!("uploads/{}/{id}", tenants[0]);
+        assert!(s3.exists(&staged).await.unwrap(), "staged in the bucket");
+        let mut tx = k.db.system_tx().await.unwrap();
+        sqlx::query("update file_upload set expires_at = now() - interval '10 minutes' where id = $1").bind(id).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(up::sweep(&k, &s3).await.unwrap() >= 1, "the expired upload is swept");
+        assert!(!s3.exists(&staged).await.unwrap(), "its staged bytes are deleted");
+        assert!(!s3.exists(&format!("tenants/{}/{id}", tenants[0])).await.unwrap(), "and nothing is left at the file's key");
     } else {
         eprintln!("S3: skipped, FERRUM_TEST_S3_ENDPOINT is not set");
     }

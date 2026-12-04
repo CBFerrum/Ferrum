@@ -61,10 +61,12 @@ impl<T: ReadTxn> Html<'_, T> {
         if let Some(n) = format::indent(a("indent").as_ref()) {
             let _ = write!(s, "margin-inline-start:{}pt;", n * 36);
         }
+        // Its named style's look comes from the page's rules (format 4); its own above wins over it.
+        let named = format::style_id(a("styleId").as_ref()).map(|id| format!(" data-style=\"{id}\"")).unwrap_or_default();
         if s.is_empty() {
-            return s;
+            return named;
         }
-        let mut out = String::from(" style=\"");
+        let mut out = format!("{named} style=\"");
         esc(s.trim_end_matches(';'), &mut out);
         out.push('"');
         out
@@ -237,6 +239,7 @@ impl<T: ReadTxn> Html<'_, T> {
             "hardBreak" => out.push_str("<br>"),
             "horizontalRule" => out.push_str("<hr>\n"),
             "pageBreak" => out.push_str("<div class=\"page-break\"></div>\n"),
+            "columnBreak" => out.push_str("<div class=\"column-break\"></div>\n"),
             "tableOfContents" => self.contents(&e, out),
             "footnoteRef" => {
                 let n = self.notes;
@@ -258,6 +261,24 @@ impl<T: ReadTxn> Html<'_, T> {
                 None => self.children(&e, out, in_code),
             },
             IMAGE => self.image(&e, out),
+            "dateChip" => {
+                if let Some(d) = format::chip_date(&e, txn) {
+                    let _ = write!(out, "<time datetime=\"{d}\">{d}</time>");
+                }
+            }
+            // An equation as its source, in the delimiters a math renderer on the reader's page recognises, and readable
+            // without one; escaped as text and as an attribute, never written raw.
+            "mathInline" | "mathBlock" => {
+                if let Some(tex) = format::math_tex(&e, txn) {
+                    let mut t = String::new();
+                    esc(&tex, &mut t);
+                    if &*tag == "mathBlock" {
+                        let _ = writeln!(out, "<div class=\"math\" data-tex=\"{t}\">\\[{t}\\]</div>");
+                    } else {
+                        let _ = write!(out, "<span class=\"math\" data-tex=\"{t}\">\\({t}\\)</span>");
+                    }
+                }
+            }
             other => {
                 let html = match other {
                     "listItem" => Some("li"),
@@ -594,6 +615,45 @@ pub(super) fn page(title: &str, doc: &Doc, origin: Option<&str>, images: &dyn Fn
     if p.different_first {
         let _ = write!(at_page, "@page :first{{{}}}", boxes("firstHeader", "firstFooter", &mut lost));
     }
+    // Named styles (format 4): only cleaned values reach a rule, so a stored one cannot add or end one.
+    for s in format::styles(&txn) {
+        let mut r = String::new();
+        if let Some(f) = &s.font {
+            let _ = write!(r, "font-family:{};", format::font_stack(f));
+        }
+        if let Some(pt) = s.size {
+            let _ = write!(r, "font-size:{pt}pt;");
+        }
+        if let Some(c) = &s.color {
+            let _ = write!(r, "color:{c};");
+        }
+        for (on, rule) in [(s.bold, "font-weight:700;"), (s.italic, "font-style:italic;"), (s.underline, "text-decoration:underline;")] {
+            if on {
+                r.push_str(rule);
+            }
+        }
+        if let Some(al) = s.align {
+            let _ = write!(r, "text-align:{al};");
+        }
+        if let Some(lh) = s.line_height {
+            let _ = write!(r, "line-height:{lh};");
+        }
+        if let Some(pt) = s.space_before {
+            let _ = write!(r, "margin-top:{pt}pt;");
+        }
+        if let Some(pt) = s.space_after {
+            let _ = write!(r, "margin-bottom:{pt}pt;");
+        }
+        if let Some(n) = s.indent {
+            let _ = write!(r, "margin-inline-start:{}pt;", n * 36);
+        }
+        let _ = write!(at_page, "[data-style=\"{}\"]{{{}}}", s.id, r.trim_end_matches(';'));
+    }
+    // Text columns (format 5).
+    if p.columns > 1 {
+        let _ = write!(at_page, "body{{column-count:{};column-gap:{}pt}}", p.columns, f64::from(p.column_gap) / 20.0);
+    }
+    at_page.push_str(".column-break{break-after:column}");
     let mut t = String::new();
     esc(title, &mut t);
     let page = format!(
@@ -687,7 +747,7 @@ mod tests {
     #[test]
     fn hostile_values_never_reach_the_page() {
         let (page, lost) = html_page_export("</title><script>alert(1)</script>", &hostile(), None, &uri);
-        for l in ["unknown node chart3d", "unknown mark sparkle", "content from a newer version of Docs (format 3)"] {
+        for l in ["unknown node chart3d", "unknown mark sparkle", "content from a newer version of Docs (format 9)"] {
             assert!(lost.iter().any(|x| x == l), "{l} in {lost:?}");
         }
         for bad in [

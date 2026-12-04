@@ -59,7 +59,8 @@ CHAR = re.compile(r"'(\\u\{[0-9a-fA-F]+\}|\\.|[^\\'\n])'")
 WRAPPERS = {"ok", "json", "return"}
 KIND = re.compile(r"^(operation: (?P<op>\S+)|identity|protocol: \S.*|public|portal|administration|collaboration|debt)$")
 # `*.create`, `*.update`, `*.delete`, `*.submit`, `*.cancel`, `*.<action>` or `*.transition.<action>`.
-CAPABILITY = re.compile(r"^\*\.(transition\.)?(\{action\}|[a-z_]+)$")
+# A catalog operation, or one of the platform's own capabilities (`ferrum.manager.set`, S9 §2.8).
+CAPABILITY = re.compile(r"^(\*\.(transition\.)?(\{action\}|[a-z_]+)|ferrum\.[a-z_]+(\.[a-z_]+)*)$")
 ROUTE_ROW = re.compile(r"^\| `(?P<where>[^`]+)` \| (?P<method>[A-Z/]+) \| `(?P<route>.+?)` \| `(?P<handler>[^`]+)` \| (?P<kind>.+?) \|$")
 ACTION_ROW = re.compile(r"^\| ([a-z0-9_-]+) \| ([a-z0-9_]+) \| (\w+) \| (\w+) \|$")
 DOOR_ROW = re.compile(r"^\| ([a-z0-9_-]+) \| `([^`]+)` \| (.+?) \|$")

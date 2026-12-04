@@ -112,5 +112,9 @@ fn after_five_wrong_codes_the_next_request_needs_a_guard() {
         k.send_sign_in_code("codes", "ann@client.test").await.expect("the same answer");
         ws.drain().await;
         assert_eq!(kit.mail().len(), before, "no mail to the address after five wrong codes in an hour");
+        // A request that passed the public guard is mailed one.
+        k.send_sign_in_code_guarded("codes", "ann@client.test", true).await.unwrap();
+        assert!(last_code(&kit, &ws, "ann@client.test").await.is_some_and(|c| c != code), "a new code, past the guard");
+        assert_eq!(kit.mail().len(), before + 1);
     });
 }

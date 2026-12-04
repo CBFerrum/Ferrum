@@ -67,8 +67,11 @@ async fn scenario() {
     let level = |f: &[ferrum_kernel::doctor::Finding], check: &str| f.iter().find(|x| x.check == check).map(|x| x.level);
 
     let healthy = k.doctor(30).await.unwrap();
-    assert!(healthy.iter().all(|f| f.level == Level::Ok || f.check == "database.connections" || f.check == "database.reserve"), "{healthy:?}");
+    // This kernel has no mailer: the doctor says a first second factor is then set up without a mailed code.
+    let expected = ["database.connections", "database.reserve", "two_factor.mail"];
+    assert!(healthy.iter().all(|f| f.level == Level::Ok || expected.contains(&f.check)), "{healthy:?}");
     assert_eq!(level(&healthy, "database.reserve"), Some(Level::Warning), "this role could take every connection there is");
+    assert_eq!(level(&healthy, "two_factor.mail"), Some(Level::Warning), "a server that sends no mail");
     // M3: the required extensions are btree_gist and citext. This database has no pg_trgm (the reset dropped it and the
     // migration no longer makes it), and the doctor still finds it healthy.
     let trgm: i64 = sqlx::query_scalar("select count(*) from pg_extension where extname = 'pg_trgm'").fetch_one(&k.db.pool).await.unwrap();

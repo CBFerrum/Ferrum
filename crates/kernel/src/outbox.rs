@@ -256,17 +256,21 @@ impl Kernel {
             return Ok(vec![]);
         }
         let mut tx = self.db.system_tx().await?;
-        let rows: Vec<(Uuid, String, String, String)> =
-            sqlx::query_as("select id, file_name, content_type, storage_key from file_object where tenant_id = $1 and id = any($2)")
-                .bind(tenant)
-                .bind(&ids)
-                .fetch_all(&mut *tx)
-                .await?;
+        let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+            "select id, file_name, content_type, storage_key from file_object where tenant_id = $1 and id = any($2) and scan_status <> 'infected'",
+        )
+        .bind(tenant)
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await?;
         tx.commit().await?;
         let store = self.files.get().ok_or_else(|| Error::Unavailable("no file storage is configured".into()))?;
         let mut out = Vec::with_capacity(ids.len());
         for id in &ids {
-            let (_, name, ctype, key) = rows.iter().find(|r| r.0 == *id).ok_or_else(|| Error::Invalid(format!("attachment {id} was deleted")))?;
+            let (_, name, ctype, key) = rows
+                .iter()
+                .find(|r| r.0 == *id)
+                .ok_or_else(|| Error::Invalid(format!("attachment {id} was deleted or is held back by the malware scanner")))?;
             out.push(crate::MailAttachment { file_name: name.clone(), content_type: ctype.clone(), data: store.get(key).await? });
         }
         Ok(out)
@@ -292,7 +296,7 @@ pub async fn enqueue(tx: &mut Tx, tenant: Uuid, topic: &str, entity: Option<&str
     // list carries nothing anyone is waiting for, and stays behind that.
     let urgent = matches!(topic, MAIL_TOPIC | crate::notify::MAIL_TOPIC | crate::webpush::PUSH_TOPIC);
     sqlx::query(
-        "insert into outbox (tenant_id, topic, entity, record_id, payload, priority, build_date) \
+        "/* ferrum:write */ insert into outbox (tenant_id, topic, entity, record_id, payload, priority, build_date) \
          values ($1, $2, $3, $4, $5, case when $6 and coalesce(nullif(current_setting('ferrum.priority', true), '')::smallint, 1) < 2 then 0 \
          else coalesce(nullif(current_setting('ferrum.priority', true), '')::smallint, 1) end, $7)",
     )
@@ -329,7 +333,7 @@ pub async fn enqueue_change(tx: &mut Tx, tenant: Uuid, topic: &str, source: Sour
 /// consumers see (a deletion's, crate::webhooks::readers_of_deleted).
 pub(crate) async fn enqueue_change_with(tx: &mut Tx, tenant: Uuid, topic: &str, source: Source<'_>, payload: Value, readers: &[Uuid]) -> Result<()> {
     sqlx::query(
-        "insert into outbox (tenant_id, topic, entity, record_id, payload, actor, legal_entity, source_version, build_date, webhook_readers) \
+        "/* ferrum:write */ insert into outbox (tenant_id, topic, entity, record_id, payload, actor, legal_entity, source_version, build_date, webhook_readers) \
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(tenant)
@@ -586,7 +590,7 @@ impl Kernel {
                  and not exists (select 1 from platform_incarnation where held_since is not null) and not exists (select 1 from platform_move) \
                  and tenant_id <> all($5) order by random()) w \
                cross join lateral (select o.id from outbox o where o.tenant_id = w.tenant_id and o.processed_at is null and not o.dead \
-                 and o.available_at <= now() and o.build_date <= $4 \
+                 and o.available_at <= now() and (o.build_date is null or o.build_date <= $4) \
                  order by o.priority, o.id limit $2 for update skip locked) claimed \
                limit $3) \
              returning id, tenant_id, topic, entity, record_id, payload, attempts, correlation_id, traceparent, actor, legal_entity, source_version, schema_version, depth, available_at as lease, zone, priority) \
@@ -660,7 +664,8 @@ impl Kernel {
                 // Stopped before any handler runs, and kept where administrators look, saying why.
                 tracing::warn!(event = ev.id, topic = %ev.topic, "event chain stopped: {why}");
                 let mut tx = self.db.system_tx().await?;
-                sqlx::query("update outbox set dead = true, last_error = $2 where id = $1 and available_at = $3")
+                // No stopped row keeps a lease in the future (N11).
+                sqlx::query("update outbox set dead = true, last_error = $2, available_at = now() where id = $1 and available_at = $3")
                     .bind(ev.id)
                     .bind(&why)
                     .bind(lease)
@@ -686,7 +691,8 @@ impl Kernel {
             let mut tx = self.db.system_tx().await?;
             match outcome {
                 Ok(()) => {
-                    sqlx::query("update outbox set processed_at = now(), last_error = null where id = $1 and available_at = $2")
+                    // A finished event keeps no lease in the future (N11): offered again, it is taken at once.
+                    sqlx::query("update outbox set processed_at = now(), available_at = now(), last_error = null where id = $1 and available_at = $2")
                         .bind(ev.id)
                         .bind(lease)
                         .execute(&mut *tx)
@@ -709,7 +715,8 @@ impl Kernel {
                     .bind(attempts)
                     .bind(e.to_string())
                     .bind(attempts >= MAX_ATTEMPTS)
-                    .bind(delay)
+                    // A dead row keeps no future lease (N11 review L14).
+                    .bind(if attempts >= MAX_ATTEMPTS { 0.0 } else { delay })
                     .bind(lease)
                     .execute(&mut *tx)
                     .await?;

@@ -535,6 +535,13 @@
   doc: >-
     Hosts a connection may reach on a private address or over plain http, comma-separated: a service inside your own
     network. Others are https on public addresses only.
+- key: helpers
+  env: FERRUM_HELPERS
+  type: int
+  default: "2"
+  doc: >-
+    How many file helpers (apps' parsers of untrusted files) run at once on a replica (default 2), so that parsing
+    never takes the processor from requests. Helpers run only inside the operator's sandbox (see *File helpers*).
 - key: connection_upload_mb
   env: FERRUM_CONNECTION_UPLOAD_MB
   type: int
@@ -560,7 +567,9 @@
   doc: >-
     The push services notifications go to, comma-separated: hosts (their subdomains too, over https) or exact
     origins. Empty: the browsers' own, Chrome's and Edge's (`fcm.googleapis.com`), Firefox's
-    (`push.services.mozilla.com`), Safari's (`push.apple.com`) and Windows' (`notify.windows.com`); see
+    (`push.services.mozilla.com`), Safari's (`push.apple.com`) and Windows' (`notify.windows.com`). A list starting
+    with `+` is added to those (the relay of the native apps, when you run one: `+relay.example.net`); any other list
+    is all that is allowed. The platform names no relay. See
     [Notifications on devices](#notifications-on-devices-web-push).
 - key: push_contact
   env: FERRUM_PUSH_CONTACT

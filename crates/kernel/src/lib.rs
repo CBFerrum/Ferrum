@@ -41,8 +41,12 @@ pub mod env;
 pub mod error;
 pub mod evidence;
 pub mod export;
+pub mod file_stream;
 pub mod files;
 pub mod gate;
+pub mod guard;
+pub mod helper;
+pub mod history;
 pub mod hooks;
 pub mod identity;
 pub mod jobs;
@@ -77,6 +81,7 @@ pub mod receipt;
 pub mod recovery;
 pub mod registry;
 pub mod replica;
+pub mod reporting;
 pub mod resources;
 pub mod retention;
 pub mod richtext;
@@ -89,6 +94,7 @@ pub mod scim;
 pub mod secret;
 pub mod service;
 pub mod settings;
+pub mod share;
 pub mod shell;
 pub mod signup;
 pub mod sso;
@@ -107,7 +113,7 @@ pub mod window;
 pub mod workspace_move;
 pub mod zones;
 
-pub use ctx::{Access, Action, Ctx, Made, PermSet, row_scope};
+pub use ctx::{Access, Action, Ctx, Made, PermSet, Reach, edit_scope, export_scope, row_scope, view_scope};
 pub use db::{Db, DbConfig, Trace, Tx, with_retry};
 pub use error::{Error, FieldError, Result};
 pub use ferrum_logic::calendar::Calendar;
@@ -253,6 +259,9 @@ pub struct KernelSettings {
     pub domain_proof: shell::DomainProof,
     /// The DNS servers asked for a domain's record (`FERRUM_DNS_RESOLVERS`); none: the system's.
     pub dns_resolvers: Vec<std::net::SocketAddr>,
+    /// The operator's sandbox command every file helper runs inside, as words (the server reads it from
+    /// [`helper::SANDBOX_FILE`]); none: every helper is refused ([`Kernel::run_helper`]).
+    pub helper_sandbox: Option<Vec<String>>,
 }
 
 impl KernelSettings {
@@ -288,6 +297,7 @@ impl Default for KernelSettings {
             clamd: None,
             clamd_max_bytes: 25 << 20,
             pdf_url: None,
+            helper_sandbox: None,
             public_url: None,
             push_services: webpush::PUSH_SERVICES.iter().map(|s| s.to_string()).collect(),
             push_contact: None,
@@ -342,6 +352,8 @@ pub struct Kernel {
     /// Host names looked up recently → where they lead.
     pub(crate) hosts: DashMap<String, (shell::HostRoute, Option<String>, shell::HostShown, Instant, u64)>,
     pub(crate) files: std::sync::OnceLock<Arc<dyn files::FileStore>>,
+    /// This kernel, for what must own it ([`Kernel::shared`]).
+    me: std::sync::Weak<Kernel>,
     /// The directory workspace, once known (identity.rs).
     pub(crate) directory: std::sync::OnceLock<Uuid>,
     /// The server's VAPID key, once read (webpush.rs).
@@ -366,8 +378,6 @@ pub struct Kernel {
     pub(crate) background: tokio::sync::Semaphore,
     /// The event sinks at work on this replica, and their share of those turns (outbox.rs).
     pub(crate) sinks: outbox::Sinks,
-    /// Answers from chat (S14-2), off unless the test kit turns them on (crate::action_token).
-    pub(crate) chat_answers: std::sync::atomic::AtomicBool,
     /// Agents shut out of this kernel as a build without them shuts them out (crate::agent::Kernel::close_agents).
     pub(crate) agents_closed: std::sync::atomic::AtomicBool,
 }
@@ -531,7 +541,8 @@ impl Kernel {
         let registry = Arc::new(Registry::new(&catalog, Arc::new(full), db.clone()));
         let live = std::sync::RwLock::new(Arc::new(settings.clone()));
         let background = tokio::sync::Semaphore::new(db::background_connections(db.config.max_connections) as usize);
-        let kernel = Arc::new(Kernel {
+        let kernel = Arc::new_cyclic(|me| Kernel {
+            me: me.clone(),
             db,
             booted,
             registry,
@@ -552,11 +563,23 @@ impl Kernel {
             marker: Default::default(),
             background,
             sinks: Default::default(),
-            chat_answers: Default::default(),
             agents_closed: Default::default(),
         });
         kernel.notice_restore().await?;
+        // A package that gained a dependency installs it where the package is (BD-81): by the build that migrated.
+        if kernel.settings.migrate_at_start
+            && kernel.booted.guest.is_none()
+            && let Err(e) = kernel.close_installed_packages().await
+        {
+            tracing::warn!("installing packages' new dependencies: {e}");
+        }
         Ok(kernel)
+    }
+
+    /// This kernel, owned: for what must hold it for as long as it lives (a WebDAV file system, which must be
+    /// `'static`).
+    pub fn shared(&self) -> Arc<Kernel> {
+        self.me.upgrade().expect("a kernel is only reached through the Arc it was booted into")
     }
 
     /// Cache invalidation (metadata, users) — every replica that serves requests needs these, or it
@@ -632,10 +655,19 @@ impl Kernel {
         step("recording usage", self.record_usage().await.map(|_| 0));
         step("closing expired support access", self.expire_support().await);
         step("removing ended role grants", self.expire_roles().await);
+        step("ending what lapsed agents left waiting", self.end_lapsed_agents_waiting().await);
         step("starting backfills", self.start_backfills().await.map(|n| n as u64));
         step("telling administrators of narrowed field groups", self.tell_of_narrowed_groups().await);
         step("settling message deliveries that stopped mid-call", self.settle_stalled_messages().await);
         step("the vault's upkeep", vault::upkeep(self).await.map(|_| 0));
+        step("queueing rescans of stored files", self.queue_rescans().await);
+        // Once a day (S9-1, decided): what declared reporting lines say and the applied links do not, asked as pending
+        // changes; never applied, never at boot (a restore runs it at its end).
+        step("ending shares", self.end_shares().await);
+        step("turning on history", self.turn_on_histories().await);
+        if chrono::Timelike::hour(&chrono::Utc::now()) == 2 {
+            step("asking for reporting-line changes", self.repair_reporting_lines().await);
+        }
         let purged = step("purging events", self.purge_old_events(self.settings.event_retention_days).await)
             + step("purging operation receipts", self.purge_receipts().await)
             + step("blanking the assistant's old tool results", self.purge_tool_results().await)

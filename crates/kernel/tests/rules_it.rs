@@ -134,17 +134,104 @@ fn set(titles: &[&str]) -> BTreeSet<String> {
     titles.iter().map(|t| t.to_string()).collect()
 }
 
-#[test]
-fn rules_reach_the_same_records_however_they_are_asked() {
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Each test resets the one database, so they take turns.
+fn run<F: std::future::Future<Output = ()> + Send + 'static>(f: F) {
+    let _one = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap();
-    rt.block_on(async { tokio::spawn(scenario()).await.unwrap() });
+    rt.block_on(async { tokio::spawn(f).await.unwrap() });
 }
 
-async fn scenario() {
+#[test]
+fn rules_reach_the_same_records_however_they_are_asked() {
+    run(scenario());
+}
+
+async fn fresh_kernel() -> Arc<Kernel> {
     let url = std::env::var("FERRUM_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_test".into());
     let db = Db::connect(DbConfig { url, max_connections: 10, ..Default::default() }).await.expect("connect");
     sqlx::raw_sql("drop schema if exists public cascade; drop schema if exists vault cascade; create schema public;").execute(&db.pool).await.expect("reset");
-    let k = Kernel::boot(db, catalog(), HookRegistry::default(), KernelSettings::default(), None).await.expect("boot");
+    Kernel::boot(db, catalog(), HookRegistry::default(), KernelSettings::default(), None).await.expect("boot")
+}
+
+#[test]
+fn role_holders_are_active_members_with_an_unexpired_grant() {
+    run(async {
+        let k = fresh_kernel().await;
+        let tenant = k
+            .create_tenant(NewTenant {
+                slug: "acme".into(),
+                name: "Acme".into(),
+                admin_email: "admin@acme.test".into(),
+                admin_password: "Correct-Horse-9".into(),
+                admin_name: None,
+                packages: vec!["claims".into()],
+                settings: None,
+            })
+            .await
+            .expect("workspace");
+        let session = k.login("acme", "admin@acme.test", "Correct-Horse-9").await.unwrap();
+        let admin = k.load_ctx(tenant, session.user, Some(session.token_version), "it".into()).await.unwrap();
+        let mut tx = k.db.tenant_tx(tenant).await.unwrap();
+        sqlx::query("insert into role (tenant_id, name) values ($1, 'Approver')").bind(tenant).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let approver = ["Approver".to_string()];
+        let zoe = k.create_user(&admin, "Zoe@acme.test", "Zoe", None, &approver, false).await.unwrap();
+        let amy = k.create_user(&admin, "amy@acme.test", "Amy", None, &approver, false).await.unwrap();
+        let gone = k.create_user(&admin, "gone@acme.test", "Gone", None, &approver, false).await.unwrap();
+        let lapsed = k.create_user(&admin, "lapsed@acme.test", "Lapsed", None, &approver, false).await.unwrap();
+        let outside = k.create_user(&admin, "outside@acme.test", "Outside", None, &approver, false).await.unwrap();
+        k.set_user_active(&admin, gone, false).await.unwrap();
+        let mut tx = k.db.system_tx().await.unwrap();
+        // An expired grant the hourly upkeep has not removed yet, and a portal person given a role under the same name.
+        sqlx::query("update user_role set expires_at = now() - interval '1 minute' where tenant_id = $1 and user_id = $2")
+            .bind(tenant)
+            .bind(lapsed)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("update app_user set kind = 'portal' where tenant_id = $1 and id = $2").bind(tenant).bind(outside).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let mut tx = k.db.tenant_tx(tenant).await.unwrap();
+        let holders = k.role_holders(&admin, &mut tx, "Approver").await.unwrap();
+        assert_eq!(
+            holders,
+            vec![(amy, "amy@acme.test".to_string()), (zoe, "zoe@acme.test".to_string())],
+            "active members with a grant that has not expired, by address, lower-cased; not {gone}, {lapsed} or {outside}"
+        );
+        assert!(k.role_holders(&admin, &mut tx, "Nobody").await.unwrap().is_empty(), "a role no one was given");
+        // A role held by default (portal_default, member_default) is never a row of user_role, so it lists no one.
+        sqlx::query("insert into role (tenant_id, name, portal, portal_default) values ($1, 'Visitors', true, true)")
+            .bind(tenant)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(k.role_holders(&admin, &mut tx, "Visitors").await.unwrap().is_empty(), "held by default: no holders");
+        // Asked as someone (review M7): an outside person is refused; one kept to a legal entity hears of holders kept to
+        // none or to theirs.
+        let mut portal = admin.clone();
+        (portal.is_admin, portal.outside) = (false, true);
+        assert!(matches!(k.role_holders(&portal, &mut tx, "Approver").await, Err(Error::Forbidden(_))), "an_outside_person_is_refused");
+        let (here, there) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("insert into user_scope (tenant_id, user_id, entity, value) values ($1, $2, 'Company', $3)")
+            .bind(tenant)
+            .bind(amy)
+            .bind(there)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let mut walled = admin.clone();
+        walled.is_admin = false;
+        walled.scopes.insert("Company".into(), vec![here]);
+        let seen = k.role_holders(&walled, &mut tx, "Approver").await.unwrap();
+        assert_eq!(seen, vec![(zoe, "zoe@acme.test".to_string())], "holders_beyond_the_callers_legal_entity_are_left_out");
+    });
+}
+
+async fn scenario() {
+    let k = fresh_kernel().await;
     let tenant = k
         .create_tenant(NewTenant {
             slug: "acme".into(),

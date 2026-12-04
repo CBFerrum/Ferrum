@@ -96,12 +96,28 @@ transaction: a secret field written there first has them made on the vault's own
 on another connection before the caller commits never waits on it (an app's `ready()` that made its keys first on a
 connection of its own is not needed).
 
+## Connector and add-on manifests
+
+An app crate exports `pub const EXTRA_MANIFESTS: &[(&str, &str)]`: `(requires, manifest)` pairs, `manifest` an
+`app.yaml` text (`include_str!`), `requires` a comma list of the other apps' features that must be compiled in (`""`
+for none), as `("hr", HR_CONNECTOR_MANIFEST)` or `("", EDITORS_MANIFEST)`; `&[]` when it has none. The server lists
+every pair whose apps are present, each manifest once by its `id`. Existing `*_CONNECTOR_MANIFEST` constants stay.
+
 ## Using another app's operations
 
 **Offering one.** An app offers an operation to other apps as an action on one of its records, or on a record it
 extends, with a contract: `hidden`, so that it is no button, and in the catalog all the same (docs/logic/capabilities.md).
 An action a package adds to another package's entity is the adding package's: `{adder}.{entity}.{action}`, at the
 adder's version. Its `permission` is for whoever reaches it directly: a person through the API, an agent, a process.
+
+**A question the app asked for (N2).** A query ACTION (record or collection, `read_only`, effect `query`) that the
+calling app declares in `uses` is answered for the app: through `call_tx` with the person's own context (no
+`Ctx::elevated`), the gate lets that one action through as a rule `{entity, actions: [action]}` would, and the handler
+runs with `hc.ctx.app` naming the caller, `hc.ctx.is_system == false` and `hc.ctx.user` the person. The handler bounds
+its answer to its contract (quantities, never rows the person may not read) and reads its own tables as the system
+(`ferrum_kernel::actions::system(hc.ctx)`) where the person holds no right. An entity's `list` or `get` through
+`call_tx` still reads as the person; an action not in `uses` is refused ("does not use"); a change runs as the system
+for the person, as before. A caller that passes an elevated context keeps working: it is the system's.
 
 **Callers outside the workspace.** An operation is staff only unless the package declares an `audience` and what
 goes with it (BD-88, `docs/guides/21-apis-and-docs.md`); a package holding an `internal` entity never does, and only
@@ -135,6 +151,12 @@ uses:
 The catalog refuses a use of a package it does not depend on, and a version that is not a range. The install screen
 lists the uses with the app's other permissions, and an upgrade that adds one asks again; disabling the app takes its
 packages, and with them its uses, away.
+
+**A use the app works without.** `optional: true` on a use (`{capability: forms.form.is_published, version: "^0.9",
+optional: true}`) needs no dependency: the package loads and installs where the provider is not installed. There a
+call answers `capability_unavailable` ("forms.form.is_published is not installed here"), writes nothing and leaves the
+caller's transaction usable: read it as "absent". Where the provider is installed, the call is as a plain use's. The
+id must still be `{package}.{entity}.{operation}` and the version a range.
 
 **Calling it**, in the caller's transaction, with the vault handle the app's registration took:
 
@@ -188,6 +210,26 @@ none for a write made without one, and for every write a write sets going (its e
 create does something outside the system (sends, calls, charges) may refuse a write without a key, so that a retry by any
 door does it at most once; a key with a prefix an app reserves (`platform:` for a provider's own sends) it may refuse from
 anyone but the caller it is reserved to, by `ctx.user`.
+
+**A role every member holds** ([BD-97](builder/decisions.md#bd-97-a-role-every-member-holds)): a package role with
+`member_default: true` is held by every active member without being given it (never by a portal person, a guest or a
+customer context). It may hold only `read` and named `actions`; it counts for entity rights and a record's action and
+transition roles, never where a role is asked for by name (tasks, connections, capability grants, recipients, conflict
+rules). Studio's `Dashboard Viewer` is one: an app shipping dashboards needs give nobody a role to read them.
+
+**A collection action that writes (N5a).** A collection action (`collection: true`) may ask `permission: write`: a
+role whose rule names it (`{entity: Device, actions: [fleet_command]}`) runs it with no `create` or `write` on the
+entity; anyone else needs entity-wide `write`. The rule takes no `where`, `via`, `if_owner` or `shared`. A collection
+action with `permission: create` passes the gate for any create grant and its handler receives no row scope, so a
+handler that writes as the system checks the caller's create scope itself (as before N5a; Studio's "Make A Copy" saves
+with the caller's context, checked per record).
+
+**Engine writes.** `Kernel::set_values_tx` writes derived values with no validation, hook, event or new version (a
+consequence of an audited action in the same transaction). A provider's change that IS a new version goes through
+`Kernel::set_values_versioned_tx(ctx, tx, entity, id, values) -> version` (N4): the row locked, only what differs
+written, the version raised by one (the old one when nothing differs), the agents' row guard as for any update; only
+the entity's own app (`ctx.app`) or the system may make one ("{entity}: a versioned engine write is its own app's").
+The app writes its own audit line beside it; no raw `update ... set version = version + 1`.
 
 ## Files an app keeps for its own work
 

@@ -522,7 +522,124 @@ fn platform_capabilities() -> Vec<Capability> {
     );
     // A provider has no key of ours: a send whose outcome is unknown is settled by a person from the log.
     message.unknown_outcome = UnknownOutcome::Manual;
-    vec![notify, mail, marketing, call, message]
+    let mut out = vec![notify, mail, marketing, call, message];
+    out.extend(s9_capabilities(version));
+    out
+}
+
+/// The platform's sharing, reporting-line and history services (S9 §2.8). The changing ones are a person's decisions
+/// (`Ctx::person_only` inside, and `decides` for agents' classes, crates/meta/src/agents.rs); the reads answer within
+/// the caller's rights.
+fn s9_capabilities(version: &str) -> Vec<Capability> {
+    let uuid = || json!({"type": "string", "format": "uuid"});
+    let at = || json!({"type": "string", "format": "date-time"});
+    let cap = |op: &str, label: &str, effect: Effect, props: Vec<(&str, Value)>, required: &[&str], completion: &str| {
+        capability(
+            format!("ferrum.{op}"),
+            version,
+            "ferrum",
+            None,
+            Operation::Platform(op.to_string()),
+            label.to_string(),
+            effect,
+            vec![],
+            object_schema(Map::from_iter(props.into_iter().map(|(k, v)| (k.to_string(), v))), required.iter().map(|s| s.to_string()).collect()),
+            json!({"type": "object"}),
+            completion,
+        )
+    };
+    let changes = |with_manager: bool| {
+        let mut item = Map::from_iter([("user".to_string(), uuid()), ("requested_at".to_string(), at())]);
+        if with_manager {
+            item.insert("manager".into(), json!({"type": ["string", "null"], "format": "uuid"}));
+        }
+        json!({"type": "array", "maxItems": 1000, "items": {"type": "object", "properties": item, "required": ["user", "requested_at"]}})
+    };
+    let id = || json!({"type": "string", "format": "uuid"});
+    vec![
+        cap(
+            "share",
+            "Share one record with a person or a team",
+            Effect::TransactionalAction,
+            vec![
+                ("entity", json!({"type": "string"})),
+                ("id", id()),
+                ("user", id()),
+                (
+                    "team",
+                    json!({"type": "object", "properties": {"entity": {"type": "string"}, "id": {"type": "string", "format": "uuid"}}, "required": ["entity", "id"]}),
+                ),
+                ("access", json!({"type": "string", "enum": ["read", "write"]})),
+                ("until", json!({"type": "string"})),
+            ],
+            &["entity", "id", "access"],
+            "The person, or the team's members, reach the record within their own rights from this commit until the end given",
+        ),
+        cap(
+            "unshare",
+            "End a share of one record",
+            Effect::TransactionalAction,
+            vec![("entity", json!({"type": "string"})), ("id", id()), ("share", id())],
+            &["entity", "id", "share"],
+            "Nobody reaches the record through that share from this commit",
+        ),
+        cap(
+            "shares",
+            "Who a record is shared with",
+            Effect::Query,
+            vec![("entity", json!({"type": "string"})), ("id", id())],
+            &["entity", "id"],
+            "Who the record is shared with, as the caller may see it",
+        ),
+        cap(
+            "shared_with_me",
+            "Records shared with me",
+            Effect::Query,
+            vec![("entity", json!({"type": "string"}))],
+            &[],
+            "The records shared with the caller that they still open, newest 200",
+        ),
+        cap(
+            "record.as_of",
+            "Read a record as it was at a moment",
+            Effect::Query,
+            vec![("entity", json!({"type": "string"})), ("id", id()), ("as_of", json!({"type": "string"}))],
+            &["entity", "id", "as_of"],
+            "The record as recorded then, masked as the caller reads it now",
+        ),
+        cap(
+            "manager.changes",
+            "List the reporting-line changes waiting",
+            Effect::Query,
+            vec![("state", json!({"type": "string", "enum": ["pending", "refused"]}))],
+            &[],
+            "The changes waiting, as they stand",
+        ),
+        cap(
+            "manager.set",
+            "Set whom a person reports to",
+            Effect::TransactionalAction,
+            vec![("user", uuid()), ("manager", json!({"type": ["string", "null"], "format": "uuid"}))],
+            &["user"],
+            "The line holds it from this commit",
+        ),
+        cap(
+            "manager.apply",
+            "Apply reporting-line changes as shown",
+            Effect::TransactionalAction,
+            vec![("changes", changes(true))],
+            &["changes"],
+            "Each change applied, exactly as shown, holds from this commit; the others wait with why",
+        ),
+        cap(
+            "manager.refuse",
+            "Refuse reporting-line changes",
+            Effect::TransactionalAction,
+            vec![("changes", changes(false))],
+            &["changes"],
+            "Refused; the repair does not ask again for the same manager",
+        ),
+    ]
 }
 
 impl Kernel {
@@ -648,17 +765,40 @@ impl Kernel {
     /// The same for a run, `granted` when it acts as its solution's own account (see [`allowed_as`]).
     pub(crate) async fn invoke_as(&self, ctx: &Ctx, inv: Invocation, granted: bool) -> Result<Receipt> {
         let cap = self.capability_as(ctx, &inv.capability, granted)?;
-        with_retry(|| async {
+        // Inside an agent's run the first call's transaction is the run's own (A2-A3 2.4): the gate's, until AG-7 opens
+        // runs itself.
+        let run = cap.effect.changes().then(crate::agent::claim_run).flatten();
+        let run = &run;
+        let out = with_retry(|| async {
             let mut tx = self.db.tenant_tx(ctx.tenant).await?;
+            if let Some(run) = run {
+                crate::agent::open_run(&mut tx, run).await?;
+            }
             if !cap.effect.changes() {
                 // A read promises not to write; the database holds it to that.
                 sqlx::query("set transaction read only").execute(&mut *tx).await?;
             }
-            let out = self.invoke_tx_as(ctx, &mut tx, &inv, granted).await?;
+            let out = self.invoke_tx_inner(ctx, &mut tx, &inv, granted).await?;
             tx.commit().await?;
             Ok(out)
         })
-        .await
+        .await?;
+        // An outside answer is asked once the transaction is gone: no connection is held while the service answers (N3).
+        self.answered_outside(ctx, &cap.operation, cap.entity.as_deref(), out).await
+    }
+
+    /// A screen's run (a record action, a collection action, a bulk row) of an action declared `outside` (N3): through
+    /// the gate, so the caller gets the outside answer and never the hook's prepared read, on every route alike. It only
+    /// reads, so no receipt is kept. `None`: the action is not an outside one, and the screen runs it its own way.
+    pub(crate) async fn outside_from_screen(&self, ctx: &Ctx, entity: &str, id: Option<Uuid>, action: &str, params: &Value) -> Result<Option<Value>> {
+        let Some(def) = crate::receipt::action_def(ctx, entity, action).filter(|a| a.outside) else { return Ok(None) };
+        let ent = self.entity(ctx, entity)?;
+        let capability = format!("{}.{}.{action}", def.origin.as_deref().unwrap_or(&ent.package), snake(&ent.def.name));
+        let mut input = json!({"params": params});
+        if let Some(id) = id {
+            input["id"] = json!(id);
+        }
+        Ok(Some(self.invoke(ctx, Invocation::new(capability, input)).await?.result))
     }
 
     /// Runs a capability in the caller's transaction, with its receipt.
@@ -668,7 +808,32 @@ impl Kernel {
 
     async fn invoke_tx_as(&self, ctx: &Ctx, tx: &mut Tx, inv: &Invocation, granted: bool) -> Result<Receipt> {
         let cap = self.capability_as(ctx, &inv.capability, granted)?;
+        let (operation, entity) = (cap.operation.clone(), cap.entity.clone());
+        let done = self.run_capability(ctx, tx, cap, inv, None).await?;
+        // In a caller's transaction an outside answer is asked in place (N3).
+        self.answered_outside(ctx, &operation, entity.as_deref(), done).await
+    }
+
+    /// [`Kernel::invoke_tx_as`] without the outside answer: [`Kernel::invoke_as`] asks for it after its transaction.
+    async fn invoke_tx_inner(&self, ctx: &Ctx, tx: &mut Tx, inv: &Invocation, granted: bool) -> Result<Receipt> {
+        let cap = self.capability_as(ctx, &inv.capability, granted)?;
         self.run_capability(ctx, tx, cap, inv, None).await
+    }
+
+    /// `receipt` with its result answered by the service outside (N3) when `operation` is an action declared `outside`:
+    /// the first hook of the entity that answers `answer_outside` with what the read prepared. Any other: as it is.
+    async fn answered_outside(&self, ctx: &Ctx, operation: &Operation, entity: Option<&str>, mut receipt: Receipt) -> Result<Receipt> {
+        let (Operation::Action(name), Some(entity)) = (operation, entity) else { return Ok(receipt) };
+        if !crate::receipt::action_def(ctx, entity, name).is_some_and(|a| a.outside) {
+            return Ok(receipt);
+        }
+        for h in self.hooks.for_tenant(entity, &ctx.schema.packages) {
+            if let Some(v) = h.answer_outside(self, ctx, name, &receipt.result).await? {
+                receipt.result = v;
+                return Ok(receipt);
+            }
+        }
+        Err(Error::NotFound(format!("handler for the outside answer of {name}")))
     }
 
     /// App `handle`'s call of another app's operation, for `ctx`'s person, in the caller's transaction `tx`
@@ -682,7 +847,7 @@ impl Kernel {
     pub async fn call_tx(&self, handle: &Vault, ctx: &Ctx, tx: &mut Tx, inv: &Invocation) -> Result<Receipt> {
         let app = handle.given(self)?;
         let catalog = self.registry.catalog();
-        let ranges: Vec<&str> = ctx
+        let uses: Vec<&ferrum_meta::UseDef> = ctx
             .schema
             .packages
             .iter()
@@ -690,14 +855,20 @@ impl Kernel {
             .filter_map(|p| catalog.package(p))
             .flat_map(|p| &p.manifest.uses)
             .filter(|u| u.capability == inv.capability)
-            .map(|u| u.version.as_str())
             .collect();
+        let ranges: Vec<&str> = uses.iter().map(|u| u.version.as_str()).collect();
         if ranges.is_empty() {
             return Err(refused(Code::PermissionDenied, format!("{app} does not use {} here: none of its packages installed declares it", inv.capability)));
         }
         // The calling app, named on the context its operation runs with (BD-83); effects inside it name none.
         let system = Ctx { app: Some(app.to_string()), ..crate::actions::system(ctx) };
-        let cap = self.capability_as(&system, &inv.capability, false)?;
+        let cap = match self.capability_as(&system, &inv.capability, false) {
+            // An optional use of an app not installed here: the caller reads this as "absent" (nothing was written).
+            Err(Error::Refused { code, .. }) if code == Code::CapabilityUnavailable.as_str() && uses.iter().any(|u| u.optional) => {
+                return Err(refused(Code::CapabilityUnavailable, format!("{} is not installed here", inv.capability)));
+            }
+            found => found?,
+        };
         let installed = semver::Version::parse(&cap.version).ok();
         let within = |range: &&str| semver::VersionReq::parse(range).is_ok_and(|r| installed.as_ref().is_some_and(|v| r.matches(v)));
         if !ranges.iter().any(within) {
@@ -715,13 +886,26 @@ impl Kernel {
         // A refusal takes back all the call wrote, its receipt too, and nothing the caller wrote before it: a caller that
         // carries on commits none of it. Savepoints nest, so a call made inside another's operation is undone alone.
         sqlx::query("savepoint app_call").execute(&mut **tx).await?;
-        // A query answers as the caller (the person, a records key, an agent): it never reads past their reach. What
-        // changes something runs as the system for the person, as approved at install.
-        let runner = if cap.effect.changes() { &system } else { ctx };
+        // A query answers as the caller (the person, a records key, an agent): it never reads past their reach, except
+        // the one action query the app declared and was granted, which the use itself grants (N2): the app's handler
+        // bounds its answer to its contract. A record's `list` or `get` stays the person's. What changes something runs
+        // as the system for the person, as approved at install.
+        let asking = match (&cap.operation, cap.effect.changes()) {
+            (Operation::Action(name), false) => Some(Ctx {
+                app: Some(app.to_string()),
+                perms: std::sync::Arc::new(ctx.perms.granting_action(cap.entity.as_deref().unwrap_or_default(), name)),
+                ..ctx.clone()
+            }),
+            (_, false) => Some(Ctx { app: Some(app.to_string()), ..ctx.clone() }),
+            _ => None,
+        };
+        let runner = asking.as_ref().unwrap_or(&system);
+        let (operation, entity) = (cap.operation.clone(), cap.entity.clone());
         let done = match self.run_capability(runner, tx, cap, &Invocation { effect_key: key, ..inv.clone() }, Some(app)).await {
             Ok(done) if done.result.get("_approval").is_some() => {
                 Err(refused(Code::PermissionDenied, format!("{} waits for an approval here, and a call from {app} does it or fails", done.capability)))
             }
+            Ok(done) => self.answered_outside(runner, &operation, entity.as_deref(), done).await,
             done => done,
         };
         // Rolled back to, a savepoint stays: released as well, so that a refusal of the call around this one rolls back
@@ -734,6 +918,15 @@ impl Kernel {
     /// Capability `cap` run in `tx` as `inv` asks, its receipt naming `caller`, the app whose call it is
     /// ([`Kernel::call_tx`]); none for everyone else.
     async fn run_capability(&self, ctx: &Ctx, tx: &mut Tx, cap: Capability, inv: &Invocation, caller: Option<&str>) -> Result<Receipt> {
+        // Inside an agent's run every capability run (the call, an effect's invoke, call_tx) is within what the run
+        // allows (A2-A3 §2.4 row 1, §2.7.4 `step`); its consumers are the kernel's to ask once queued work is (part d).
+        if let Some(run) = crate::db::Trace::run() {
+            let classes = ferrum_meta::agents::classes(&ctx.schema, &cap, &inv.input, &ferrum_meta::agents::Alone);
+            if let Some(c) = classes.iter().find(|c| !run.allow.contains(c)) {
+                let message = format!("{} would be {}, which this call was not allowed", cap.label, c.as_str());
+                return Err(Error::Refused { code: "agent_step", status: 403, message, pointer: None });
+            }
+        }
         if let Some(v) = &inv.version
             && v != &cap.version
         {
@@ -847,7 +1040,7 @@ impl Kernel {
         // What someone else did is shown as the caller may see it now, never as its first caller saw it. An app repeating
         // its own key (checked just above) did it, whoever it acts for now.
         let shown = match (entity, record) {
-            (Some(e), Some(id)) => self.get_tx(ctx, tx, &e, id, false).await.map(Value::Object).unwrap_or(Value::Null),
+            (Some(e), Some(id)) => self.view_tx(ctx, tx, &e, id, false).await.map(Value::Object).unwrap_or(Value::Null),
             _ if actor == Some(ctx.user) || caller.is_some() => result,
             _ => Value::Null,
         };
@@ -865,6 +1058,67 @@ impl Kernel {
             result: shown,
             answered_once,
         })
+    }
+
+    /// One of the platform's own services (S9 §2.8), in the gate's transaction.
+    async fn carry_out_platform(&self, ctx: &Ctx, tx: &mut Tx, op: &str, input: &Value) -> Result<Value> {
+        let uuid = |v: Option<&Value>, at: &str| -> Result<Uuid> {
+            v.and_then(Value::as_str)
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| refused(Code::SchemaInvalid, format!("{at} must be an id")).into_pointer(&format!("/{at}")))
+        };
+        let moment = |v: Option<&Value>| -> Result<chrono::DateTime<chrono::Utc>> {
+            v.and_then(Value::as_str)
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.with_timezone(&chrono::Utc))
+                .ok_or_else(|| refused(Code::SchemaInvalid, "requested_at must be a moment as the change listed it"))
+        };
+        let changes = || input.get("changes").and_then(Value::as_array).cloned().unwrap_or_default();
+        let text = |k: &str| input.get(k).and_then(Value::as_str).map(str::to_string);
+        match op {
+            "share" => {
+                let s: crate::share::ShareInput =
+                    serde_json::from_value(input.clone()).map_err(|e| refused(Code::SchemaInvalid, format!("a share: {e}")).into_pointer(""))?;
+                self.share_tx(ctx, tx, &s).await
+            }
+            "unshare" => {
+                let entity = text("entity").unwrap_or_default();
+                self.unshare_tx(ctx, tx, &entity, uuid(input.get("id"), "id")?, uuid(input.get("share"), "share")?).await
+            }
+            "shares" => self.shares(ctx, &text("entity").unwrap_or_default(), uuid(input.get("id"), "id")?).await,
+            "shared_with_me" => self.shared_with_me(ctx, text("entity").as_deref()).await,
+            "record.as_of" => {
+                let at = crate::history::moment(ctx, &text("as_of").unwrap_or_default())?;
+                Ok(Value::Object(self.get_as_of(ctx, &text("entity").unwrap_or_default(), uuid(input.get("id"), "id")?, at).await?))
+            }
+            "manager.changes" => Ok(json!({"changes": self.manager_changes(ctx, input.get("state").and_then(Value::as_str)).await?})),
+            "manager.set" => {
+                let manager = match input.get("manager") {
+                    None | Some(Value::Null) => None,
+                    m => Some(uuid(m, "manager")?),
+                };
+                self.manager_set_tx(ctx, tx, uuid(input.get("user"), "user")?, manager).await
+            }
+            "manager.apply" => {
+                let mut list = Vec::new();
+                for c in changes() {
+                    let manager = match c.get("manager") {
+                        None | Some(Value::Null) => None,
+                        m => Some(uuid(m, "manager")?),
+                    };
+                    list.push((uuid(c.get("user"), "user")?, manager, moment(c.get("requested_at"))?));
+                }
+                self.manager_apply_tx(ctx, tx, &list).await
+            }
+            "manager.refuse" => {
+                let mut list = Vec::new();
+                for c in changes() {
+                    list.push((uuid(c.get("user"), "user")?, moment(c.get("requested_at"))?));
+                }
+                self.manager_refuse_tx(ctx, tx, &list).await
+            }
+            other => Err(refused(Code::CapabilityUnavailable, format!("ferrum.{other} is not installed in this workspace"))),
+        }
     }
 
     /// The owning app's operation, through the kernel path a person's request takes.
@@ -887,14 +1141,14 @@ impl Kernel {
         };
         let record = |d: Doc| Value::Object(d);
         Ok(match &cap.operation {
-            Operation::Read => record(self.get_tx(ctx, tx, entity, id()?, false).await?),
+            Operation::Read => record(self.view_tx(ctx, tx, entity, id()?, false).await?),
             Operation::List => {
                 let filters = crate::query::parse_filters(input.get("filters").unwrap_or(&Value::Null))?;
                 let limit = input.get("limit").and_then(Value::as_u64).map_or(LIST_LIMIT, |n| (n as u32).clamp(1, LIST_LIMIT));
                 let sort = input.get("sort").and_then(Value::as_str).map(str::to_string);
                 // A caller's list: the one path, which refuses a filter or sort on a field the caller cannot read.
                 let q = crate::query::ListQuery { filters, sort, limit: Some(limit), ..Default::default() };
-                let page = self.list_tx(ctx, tx, entity, &q, crate::ctx::Action::Read).await?;
+                let page = self.view_list_tx(ctx, tx, entity, &q).await?;
                 Value::Array(page.rows.into_iter().map(Value::Object).collect())
             }
             Operation::Create => {
@@ -960,6 +1214,7 @@ impl Kernel {
                 };
                 self.call_connection(ctx, None, &c).await?
             }
+            Operation::Platform(op) => self.carry_out_platform(ctx, tx, op, input).await?,
         })
     }
 }

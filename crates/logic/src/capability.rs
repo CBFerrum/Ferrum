@@ -102,6 +102,9 @@ pub enum Operation {
     Message,
     /// An operation of one of the workspace's connections (the kernel's `connections`).
     Call,
+    /// One of the platform's own services, by name (S9 §2.8: `share`, `unshare`, `shares`, `shared_with_me`,
+    /// `manager.changes`, `manager.set`, `manager.apply`, `manager.refuse`, `record.as_of`): rights are checked inside.
+    Platform(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -68,8 +68,10 @@ fn short_hash(s: &str) -> String {
 }
 
 /// What this file makes of a catalog, beside the catalog itself: a new version syncs every database
-/// once, though no package changed. 2: indexes in lists' default order.
-const DDL_VERSION: u32 = 3;
+/// once, though no package changed. 2: indexes in lists' default order. 4: the agents' fence on every entity and child
+/// table (A2-A3 AG-6). 5: the stamp and the claim on every table whose records wait to be sent (AG-6). 6: the claim
+/// given the done values too (N12, one-step senders). 9: owner indexes (S9-1). 7 and 8 are the agents track's, kept free.
+const DDL_VERSION: u32 = 9;
 
 /// Constraint/index name that fits Postgres' 63-byte limit and is stable.
 fn obj_name(kind: &str, table: &str, cols: &[&str]) -> String {
@@ -181,7 +183,7 @@ impl Ddl<'_> {
         self.triggers = sqlx::query_as::<_, (String, String, String, String)>(
             "select c.relname::text, t.tgname::text, pg_get_triggerdef(t.oid), t.tgenabled::text from pg_trigger t join pg_class c on c.oid = t.tgrelid \
              join pg_namespace n on n.oid = c.relnamespace where n.nspname = current_schema() and not t.tgisinternal and t.tgparentid = 0 \
-             and t.tgname in ('ferrum_held', 'ferrum_held_keep')",
+             and t.tgname in ('ferrum_held', 'ferrum_held_keep', 'ferrum_agent_fence', 'ferrum_agent_stamp', 'ferrum_agent_claim')",
         )
         .fetch_all(&mut *self.conn)
         .await?
@@ -224,6 +226,56 @@ impl Ddl<'_> {
             q(table)
         ))
         .await
+    }
+
+    /// The fence on `table`, a table of `entity` (A2-A3 2.4 row 3, `ferrum_agent_fence`), unless it has it as it would be
+    /// made: before every write of a row while a transaction carries an agent and no copy runs, with the entity's decides
+    /// fields, money amount field (its package's `agent` block, which no overlay changes) and workflow's first state.
+    async fn fence(&mut self, table: &str, entity: &str, decides: &str, money: &str, initial: &str) -> Result<()> {
+        let args = [entity, decides, money, initial].map(|a| format!("'{}'", a.replace('\'', "''"))).join(", ");
+        let there = self.triggers.get(&(table.to_string(), "ferrum_agent_fence".to_string())).is_some_and(|(def, enabled)| {
+            *enabled && def.ends_with(&format!(" EXECUTE FUNCTION ferrum_agent_fence({args})")) && def.contains("ferrum.copy") && def.contains("ferrum.agent")
+        });
+        if there {
+            return Ok(());
+        }
+        self.exec(format!(
+            "create or replace trigger ferrum_agent_fence before insert or update or delete on {} for each row \
+             when ({STANDS_ASIDE} and current_setting('ferrum.agent', true) > '') execute function ferrum_agent_fence({args})",
+            q(table)
+        ))
+        .await
+    }
+
+    /// The stamp and the claim on `table`, whose records wait to be sent as `s` says (A2-A3 2.4 rows 9-10,
+    /// `ferrum_agent_stamp` before every insert or update, `ferrum_agent_claim` before every update), each unless it is
+    /// there as it would be made.
+    async fn stamp(&mut self, table: &str, s: &ferrum_meta::agents::Sends) -> Result<()> {
+        for (name, events, lists) in
+            // The claim's fifth argument, the done values (N12): a one-step sender moves from waiting straight to done.
+            [
+                ("ferrum_agent_stamp", "insert or update", vec![&s.waiting, &s.done, &s.ended]),
+                ("ferrum_agent_claim", "update", vec![&s.waiting, &s.sending, &s.ended, &s.done]),
+            ]
+        {
+            let args = std::iter::once(s.field.clone())
+                .chain(lists.into_iter().map(|l| l.join(",")))
+                .map(|a| format!("'{}'", a.replace('\'', "''")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let there = self
+                .triggers
+                .get(&(table.to_string(), name.to_string()))
+                .is_some_and(|(def, enabled)| *enabled && def.ends_with(&format!(" EXECUTE FUNCTION {name}({args})")) && def.contains("ferrum.copy"));
+            if !there {
+                self.exec(format!(
+                    "create or replace trigger {name} before {events} on {} for each row when ({STANDS_ASIDE}) execute function {name}({args})",
+                    q(table)
+                ))
+                .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn rls(&mut self, table: &str) -> Result<()> {
@@ -277,6 +329,7 @@ impl Ddl<'_> {
                 "ext",
                 "parent_id",
                 "idx",
+                "agent_stamp",
             ];
             if !known.contains(col.as_str()) && !system.contains(&col.as_str()) {
                 self.report.warnings.push(format!("{table}.{col}: column no longer defined in metadata (kept)"));
@@ -366,6 +419,23 @@ impl Ddl<'_> {
         let name = obj_name("ixs", table, &[&field, dir]);
         let rest = format!("on {} (tenant_id, {} {}, id {dir})", q(table), q(&field), crate::query::direction(&field, desc));
         self.make_index(&name, table, false, &rest).await
+    }
+
+    /// Owner indexes (S9 §2.3.1): for an entity with owner fields, or shareable, `(tenant_id, created_by)` and, per scalar
+    /// column-stored owner field, `(tenant_id, lower(f))`, so own-record and line arms with sparse reach read by index.
+    /// ponytail: entities reached only by a packaged `if_owner`/`via`/`below` rule without owner fields get none; add
+    /// them from the workspace's rules when such a list is measured slow.
+    async fn owner_indexes(&mut self, table: &str, ent: &EffEntity) -> Result<()> {
+        if ent.def.owner_fields.is_empty() && !ent.def.shareable {
+            return Ok(());
+        }
+        let name = obj_name("ix", table, &["created_by"]);
+        self.make_index(&name, table, false, &format!("on {} (tenant_id, created_by)", q(table))).await?;
+        for f in ent.def.owner_fields.iter().filter(|f| !f.contains('.') && ent.storage_of(f) == Some(Storage::Column)) {
+            let name = obj_name("ixo", table, &[f]);
+            self.make_index(&name, table, false, &format!("on {} (tenant_id, lower({}))", q(table), q(f))).await?;
+        }
+        Ok(())
     }
 
     async fn links(&mut self, table: &str, ent: &EffEntity, schema: &Schema) -> Result<()> {
@@ -486,7 +556,7 @@ pub async fn is_current(db: &Db, catalog: &Catalog) -> Result<bool> {
 }
 
 /// The entities that have tables of their own.
-fn managed(schema: &Schema) -> Vec<&EffEntity> {
+pub(crate) fn managed(schema: &Schema) -> Vec<&EffEntity> {
     schema.entities.values().map(|e| e.as_ref()).filter(|e| !e.custom && e.def.kind != EntityKind::Child && e.def.kind != EntityKind::Ledger).collect()
 }
 
@@ -499,6 +569,11 @@ async fn tables_and_columns(ddl: &mut Ddl<'_>, schema: &Schema, managed: &[&EffE
             ddl.new_tables.insert(ent.table.clone());
         }
         ddl.add_columns(&ent.table, ent).await?;
+        // A record an agent leaves waiting to be sent carries the agent and its run here (A2-A3 2.4 row 9).
+        if ferrum_meta::agents::sends_of(&ent.def).is_some() && !ddl.columns.get(&ent.table).is_some_and(|c| c.contains_key("agent_stamp")) {
+            ddl.exec(format!("alter table {} add column if not exists agent_stamp jsonb", q(&ent.table))).await?;
+            ddl.columns.entry(ent.table.clone()).or_default().insert("agent_stamp".into(), "jsonb".into());
+        }
         for child in ent.children.values() {
             let Some(cent) = schema.entity(&child.entity) else { continue };
             if !ddl.columns.contains_key(&child.table) {
@@ -540,6 +615,34 @@ pub async fn lacks(db: &Db, catalog: &Catalog) -> Result<Vec<String>> {
         }
     }
     Ok(out)
+}
+
+/// The fence's arguments for `e` (A2-A3 2.4 row 3): its decides fields (all of them when every change decides) and its
+/// money amount field, from its package's `agent` block; none without one.
+fn fence_args(e: &EffEntity) -> (String, String) {
+    use ferrum_meta::agents::{Decides, MoneyDecl};
+    let a = e.def.agent.as_ref();
+    let decides = match a.and_then(|a| a.decides.as_ref()) {
+        Some(Decides::All(true)) => "*".to_string(),
+        Some(Decides::Fields(fields)) => fields.join(","),
+        _ => String::new(),
+    };
+    let money = match a.and_then(|a| a.money.as_ref()) {
+        Some(MoneyDecl::Moves(m)) => m.amount.strip_prefix("doc.").unwrap_or(&m.amount).to_string(),
+        _ => String::new(),
+    };
+    (decides, money)
+}
+
+/// A child table's fence argument (A2-A3 2.4 row 3): a line takes its parent's classes, and a block cannot name a line's
+/// field, so the lines of an entity that moves money or decides are its queued work's to change only through the kernel
+/// (`*`); none otherwise.
+fn child_fence(parent: &EffEntity) -> &'static str {
+    use ferrum_meta::agents::{Decides, MoneyDecl};
+    let a = parent.def.agent.as_ref();
+    let money = a.and_then(|a| a.money.as_ref()).is_some_and(|m| matches!(m, MoneyDecl::Moves(_)));
+    let decides = a.and_then(|a| a.decides.as_ref()).is_some_and(|d| matches!(d, Decides::All(true)) || matches!(d, Decides::Fields(f) if !f.is_empty()));
+    if money || decides { "*" } else { "" }
 }
 
 /// In every trigger's WHEN (D7): a transaction that sets `ferrum.copy` (only a copy of a workspace does, and the deletions
@@ -745,6 +848,7 @@ async fn sync_locked(conn: &mut PgConnection, catalog: &Catalog, force: bool) ->
         ddl.links(&t, ent, &schema).await?;
         ddl.index(&t, &["created_at", "id"], false, None).await?;
         ddl.sort_index(&t, ent).await?;
+        ddl.owner_indexes(&t, ent).await?;
         if ent.def.numbering.is_some() {
             ddl.index(&t, &["number"], true, Some("number is not null")).await?;
         }
@@ -810,11 +914,20 @@ async fn sync_locked(conn: &mut PgConnection, catalog: &Catalog, force: bool) ->
         // it was before each change to it is kept while it is held.
         ddl.trigger(&t, "ferrum_held", "delete", "ferrum_held_guard", &ent.def.name).await?;
         ddl.trigger(&t, "ferrum_held_keep", "update", "ferrum_held_keep", &ent.def.name).await?;
+        // While a transaction carries an agent, only the kernel's writers write here, in its call's own transaction.
+        let (decides, money) = fence_args(ent);
+        let initial = ent.workflow.as_ref().map_or("", |w| w.def.initial_state.as_str());
+        ddl.fence(&t, &ent.def.name, &decides, &money, initial).await?;
+        // A record an agent left waiting keeps its stamp until sent or ended, and moves only inside its run, claimed first.
+        if let Some(s) = ferrum_meta::agents::sends_of(&ent.def) {
+            ddl.stamp(&t, s).await?;
+        }
         for child in ent.children.values() {
             if let Some(cent) = schema.entity(&child.entity) {
                 ddl.links(&child.table, cent, &schema).await?;
             }
             ddl.rls(&child.table).await?;
+            ddl.fence(&child.table, &child.entity, child_fence(ent), "", "").await?;
         }
     }
 
