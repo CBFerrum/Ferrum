@@ -145,7 +145,18 @@ fn a_code_is_good_once_for_its_key_address_and_verifier() {
         let (status, _) = redeem(&w, &pk, &code, "wrong-verifier-0123456789012345678901234567890").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "another verifier");
         let (status, tokens) = redeem(&w, &pk, &code, VERIFIER).await;
-        assert_eq!(status, StatusCode::OK, "{tokens}");
+        let row: Option<(String, String, bool, bool, String)> = {
+            let mut tx = w.k.db.system_tx().await.unwrap();
+            let r = sqlx::query_as(
+                "select client_id, redirect_uri, used_at is not null, expires_at < now(), code_challenge from oauth_code order by expires_at desc limit 1",
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            r
+        };
+        assert_eq!(status, StatusCode::OK, "{tokens} {row:?} {pk}");
         assert_eq!(tokens["customer"]["email"], "pat@acme.test");
         // Guard: `used` in redeem_customer_code.
         assert_eq!(redeem(&w, &pk, &code, VERIFIER).await.0, StatusCode::BAD_REQUEST, "once");
@@ -512,7 +523,9 @@ fn a_customer_reads_only_the_declared_columns_of_a_tables_lines() {
         let (status, _, one) = w.door(Method::GET, &pk, "/capabilities/shop.cart.read", &[("authorization", &auth)], None).await;
         assert_eq!(status, StatusCode::OK, "{one}");
         assert!(!one.to_string().contains("\"cost\""), "an undeclared column described: {one}");
-        let ops = w.k.app_operations(&w.admin, "shop", ferrum_kernel::api::Audience::Customer).await.expect("the app's document");
+        // The administrator as now (the world's context predates the shop's opening to customer apps).
+        let admin = w.k.load_ctx(w.tenant, w.admin.user, None, "it".into()).await.unwrap();
+        let ops = w.k.app_operations(&admin, "shop", ferrum_kernel::api::Audience::Customer).await.expect("the app's document");
         let (_, _, output) = ops.iter().find(|(c, _, _)| c.id == "shop.cart.read").expect("the cart's read documented");
         assert!(!output.to_string().contains("\"cost\""), "an undeclared column documented: {output}");
     });
@@ -521,13 +534,15 @@ fn a_customer_reads_only_the_declared_columns_of_a_tables_lines() {
 /// The newest code mailed to `to` (the outbox's mail).
 async fn mailed_code(w: &World, to: &str) -> String {
     let mut tx = w.k.db.system_tx().await.unwrap();
+    let seen: Vec<(String, String)> =
+        sqlx::query_as("select topic, left(payload::text, 300) from outbox order by id desc limit 5").fetch_all(&mut *tx).await.unwrap();
     let mail: String =
         sqlx::query_scalar("select payload::text from outbox where payload::text like $1 and payload::text like '%is your code for%' order by id desc limit 1")
             .bind(format!("%{to}%"))
             .fetch_optional(&mut *tx)
             .await
             .unwrap()
-            .unwrap_or_else(|| panic!("a code was mailed to {to}"));
+            .unwrap_or_else(|| panic!("a code was mailed to {to}: {seen:?}"));
     tx.commit().await.unwrap();
     let at = mail.find(" is your code for").unwrap();
     mail[at - 6..at].to_string()
