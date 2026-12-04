@@ -526,7 +526,7 @@ impl Kernel {
     /// transfer opened with the keys given, nothing it has that does not travel yet.
     async fn may_move(&self, source: &Db, tenant: Uuid, slug: &str, from: &MoveSource, say: &(dyn Fn(&str) + Send + Sync)) -> Result<()> {
         let here = self.one_build(source).await?;
-        self.counters_carried(&here).await?;
+        self.counters_carried(&here, source, tenant).await?;
         may_copy(&self.db).await?;
         self.named_outside(source, tenant, slug, &here).await?;
         let mut tx = system(source).await?;
@@ -684,7 +684,9 @@ impl Kernel {
     /// Refuses a workspace whose rows count with a counter of the whole database other than the events' (which are
     /// renumbered), or that keeps an event's id somewhere this does not know of: such an id could meet another
     /// workspace's here. An id counted per workspace keeps its value (the workspace's id is new here).
-    pub(crate) async fn counters_carried(&self, tables: &Shape) -> Result<()> {
+    /// `source` and `tenant`: where the workspace's rows are, so that a table that may keep an event's id refuses only a
+    /// workspace that keeps one there (an app's empty table on this installation stops no copy).
+    pub(crate) async fn counters_carried(&self, tables: &Shape, source: &Db, tenant: Uuid) -> Result<()> {
         let mut tx = self.db.system_tx().await?;
         let counted: Vec<(String, String)> = sqlx::query_as(
             "select c.table_name::text, c.column_name::text from information_schema.columns c \
@@ -709,7 +711,7 @@ impl Kernel {
             }
         }
         for (t, c) in events {
-            if tables.contains_key(&t) && !EVENT_REFS.contains(&(t.as_str(), c.as_str())) {
+            if tables.contains_key(&t) && !EVENT_REFS.contains(&(t.as_str(), c.as_str())) && holds(source, tenant, &t, &c).await? {
                 return Err(Error::Conflict(format!("{t}.{c} may hold an event's id, which a move would not renumber: it does not move such a workspace yet")));
             }
         }
@@ -1269,4 +1271,17 @@ impl Kernel {
         tracing::warn!(%tenant, slug, "what a workspace that moved away left here was deleted");
         Ok(json!({"workspace": slug, "rows": rows, "files": if shared { 0 } else { keys.len() }, "moved_to": moved_to}))
     }
+}
+
+/// Whether workspace `tenant` has a value in `table`.`column` on `db`: names from the catalog's own columns, quoted.
+async fn holds(db: &Db, tenant: Uuid, table: &str, column: &str) -> Result<bool> {
+    let q = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
+    let mut tx = db.system_tx().await?;
+    let found: bool =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select exists (select 1 from {} where tenant_id = $1 and {} is not null)", q(table), q(column))))
+            .bind(tenant)
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    Ok(found)
 }

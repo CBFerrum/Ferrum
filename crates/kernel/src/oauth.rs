@@ -231,8 +231,9 @@ impl Kernel {
         if !key.redirect_uris.iter().any(|r| r == redirect_uri) || ctx.tenant != key.tenant_id {
             return Err(Error::invalid("redirect_uri is not registered for this key"));
         }
-        self.oauth_ensure_client(&key.key, &key.name, &key.redirect_uris).await?;
         let mut tx = self.db.system_tenant_tx(ctx.tenant).await?;
+        // A `pk_` client is the key's own, not an app's (`oauth_ensure_client` makes `app:` clients only).
+        crate::customer::door_client(&mut tx, key).await?;
         let code = insert_code(&mut tx, ctx, &key.key, redirect_uri, challenge, None).await?;
         tx.commit().await?;
         Ok(code)
@@ -490,7 +491,7 @@ impl Kernel {
                     "oauth_client",
                     format!(
                         "coalesce(last_used_at, created_at) < now() - make_interval(days => {IDLE_CLIENT_DAYS}) \
-                         and not (id like 'app:%' and strpos(substr(id, 5), ':') = 0)"
+                         and not (id like 'app:%' and strpos(substr(id, 5), ':') = 0) and id not like 'pk\\_%'"
                     ),
                 ),
             ])

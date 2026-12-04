@@ -524,9 +524,10 @@ async fn mailed_code(w: &World, to: &str) -> String {
     let mail: String =
         sqlx::query_scalar("select payload::text from outbox where payload::text like $1 and payload::text like '%is your code for%' order by id desc limit 1")
             .bind(format!("%{to}%"))
-            .fetch_one(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await
-            .expect("a code was mailed");
+            .unwrap()
+            .unwrap_or_else(|| panic!("a code was mailed to {to}"));
     tx.commit().await.unwrap();
     let at = mail.find(" is your code for").unwrap();
     mail[at - 6..at].to_string()

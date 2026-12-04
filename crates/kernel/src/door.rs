@@ -223,6 +223,7 @@ impl Kernel {
         )
         .await?;
         tx.commit().await?;
+        self.registry.invalidate(ctx.tenant);
         self.publishable_key_json(ctx, id).await
     }
 
@@ -282,6 +283,7 @@ impl Kernel {
         )
         .await?;
         tx.commit().await?;
+        self.registry.invalidate(ctx.tenant);
         self.publishable_key_json(ctx, id).await
     }
 
@@ -305,6 +307,7 @@ impl Kernel {
         crate::registry::Registry::bump_version(&mut tx, ctx.tenant).await?;
         crate::audit::record_admin(&mut tx, ctx, "PublishableKey", id, "revoke", None, json!({})).await?;
         tx.commit().await?;
+        self.registry.invalidate(ctx.tenant);
         Ok(())
     }
 
@@ -333,6 +336,7 @@ impl Kernel {
         crate::registry::Registry::bump_version(&mut tx, ctx.tenant).await?;
         crate::audit::record_admin(&mut tx, ctx, "PublishableKey", id, "renderer", None, json!({"overlap_hours": overlap_hours})).await?;
         tx.commit().await?;
+        self.registry.invalidate(ctx.tenant);
         Ok(secret)
     }
 

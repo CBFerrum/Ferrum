@@ -153,8 +153,27 @@ impl Kernel {
     }
 }
 
+/// The OAuth client row a publishable key's codes and refresh tokens name (their foreign key): made the first time, kept
+/// in step with the key's return addresses. The generic OAuth routes refuse every `pk_` client (API-5); a key with no
+/// return address (sign-in by e-mailed code only) names a placeholder that no redirect can match.
+pub(crate) async fn door_client(tx: &mut crate::db::Tx, key: &PublishableKey) -> Result<()> {
+    let uris: Vec<String> = if key.redirect_uris.is_empty() { vec!["urn:ferrum:customer-door".into()] } else { key.redirect_uris.clone() };
+    let name: String = format!("Publishable key {}", key.name).chars().take(100).collect();
+    sqlx::query(
+        "insert into oauth_client (id, name, redirect_uris, last_used_at) values ($1, $2, $3, now()) \
+         on conflict (id) do update set name = excluded.name, redirect_uris = excluded.redirect_uris, last_used_at = now()",
+    )
+    .bind(&key.key)
+    .bind(&name)
+    .bind(&uris)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// A refresh token of session `sid`: 30 days, never past the session's end.
 async fn insert_refresh(tx: &mut crate::db::Tx, key: &PublishableKey, user: Uuid, tv: i32, sid: Uuid, refresh: &str) -> Result<()> {
+    door_client(tx, key).await?;
     sqlx::query(
         "insert into oauth_refresh (token_hash, client_id, tenant_id, user_id, scope, expires_at, token_version, session) \
          select $1, $2, $3, $4, 'customer', least(now() + make_interval(days => $5), s.expires_at), $6, $7 \

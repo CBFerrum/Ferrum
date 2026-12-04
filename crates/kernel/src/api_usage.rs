@@ -534,6 +534,7 @@ impl Kernel {
             crate::registry::Registry::bump_version(&mut tx, ctx.tenant).await?;
         }
         tx.commit().await?;
+        self.registry.invalidate(ctx.tenant);
         self.forget_key_day(id);
         Ok(json!({"id": id, "log_until": until}))
     }

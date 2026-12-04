@@ -529,7 +529,7 @@ impl Kernel {
         }
         let left: Vec<&str> = LEFT_BEHIND.iter().chain(NOT_COPIED).copied().collect();
         let copied: Shape = tables.iter().filter(|(t, _)| !left.contains(&t.as_str())).map(|(t, c)| (t.clone(), c.clone())).collect();
-        self.counters_carried(&copied).await?;
+        self.counters_carried(&copied, source, tenant).await?;
         self.unique_across(&copied).await?;
         may_copy(&self.db).await?;
         self.named_outside(source, tenant, slug, &tables).await?;
