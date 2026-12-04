@@ -35,10 +35,12 @@ struct World {
     refresh: String,
 }
 
-fn router(base: &AppContext, st: &AppState) -> axum::Router {
+/// The whole server's router and layers over `st`, as the server builds them: the layers read the state too.
+async fn router(base: &AppContext, st: &AppState) -> axum::Router {
     let ctx = AppContext::builder(Environment::Test, base.config.clone()).build();
     ctx.shared_store.insert(st.clone());
-    App::routes(&ctx).to_router::<App>(ctx.clone(), axum::Router::new()).expect("router")
+    let r = App::routes(&ctx).to_router::<App>(ctx.clone(), axum::Router::new()).expect("router");
+    App::after_routes(r, &ctx).await.expect("layers")
 }
 
 async fn world() -> World {
@@ -56,7 +58,7 @@ async fn world() -> World {
     let base = <App as Hooks>::after_context(AppContext::builder(Environment::Test, config).build()).await.expect("boot");
     let st = base.shared_store.get::<AppState>().expect("state");
     let k = st.kernel.clone();
-    let r = App::after_routes(router(&base, &st), &AppContext::builder(Environment::Test, base.config.clone()).build()).await.expect("layers");
+    let r = router(&base, &st).await;
     let tenant = k
         .create_tenant(NewTenant {
             slug: "acme".into(),
@@ -203,7 +205,7 @@ fn staff_are_refused_where_the_zone_admits_none() {
         let w = world().await;
         let zones = ferrum_kernel::zones::Zones::parse(r#"{"public": {"staff": "none"}, "office": {}}"#, "public", "", "").expect("zones");
         let st = AppState { zones: Arc::new(zones), ..w.st.clone() };
-        let walled = App::after_routes(router(&w.base, &st), &AppContext::builder(Environment::Test, w.base.config.clone()).build()).await.unwrap();
+        let walled = router(&w.base, &st).await;
         let (status, headers, _) = post(&walled, HOST, Some(&token(&w, "app:mobile", &[])), IP).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "answered as a bad token");
         assert!(cookie_of(&headers).is_none());
